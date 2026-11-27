@@ -19,13 +19,13 @@ The **HuMoCo PHP Sync Service** is an ultra-lightweight, zero-dependency PHP scr
 
 ## 2. Directory Structure
 
-```
+```text
 php/
 ├── sync.php             # Core API endpoint
 ├── lock_handler.php     # Blind Lock channel handler (Write-Once link()+fsync(), ?lock_ticket, ?lock, GC)
 ├── lock_rotation.php    # Lazy-loaded 3-phase committee rotation (?lock_freeze, ?lock_import, ?lock_commit)
-├── config.php           # Server configuration (admin pubkey, storage limits, channels, lock budget)
-├── .htaccess            # Hardening: directory indexing off, internal files & lock handlers protected
+├── config.example.php   # Template configuration — copy to config.php on first install (never overwritten by updates)
+├── .htaccess            # Hardening: directory indexing off, internal files & lock handlers protected (shipped as .htaccess.example in update ZIPs)
 ├── .state.php           # Internal server state (salt, admin pubkey, nonces)
 ├── ratelimit.bin.php    # Fixed 64 KiB 1-inode rate limiter storage
 ├── members.<ch>.php     # Authorized member pubkey lists per channel (incl. members.lock.php)
@@ -34,6 +34,8 @@ php/
 ├── README.md            # Installation and documentation
 └── start-sync-server.sh # Local dev server runner (PHP >= 8.1)
 ```
+
+> **Safe Shared-Hoster Updates:** Build a release/update ZIP via `./scripts/build-php-release.sh` (or export `humoco-sync-update.zip` from `human-money-app`). Update ZIPs omit `config.php` and `.htaccess` so extracting over an existing webspace never overwrites live config, `.htaccess`, `members.*.php`, or `<data_dir>/.lock_key.php`. If `config.php` is missing or still uses the all-zero placeholder `admin_pubkey`, `sync.php` fails closed with HTTP `503`.
 
 `<data_dir>` contains:
 - `index.json`: Public catalog of published slots (`[{"id": "<pubkey64>", "channel": "<ch>", "mtime": <int>, "size": <int>, "etag": "<sha256>"}]`).

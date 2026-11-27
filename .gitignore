@@ -22,3 +22,5 @@ members.*.php
 # Local configs containing secrets
 config.local.toml
 /php/config.local.php
+/php/config.php
+/dist/

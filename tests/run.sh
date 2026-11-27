@@ -242,8 +242,14 @@ run_blackbox_protocol_suite() {
   echo "=== Group 1 ($label): Server Discovery (?info) & Landing ==="
   local info_json
   info_json="$(curl -sf "${endpoint}?info")"
+  assert_contains "$info_json" "\"protocol_version\":1" "?info returns protocol_version=1"
   assert_contains "$info_json" "\"drop_pub\":\"$admin_pk\"" "?info returns admin drop_pub"
   assert_contains "$info_json" "\"read_url\":\"$data_url\"" "?info returns read_url"
+  if [[ "$info_json" == *"server_version"* ]]; then
+    fail "?info must not leak server_version publicly"
+  else
+    ok "?info omits server_version from public response"
+  fi
   if [[ "$label" == "rust" ]]; then
     local info_clean
     info_clean="$(curl -sf "${base_url}/sync?info")"
@@ -399,6 +405,9 @@ run_blackbox_protocol_suite() {
     -H "X-Drop-Signature: $sig" \
     "${endpoint}?status")"
   assert_contains "$st_json" "\"admin_pubkey\":\"$admin_pk\"" "GET ?status returns server telemetry"
+  assert_contains "$st_json" "\"protocol_version\":1" "GET ?status includes protocol_version=1"
+  assert_contains "$st_json" "\"server_version\":\"0.1.5\"" "GET ?status includes server_version"
+  assert_contains "$st_json" "\"runtime\":\"$label\"" "GET ?status includes runtime=$label"
   assert_contains "$st_json" "\"max_members\":" "GET ?status includes max_members"
   assert_contains "$st_json" "\"max_user_bytes\":" "GET ?status includes max_user_bytes"
 

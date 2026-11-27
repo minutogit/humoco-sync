@@ -20,6 +20,9 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
     exit;
 }
 
+define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
+define('HUMOCO_SYNC_SERVER_VERSION', '0.1.5');
+
 // Load configuration
 $configFile = __DIR__ . '/config.php';
 if (PHP_SAPI === 'cli-server') {
@@ -30,9 +33,9 @@ if (PHP_SAPI === 'cli-server') {
 }
 
 if (!is_file($configFile)) {
-    http_response_code(500);
+    http_response_code(503);
     header('Content-Type: text/plain; charset=utf-8');
-    echo "Configuration file missing.\n";
+    echo "HuMoCo Sync is not configured yet: copy config.example.php to config.php and configure admin_pubkey and data_dir.\n";
     exit;
 }
 
@@ -41,6 +44,14 @@ if (!is_array($config)) {
     http_response_code(500);
     header('Content-Type: text/plain; charset=utf-8');
     echo "Invalid configuration format.\n";
+    exit;
+}
+
+$cfgAdminPub = (isset($config['admin_pubkey']) && is_string($config['admin_pubkey'])) ? strtolower(trim($config['admin_pubkey'])) : '';
+if (preg_match('/\A[0-9a-f]{64}\z/', $cfgAdminPub) !== 1 || $cfgAdminPub === str_repeat('0', 64)) {
+    http_response_code(503);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "HuMoCo Sync configuration invalid: set a non-zero 64-hex admin_pubkey in config.php.\n";
     exit;
 }
 
@@ -935,6 +946,9 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
         'admin_pubkey'     => $state['admin_pubkey'],
         'max_members'      => $maxMembers,
         'max_user_bytes'   => $maxUserBytesLimit,
+        'protocol_version' => HUMOCO_SYNC_PROTOCOL_VERSION,
+        'server_version'   => HUMOCO_SYNC_SERVER_VERSION,
+        'runtime'          => 'php',
     ];
 }
 
@@ -991,12 +1005,13 @@ if ($method === 'GET' && isset($_GET['info']) && count($_GET) === 1) {
     }
 
     $infoResponse = [
-        'drop_pub'     => $state['admin_pubkey'],
-        'read_url'     => $readUrl,
-        'register_url' => isset($config['register_url']) ? $config['register_url'] : null,
-        'channels'     => $infoChannels,
-        'revocation'   => (isset($state['revocation']) && is_array($state['revocation'])) ? $state['revocation'] : null,
-        'lock'         => $lockInfo,
+        'protocol_version' => HUMOCO_SYNC_PROTOCOL_VERSION,
+        'drop_pub'         => $state['admin_pubkey'],
+        'read_url'         => $readUrl,
+        'register_url'     => isset($config['register_url']) ? $config['register_url'] : null,
+        'channels'         => $infoChannels,
+        'revocation'       => (isset($state['revocation']) && is_array($state['revocation'])) ? $state['revocation'] : null,
+        'lock'             => $lockInfo,
     ];
 
     sync_respond(200, $lockFp, json_encode($infoResponse, JSON_UNESCAPED_SLASHES), array_merge($commonHeaders, [

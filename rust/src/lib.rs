@@ -17,6 +17,7 @@ use axum::Router;
 
 use crate::state::AppState;
 
+pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 const WEB_FORM_MAX_BODY_BYTES: usize = 64 * 1024;
 
 pub fn build_router(state: AppState) -> Router {

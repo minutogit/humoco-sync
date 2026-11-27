@@ -62,7 +62,7 @@ fi
 # 3. Prüfen, ob config.php existiert
 CONFIG_STATUS="Gefunden"
 if [ ! -f "$SERVER_DIR/config.php" ]; then
-    CONFIG_STATUS="Noch nicht vorhanden (bitte config.php hier ablegen oder aus der App reinkopieren)"
+    CONFIG_STATUS="Noch nicht vorhanden (config.example.php -> config.php kopieren oder Setup-ZIP aus der App nutzen)"
 fi
 
 # 4. Freien Port ermitteln (Standard: 8080)

@@ -169,6 +169,7 @@ async fn handle_get_info(state: &AppState) -> Response {
         Err(e) => return db_err_to_response(e),
     };
     let payload = serde_json::json!({
+        "protocol_version": crate::SYNC_PROTOCOL_VERSION,
         "drop_pub": state.db.effective_drop_pub(&state.config),
         "read_url": state.config.read_url(),
         "register_url": state.config.register_url(),

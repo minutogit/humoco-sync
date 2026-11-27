@@ -355,6 +355,9 @@ impl SyncDb {
             registered_users_count,
             free_pool_used_bytes,
             free_pool_max_bytes: cfg.max_free_pool_bytes(),
+            protocol_version: crate::SYNC_PROTOCOL_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            runtime: "rust".to_string(),
         })
     }
 }

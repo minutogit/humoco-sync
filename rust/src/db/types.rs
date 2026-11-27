@@ -182,6 +182,9 @@ pub struct AdminStatusResponse {
     pub registered_users_count: usize,
     pub free_pool_used_bytes: u64,
     pub free_pool_max_bytes: u64,
+    pub protocol_version: u32,
+    pub server_version: String,
+    pub runtime: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -46,6 +46,9 @@ async fn test_1_wire_parity_and_delete_account() {
         .await
         .unwrap();
     assert_eq!(info_php, info_clean);
+    assert_eq!(info_php["protocol_version"], 1);
+    assert!(info_php.get("server_version").is_none());
+    assert!(info_php.get("runtime").is_none());
     assert_eq!(info_php["drop_pub"], admin_pk);
     assert_eq!(
         info_php["register_url"],
@@ -394,6 +397,10 @@ async fn test_1_wire_parity_and_delete_account() {
         .await
         .unwrap();
     assert_eq!(st_resp.status().as_u16(), 200);
+    let st_json: serde_json::Value = st_resp.json().await.unwrap();
+    assert_eq!(st_json["protocol_version"], 1);
+    assert_eq!(st_json["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(st_json["runtime"], "rust");
 
     // 9. Cryptographic DELETE /sync.php?account wipes friend's slots & media
     let del_nonce = random_hex(16);
