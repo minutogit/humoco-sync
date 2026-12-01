@@ -374,27 +374,30 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      Required leading zero bits in `pow_hash`:
      `required_bits = min(24, pow_base_bits + (depth / 16) * 2)` (default `pow_base_bits = 8`).
 
-### 6.4 Pro-Hop AEAD Payload & Canonical `LockEntry` Wire Layout (Fixed `605` Bytes)
+### 6.4 Pro-Hop AEAD Payload & Canonical `LockEntry` Wire Layout (Fixed `701` Bytes)
 
 1. **Pro-Hop AEAD (`XChaCha20-Poly1305`):**
    - Key: `hop_aead_key = SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id (32B) || ds_tag_bytes (32B) || sender_pubkey (32B))`
    - Deterministic 24-byte nonce (guarantees identical ciphertext when two honest terminals lock the exact same L1 transaction, without `(key, nonce)` reuse across distinct `child_lock`s):
      `hop_aead_nonce = SHA-256(b"HUMOCO_HOP_AEAD_NONCE_V1" || anchor_id (32B) || ds_tag_bytes (32B) || child_lock (32B) || layer2_signature (64B))[0..24]`
    - AAD (96 bytes): `slot (32B) || child_lock (32B) || sender_pubkey (32B)`
-   - Plaintext (fixed **225 bytes**, little-endian integers):
+   - Plaintext (fixed **321 bytes**, little-endian integers):
      - `flags`: `u8` (1B; bit `0` = `is_genesis`, bit `1` = `has_privacy_guard`, bits `2..7` = `0`)
      - `l2_voucher_id`: `[u8; 32]` (32B; SHA3-256 raw L2 voucher container ID)
-     - `trap_r`: `[u8; 32]` (32B; all-zeros when `is_genesis`)
-     - `trap_s`: `[u8; 32]` (32B; all-zeros when `is_genesis`)
+     - `commitment_c`: `[u8; 32]` (32B; Pedersen commitment $C = X + h \cdot B$, all-zeros when `is_genesis`)
+     - `trap_p`: `[u8; 32]` (32B; SST V5 trap point $P_i = x \cdot G_i$, all-zeros when `is_genesis`)
+     - `sigma_c`: `[u8; 32]` (32B; Sigma challenge $c$, all-zeros when `is_genesis`)
+     - `sigma_z_x`: `[u8; 32]` (32B; Sigma response $z_x$, all-zeros when `is_genesis`)
+     - `sigma_z_h`: `[u8; 32]` (32B; Sigma response $z_h$, all-zeros when `is_genesis`)
      - `privacy_guard_hash`: `[u8; 32]` (32B; all-zeros when `!has_privacy_guard`)
      - `encrypted_timestamp_le`: `[u8; 16]` (16B)
      - `created_at_ms_le`: `[u8; 8]` (8B)
      - `deletable_at_ms_le`: `[u8; 8]` (8B; `0` on spend hops where `tx.deletable_at` is absent, actual ms on genesis)
-     - `layer2_signature`: `[u8; 64]` (64B)
-   - `encrypted_payload` (fixed **265 bytes**): `hop_aead_nonce (24B) || ciphertext_and_poly1305_tag (225 + 16 = 241B)`.
+     - `layer2_signature`: `[u8; 64]` (64B, `HMC_TX_AUTH_V5`)
+   - `encrypted_payload` (fixed **361 bytes**): `hop_aead_nonce (24B) || ciphertext_and_poly1305_tag (321 + 16 = 337B)`.
 
-2. **Canonical `LockEntry` Binary Wire Format (Fixed `605` Bytes):**
-   Every lock entry stored on disk and transmitted in batches/responses is encoded as exactly **605 bytes** (`magic = b"HMLK"`, `version = 1`):
+2. **Canonical `LockEntry` Binary Wire Format (Fixed `701` Bytes):**
+   Every lock entry stored on disk and transmitted in batches/responses is encoded as exactly **701 bytes** (`magic = b"HMLK"`, `version = 1`):
 
    | Offset | Size | Field | Notes |
    |---|---|---|---|
@@ -412,15 +415,15 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
    | `203..267` | 64 | `causal_sig` | Ed25519 signature by `sender_pubkey` over `CausalOutputProof` |
    | `267..268` | 1 | `has_root_mig_sig` | `1u8` iff `depth == 0`, else `0u8` |
    | `268..332` | 64 | `root_mig_sig` | Ed25519 signature by `creator_mig_sk` (`HUMOCO_ROOT_MIG_AUTH_V1`), zeros if `depth > 0` |
-   | `332..597` | 265 | `encrypted_payload` | `nonce (24B) || XChaCha20-Poly1305 ciphertext + tag (241B)` |
-   | `597..605` | 8 | `pow_nonce` | `u64` LE solving `HUMOCO_LOCK_POW_V1` |
+   | `332..693` | 361 | `encrypted_payload` | `nonce (24B) || XChaCha20-Poly1305 ciphertext + tag (337B)` |
+   | `693..701` | 8 | `pow_nonce` | `u64` LE solving `HUMOCO_LOCK_POW_V1` |
 
    - **Canonical Identity Prefix & `entry_hash`:**
-     The leading **597 bytes** (`wire_bytes[0..597]`) define the lock identity excluding `pow_nonce`:
-     `entry_hash = SHA-256(b"HUMOCO_LOCK_ENTRY_V1" || wire_bytes[0..597])`
+     The leading **693 bytes** (`wire_bytes[0..693]`) define the lock identity excluding `pow_nonce`:
+     `entry_hash = SHA-256(b"HUMOCO_LOCK_ENTRY_V1" || wire_bytes[0..693])`
    - **Idempotency & Conflict Definition:**
-     - Slot exists and stored `wire_bytes[0..597] == incoming.wire_bytes[0..597]` → **idempotent `FirstWrite`**.
-     - Slot exists and stored `wire_bytes[0..597] != incoming.wire_bytes[0..597]` → **`ConflictSeen`** (returning the existing 605-byte `LockEntry`).
+     - Slot exists and stored `wire_bytes[0..693] == incoming.wire_bytes[0..693]` → **idempotent `FirstWrite`**.
+     - Slot exists and stored `wire_bytes[0..693] != incoming.wire_bytes[0..693]` → **`ConflictSeen`** (returning the existing 701-byte `LockEntry`).
 
 ### 6.5 Genesis-Ticket Endpoint (`POST /sync.php?lock_ticket`)
 
@@ -501,28 +504,28 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "anchor_id": "<64-hex>",
      "bucket": "<64-hex>",
      "recipient_nonce": "<64-hex>",
-     "entries": ["<1210-hex (605 bytes)>", "..."],
+     "entries": ["<1402-hex (701 bytes)>", "..."],
      "manifest": { "...": "AnchorManifest JSON, required if bucket does not yet exist" },
      "genesis_ticket": { "...": "GenesisTicket JSON, required if bucket does not yet exist" },
      "known_head_receipt": { "...": "Optional LockReceipt JSON from this server" }
    }
    ```
-   Bounds: `1 <= entries.len() <= 64`, non-zero `recipient_nonce`, each entry hex decodes to exactly 605 bytes.
+   Bounds: `1 <= entries.len() <= 64`, non-zero `recipient_nonce`, each entry hex decodes to exactly 701 bytes.
 
 4. **Server Validation & Execution Order (Single Atomic `redb` Write Tx / PHP Lock+Link):**
    1. **Rollback Check (before writes):** If `known_head_receipt` is supplied, verify its `lock_pub == S.lock_pub`, `bucket == request.bucket`, `sig` valid over `HUMOCO_LOCK_RECEIPT_V1`. (Unsigned or forged receipts are rejected with `400`/`401` and **never** freeze a bucket.) If the bucket exists and either `known.write_seq > local.write_seq` or (`known.write_seq == local.write_seq && known.bucket_head != local.bucket_head`), OR if `known_head_receipt` carries a valid signature for this bucket when the bucket is missing altogether: **immediately mark the bucket self-frozen (`BUCKET_SELF_FROZEN`)** and return **`409 Conflict`** (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
    2. **Frozen Check:** If bucket is already frozen (rotation or self-frozen), return `409 Conflict` (`{"error": "bucket_self_frozen" | "epoch_frozen", ...}`).
    3. **Bucket Creation (if absent):** Require valid `manifest` (`manifest.revision == 1`, `manifest.rev1_anchor_id() == anchor_id`, `manifest.servers` contains `S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `retain_until_quarter <= lock_max_retention_quarter`, `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_mig_pub, bucket_head_0, write_seq = 0)`.
    4. **Sequential Batch Entry Processing (`for idx, entry in entries`):**
-      - Parse 605-byte `LockEntry` (`magic == "HMLK"`, `version == 1`, valid `output_branch <= 1`).
+      - Parse 701-byte `LockEntry` (`magic == "HMLK"`, `version == 1`, valid `output_branch <= 1`).
       - Verify PoW (`HUMOCO_LOCK_POW_V1`).
       - Verify causal authorization:
         - If `depth == 0`: `parent_slot == [0u8; 32]`, `output_branch == 0`, `has_root_mig_sig == 1`, verify `root_mig_sig` against bucket's `creator_mig_pub` and `causal_sig` against `sender_pubkey`.
         - If `depth >= 1`: `has_root_mig_sig == 0`; load `parent` at `parent_slot` (from persisted bucket OR earlier committed entry `< idx` in this batch); require `depth == parent.depth + 1`; check `SHA3-256(entry.sender_pubkey) == parent.receiver_pubkey_hash` (for `output_branch == 0`) or `Some(SHA3-256(entry.sender_pubkey)) == parent.change_pubkey_hash` (for `output_branch == 1`); verify `causal_sig` against `entry.sender_pubkey`; check 1-child-slot-per-output rule: if `(parent_slot, output_branch)` already maps to `existing_slot != entry.slot`, reject with `409 Conflict` (`output_branch_already_claimed`).
       - Write-Once check on `entry.slot`:
         - **Absent:** Persist `entry`, record `(parent_slot, output_branch) -> entry.slot`, increment `write_seq` and advance `bucket_head` via `HUMOCO_BUCKET_STEP_V1`, sign `FirstWrite` `LockReceipt` (using current `write_seq`, `bucket_head`, `retain_until_quarter`, `recipient_nonce`), append to `results`.
-        - **Present with identical `wire_bytes[0..597]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
-        - **Present with differing `wire_bytes[0..597]`:** **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 605 bytes), and stop processing the batch (`conflict_index = idx`).
+        - **Present with identical `wire_bytes[0..693]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
+        - **Present with differing `wire_bytes[0..693]`:** **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
 
 5. **Batch Response JSON (`200 OK`):**
    ```json
@@ -549,7 +552,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
        "entry_index": 1,
        "slot": "<64-hex>",
        "receipt": { "kind": "conflict_seen", "...": "LockReceipt JSON" },
-       "competing_entry": "<1210-hex (605 bytes)>"
+       "competing_entry": "<1402-hex (701 bytes)>"
      }
    }
    ```

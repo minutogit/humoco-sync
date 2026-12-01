@@ -1630,7 +1630,7 @@ mod tests {
             change_pubkey_hash: None,
             causal_sig: [0u8; 64],
             root_mig_sig: Some([0u8; 64]),
-            encrypted_payload: [0u8; 265],
+            encrypted_payload: [0u8; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
             pow_nonce: pow,
         };
 
@@ -1712,7 +1712,7 @@ mod tests {
             change_pubkey_hash: None,
             causal_sig: [0u8; 64],
             root_mig_sig: Some([0u8; 64]),
-            encrypted_payload: [0u8; 265],
+            encrypted_payload: [0u8; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
             pow_nonce: pow,
         };
 

@@ -338,7 +338,7 @@ for i in $(seq 0 "$((SAMPLES - 1))"); do
   line="$(curl -s -o "$TMP_ROOT/get_slot.bin" -w '%{http_code}\t%{time_total}' "${READ_URL%/}/${rel}")"
   code="${line%%$'\t'*}"; tm="${line#*$'\t'}"
   sz="$(wc -c < "$TMP_ROOT/get_slot.bin" | tr -d ' ')"
-  if [[ "$code" == "200" && "$sz" == "605" ]]; then
+  if [[ "$code" == "200" && "$sz" == "701" ]]; then
     GET_OK=$((GET_OK + 1))
     echo "$tm" >> "$TMP_ROOT/lat_get.txt"
   fi
@@ -430,9 +430,9 @@ REPORT=$(cat <<EOF
 | Operation | Success | min | p50 | p95 | p99 |
 |---|---|---|---|---|---|
 | \`POST ?lock\` WAF Probe | ${PROBE_PASS}/${SAMPLES} | $(fmt_row "$PROBE_STATS" | sed 's/^| //;s/ |$//') |
-| \`POST ?lock\` FirstWrite (605B) | ${WRITE_OK}/${SAMPLES} | $(fmt_row "$WRITE_STATS" | sed 's/^| //;s/ |$//') |
+| \`POST ?lock\` FirstWrite (701B) | ${WRITE_OK}/${SAMPLES} | $(fmt_row "$WRITE_STATS" | sed 's/^| //;s/ |$//') |
 | \`POST ?lock\` Idempotent Retry | ${RETRY_OK}/${SAMPLES} | $(fmt_row "$RETRY_STATS" | sed 's/^| //;s/ |$//') |
-| Static \`GET *.lock\` (605B) | ${GET_OK}/${SAMPLES} | $(fmt_row "$GET_STATS" | sed 's/^| //;s/ |$//') |
+| Static \`GET *.lock\` (701B) | ${GET_OK}/${SAMPLES} | $(fmt_row "$GET_STATS" | sed 's/^| //;s/ |$//') |
 | Parallel Race (${CONCURRENCY}x on 1 slot) | ${RACE_OK} ok / ${RACE_CONF} conflict / ${RACE_ERR} err | $(fmt_row "$RACE_STATS" | sed 's/^| //;s/ |$//') |
 
 ## 3. Ready-to-Paste Row for \`docs/concepts/sync_double_spend_schutz_plan.md\` §6.8

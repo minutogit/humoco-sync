@@ -43,7 +43,7 @@ php/
 - `<pubkey64>.<channel>.bin`: Encrypted binary slot files.
 - `<blob_id>.media.bin`: Encrypted Priority-3 media blobs (excluded from `index.json`).
 - `.lock_key.php`: Server-generated Ed25519 lock signing key (`<?php __halt_compiler(); ?>`), isolated from slot state.
-- `locks/<YYYY-QN>/<B_S>/<file_S>.lock`: Immutable 605-byte write-once lock entries served statically with immutable cache headers.
+- `locks/<YYYY-QN>/<B_S>/<file_S>.lock`: Immutable 701-byte write-once lock entries served statically with immutable cache headers.
 - `anchors/<anchor_id>.bin`: Latest finalized `AnchorManifest` JSON for committee rotation discovery.
 - `.locks_meta/`: Internal bucket metadata, rotation state, nonces, and inode counters (denied via `.htaccess`).
 

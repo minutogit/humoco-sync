@@ -225,7 +225,7 @@ done
 assert_eq "$ok_cnt" "1" "Exactly 1 parallel writer wins FirstWrite"
 assert_eq "$conf_cnt" "15" "Remaining 15 parallel writers receive ConflictSeen"
 RACE_REL="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "race" --variant read_path)"
-assert_eq "$(curl -sf "${DATA1}/${RACE_REL}" | wc -c | tr -d ' ')" "605" "Winning static .lock file is intact (605B)"
+assert_eq "$(curl -sf "${DATA1}/${RACE_REL}" | wc -c | tr -d ' ')" "701" "Winning static .lock file is intact (701B)"
 
 echo "--- Test 2: Aborted client retry (ignore_user_abort(true) + idempotency) ---"
 ANCHOR_ABT="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "abort" --variant anchor_id)"
@@ -304,12 +304,12 @@ sig="$("$SERVER_BIN" sign-test sign-member --sk "$FRIEND2_SK" --method DELETE_AC
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-Drop-Pubkey: $FRIEND2_PK" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" "${URL2}/sync.php?account")" "200" "DELETE ?account succeeds for friend2"
 
 Q_REL0="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --quarter "$QTR" --anchor-tag "quota" --variant read_path_seq:0)"
-assert_eq "$(curl -sf "${DATA2}/${Q_REL0}" | wc -c | tr -d ' ')" "605" "Active 605B lock survives DELETE ?account & full inode budget"
+assert_eq "$(curl -sf "${DATA2}/${Q_REL0}" | wc -c | tr -d ' ')" "701" "Active 701B lock survives DELETE ?account & full inode budget"
 
 PURGE_AT="$(php -r "require '${DOC2}/lock_handler.php'; echo lock_purge_after_secs(${QTR});")"
 GC_BEFORE="$(php "${DOC2}/lock_handler.php" --gc --config="${DOC2}/config.php" --now="$((PURGE_AT - 1))")"
 assert_contains "$GC_BEFORE" "purged_buckets=0 purged_inodes=0" "GC 1s before retention deadline keeps bucket intact"
-assert_eq "$(curl -sf "${DATA2}/${Q_REL0}" | wc -c | tr -d ' ')" "605" "Lock remains readable 1s before retention expiry"
+assert_eq "$(curl -sf "${DATA2}/${Q_REL0}" | wc -c | tr -d ' ')" "701" "Lock remains readable 1s before retention expiry"
 
 GC_AFTER="$(php "${DOC2}/lock_handler.php" --gc --config="${DOC2}/config.php" --now="${PURGE_AT}")"
 assert_contains "$GC_AFTER" "purged_buckets=1 purged_inodes=5" "GC at Quartalsende + 30d purges expired bucket & 5 inodes"
@@ -351,7 +351,7 @@ php -r '
     $h = hash("sha256", "HUMOCO_LOCK_POW_V1" . $slot2 . $child2 . pack("V", 1) . pack("P", $nonce), true);
     if (ord($h[0]) === 0) break;
   }
-  $wire2 = "HMLK\x01" . $slot2 . $slot0 . "\x00" . pack("V", 1) . $child2 . $recv1Pub . $recv2Hash . "\x00" . str_repeat("\0", 32) . $csig . "\x00" . str_repeat("\0", 64) . str_repeat("\x67", 265) . pack("P", $nonce);
+  $wire2 = "HMLK\x01" . $slot2 . $slot0 . "\x00" . pack("V", 1) . $child2 . $recv1Pub . $recv2Hash . "\x00" . str_repeat("\0", 32) . $csig . "\x00" . str_repeat("\0", 64) . str_repeat("\x67", 361) . pack("P", $nonce);
   $req["entries"][] = bin2hex($wire2);
   file_put_contents($argv[2], json_encode($req, JSON_UNESCAPED_SLASHES));
 ' "$TMP_DIR/c1_init.json" "$TMP_DIR/c1_abort_claim.json"
@@ -511,7 +511,7 @@ php -r '
     $rmd = hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $slot . $genPk, true);
     $rsig = sodium_crypto_sign_detached($rmd, $cSk);
     for ($n = 0;; $n++) { $h = hash("sha256", "HUMOCO_LOCK_POW_V1" . $slot . $cl . pack("V", 0) . pack("P", $n), true); if (ord($h[0]) === 0) break; }
-    return bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . $genPk . $rh . "\x00" . str_repeat("\0", 32) . $csig . "\x01" . $rsig . str_repeat("\x44", 265) . pack("P", $n));
+    return bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . $genPk . $rh . "\x00" . str_repeat("\0", 32) . $csig . "\x01" . $rsig . str_repeat("\x44", 361) . pack("P", $n));
   };
   file_put_contents("$outDir/s07_rot_plan.json", json_encode([
     "sf_anchor" => $aSfHex, "sf_m1" => $mSf1, "sf_prop" => $propSf, "sf_entry" => $mkRootEntry($aSfHex),
@@ -851,7 +851,7 @@ B10_OUT="$(php -r '
     $rmd = hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $slot . $genPk, true);
     $rsig = sodium_crypto_sign_detached($rmd, $cSk);
     for ($n = 0;; $n++) { $h = hash("sha256", "HUMOCO_LOCK_POW_V1" . $slot . $cl . pack("V", 0) . pack("P", $n), true); if (ord($h[0]) === 0) break; }
-    return bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . $genPk . $rh . "\x00" . str_repeat("\0", 32) . $csig . "\x01" . $rsig . str_repeat("\x55", 265) . pack("P", $n));
+    return bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . $genPk . $rh . "\x00" . str_repeat("\0", 32) . $csig . "\x01" . $rsig . str_repeat("\x55", 361) . pack("P", $n));
   };
 
   $s1 = $mkSrv($u1, $pk1, $lp1); $s2 = $mkSrv($u2, $pk2, $lp2); $s3 = $mkSrv($u3, $pk3, $lp3);
@@ -1037,7 +1037,7 @@ B11_OUT="$(php -r '
     $hasRoot = ($depth === 0) ? "\x01" : "\x00";
     $rsig = ($depth === 0) ? sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $slot . $senderPk, true), $rootSk) : str_repeat("\0", 64);
     for ($n = 0;; $n++) { $h = hash("sha256", "HUMOCO_LOCK_POW_V1" . $slot . $cl . pack("V", $depth) . pack("P", $n), true); if (ord($h[0]) === 0) break; }
-    $wire = "HMLK\x01" . $slot . $pSlot32 . chr($ob) . pack("V", $depth) . $cl . $senderPk . $recvHash . "\x00" . str_repeat("\0", 32) . $csig . $hasRoot . $rsig . str_repeat("\x33", 265) . pack("P", $n);
+    $wire = "HMLK\x01" . $slot . $pSlot32 . chr($ob) . pack("V", $depth) . $cl . $senderPk . $recvHash . "\x00" . str_repeat("\0", 32) . $csig . $hasRoot . $rsig . str_repeat("\x33", 361) . pack("P", $n);
     return [$slot, bin2hex($wire)];
   };
 
@@ -1200,7 +1200,7 @@ B12_OUT="$(php -r '
   $cd = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . $a32 . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . sodium_crypto_sign_publickey($rkp) . $rHash . "\x00" . str_repeat("\0", 32), true);
   $rsig = sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $slot . sodium_crypto_sign_publickey($rkp), true), $cSk);
   for ($n = 0;; $n++) { $h = hash("sha256", "HUMOCO_LOCK_POW_V1" . $slot . $cl . pack("V", 0) . pack("P", $n), true); if (ord($h[0]) === 0) break; }
-  $hexE = bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . sodium_crypto_sign_publickey($rkp) . $rHash . "\x00" . str_repeat("\0", 32) . sodium_crypto_sign_detached($cd, sodium_crypto_sign_secretkey($rkp)) . "\x01" . $rsig . str_repeat("\x33", 265) . pack("P", $n));
+  $hexE = bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . sodium_crypto_sign_publickey($rkp) . $rHash . "\x00" . str_repeat("\0", 32) . sodium_crypto_sign_detached($cd, sodium_crypto_sign_secretkey($rkp)) . "\x01" . $rsig . str_repeat("\x33", 361) . pack("P", $n));
   $b1Hex = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . $a32 . hex2bin($lp1));
   $post("$u1/sync.php?lock", json_encode(["anchor_id" => $aid, "bucket" => $b1Hex, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$hexE], "manifest" => $m1, "genesis_ticket" => $tRes["ticket"], "known_head_receipt" => null]));
 
@@ -1354,8 +1354,8 @@ B14_GC_OUT="$(php -r '
   $b99 = str_repeat("aa", 32); $b20 = str_repeat("bb", 32);
   @mkdir($p["locks"] . "/9999-Q4/$b99", 0755, true);
   @mkdir($p["locks"] . "/2026-Q1/$b20", 0755, true);
-  file_put_contents($p["locks"] . "/9999-Q4/$b99/" . str_repeat("11", 32) . ".lock", str_repeat("x", 605));
-  file_put_contents($p["locks"] . "/2026-Q1/$b20/" . str_repeat("22", 32) . ".lock", str_repeat("y", 605));
+  file_put_contents($p["locks"] . "/9999-Q4/$b99/" . str_repeat("11", 32) . ".lock", str_repeat("x", 701));
+  file_put_contents($p["locks"] . "/2026-Q1/$b20/" . str_repeat("22", 32) . ".lock", str_repeat("y", 701));
   file_put_contents($p["meta"] . "/buckets/$b99.json", json_encode(["anchor_id" => str_repeat("01", 32), "retain_until_quarter" => 39999, "slots" => ["s1"], "conflicts" => []]));
   file_put_contents($p["meta"] . "/buckets/$b20.json", json_encode(["anchor_id" => str_repeat("02", 32), "retain_until_quarter" => 8104, "slots" => ["s2"], "conflicts" => []]));
   $purge9999 = lock_purge_after_secs(39999);
@@ -1547,8 +1547,8 @@ B15_OUT="$(php -r '
       if (ord(hash("sha256", $powPre . $pnLe, true)[0]) === 0) break;
       $pn++;
     }
-    $wire = "HMLK\x01" . $slot . $parentSlot . chr($ob) . pack("V", $depth) . $childLock . $senderPk . $recvHash . chr($hasChg) . $chg32 . $cSig . chr($hasRoot) . $rootSig . str_repeat("\x5A", 265) . $pnLe;
-    $eh = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wire, 0, 597), true);
+    $wire = "HMLK\x01" . $slot . $parentSlot . chr($ob) . pack("V", $depth) . $childLock . $senderPk . $recvHash . chr($hasChg) . $chg32 . $cSig . chr($hasRoot) . $rootSig . str_repeat("\x5A", 361) . $pnLe;
+    $eh = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wire, 0, 693), true);
     return ["slot" => $slot, "eh" => $eh, "hex" => bin2hex($wire), "wire" => $wire];
   };
 
@@ -1639,7 +1639,7 @@ assert_contains "$B15_OUT" '"r1_sigs_ok":true' "SYNC-S09-09: PHP FirstWrite Lock
 assert_contains "$B15_OUT" '"ill_chg_code":422' "SYNC-S09-09: PHP rejects output_branch=1 when parent change_pubkey_hash=None (422)"
 assert_contains "$B15_OUT" '"b1_ok":true' "SYNC-S09-09: PHP valid output_branch=1 change spend advances write_seq=3 & head3"
 assert_contains "$B15_OUT" '"cf_ok":true' "SYNC-S09-09: PHP ConflictSeen receipt sig & competing_entry match on branch=1"
-assert_contains "$B15_OUT" '"static_match":true' "SYNC-S09-09: PHP static .lock returns exact 605B bytes with ETag & immutable"
+assert_contains "$B15_OUT" '"static_match":true' "SYNC-S09-09: PHP static .lock returns exact 701B bytes with ETag & immutable"
 assert_contains "$B15_OUT" '"static_304":304' "SYNC-S09-09: PHP static .lock honors If-None-Match (304)"
 assert_contains "$B15_OUT" '"static_405":405' "SYNC-S09-09: PHP static .lock rejects POST with 405"
 
@@ -1754,8 +1754,8 @@ B16_OUT="$(php -r '
     $rs = ($depth === 0) ? sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $slot . $sPk, true), $rootSk) : str_repeat("\0", 64);
     $n = 0; $pre = "HUMOCO_LOCK_POW_V1" . $slot . $cl . pack("V", $depth);
     while (true) { if (ord(hash("sha256", $pre . pack("P", $n), true)[0]) === 0) break; $n++; }
-    $wire = "HMLK\x01" . $slot . $pSlot . chr($ob) . pack("V", $depth) . $cl . $sPk . $rHash . chr($hasChg) . $c32 . $cs . chr($hr) . $rs . str_repeat("\x66", 265) . pack("P", $n);
-    return ["slot" => $slot, "eh" => hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wire, 0, 597), true), "hex" => bin2hex($wire), "wire" => $wire];
+    $wire = "HMLK\x01" . $slot . $pSlot . chr($ob) . pack("V", $depth) . $cl . $sPk . $rHash . chr($hasChg) . $c32 . $cs . chr($hr) . $rs . str_repeat("\x66", 361) . pack("P", $n);
+    return ["slot" => $slot, "eh" => hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wire, 0, 693), true), "hex" => bin2hex($wire), "wire" => $wire];
   };
   $mkSyn = static function (string $lbl, mixed $nom = "creator") use ($kp): array {
     [$ask, $apk, $ahex] = $kp("B16_SA_$lbl");

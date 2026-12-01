@@ -171,7 +171,7 @@ enum SignTestCmd {
         #[arg(long)]
         issued: u64,
     },
-    /// Generate complete valid AnchorManifest + 605B LockEntry batch JSON for blackbox HTTP tests
+    /// Generate complete valid AnchorManifest + 701B LockEntry batch JSON for blackbox HTTP tests
     MakeLockSample {
         #[arg(long)]
         lock_pub: String,

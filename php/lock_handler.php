@@ -5,8 +5,8 @@
  */
 
 const LOCK_KEY_HEADER = "<?php http_response_code(403); __halt_compiler(); ?>\n";
-const LOCK_ENTRY_WIRE_LEN = 605;
-const LOCK_ENTRY_ID_LEN = 597;
+const LOCK_ENTRY_WIRE_LEN = 701;
+const LOCK_ENTRY_ID_LEN = 693;
 const LOCK_MAX_CHAIN_LEN = 64;
 const LOCK_SHA3_ABC_KAT = '3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532';
 
@@ -383,7 +383,7 @@ function lock_parse_entry(string $wireHex): ?array {
         'slot' => substr($wire, 5, 32), 'parentSlot' => $parentSlot, 'ob' => $ob, 'depth' => $depth,
         'childLock' => substr($wire, 74, 32), 'senderPub' => substr($wire, 106, 32), 'recvHash' => substr($wire, 138, 32),
         'hasChange' => $hasChange, 'changeHash' => $hasChange === 1 ? substr($wire, 171, 32) : null,
-        'causalSig' => substr($wire, 203, 64), 'rootMigSig' => $hasRoot === 1 ? substr($wire, 268, 64) : null, 'powNonceLe' => substr($wire, 597, 8),
+        'causalSig' => substr($wire, 203, 64), 'rootMigSig' => $hasRoot === 1 ? substr($wire, 268, 64) : null, 'powNonceLe' => substr($wire, LOCK_ENTRY_ID_LEN, 8),
     ];
 }
 

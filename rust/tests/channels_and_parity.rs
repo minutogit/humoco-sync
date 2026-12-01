@@ -1124,7 +1124,7 @@ async fn test_s04_static_lock_304_etag_members_capacity_and_fast_fail() {
         .unwrap()
         .to_string();
     let lock_bytes = lock_get.bytes().await.unwrap();
-    assert_eq!(lock_bytes.len(), 605);
+    assert_eq!(lock_bytes.len(), humoco_proto::LOCK_ENTRY_WIRE_LEN);
     assert_eq!(lock_etag, format!("\"{}\"", sha256_hex(&lock_bytes)));
 
     let lock_304 = srv

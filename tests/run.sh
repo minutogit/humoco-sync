@@ -186,9 +186,9 @@ verify_lock_crypto_json() {
           if (!is_array($r) || ($r["kind"] ?? "") !== "first_write" || ($r["lock_pub"] ?? "") !== $expLp || ($r["bucket"] ?? "") !== $req["bucket"] || ($r["recipient_nonce"] ?? "") !== $req["recipient_nonce"]) exit(1);
           $ws = $r["write_seq"] ?? null; $sig = $r["sig"] ?? "";
           if (!is_int($ws) || $ws <= 0 || !is_string($sig) || preg_match("/\\A[0-9a-f]{128}\\z/", $sig) !== 1) exit(1);
-          $wBin = hex2bin($entries[$i]); if ($wBin === false || strlen($wBin) !== 605) exit(1);
+          $wBin = hex2bin($entries[$i]); if ($wBin === false || strlen($wBin) !== 701) exit(1);
           $slotBin = substr($wBin, 5, 32);
-          $ehBin = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wBin, 0, 597), true);
+          $ehBin = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wBin, 0, 693), true);
           $head = hash("sha256", "HUMOCO_BUCKET_STEP_V1" . $head . pack("P", $ws) . $slotBin . $ehBin, true);
           if ($mode === "batch" && ($ws !== ($i + 1) || ($r["bucket_head"] ?? "") !== bin2hex($head))) exit(1);
           $pre = "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($expLp) . $bBin . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . hex2bin($r["entry_hash"]) . pack("v", $q) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($req["recipient_nonce"]);
@@ -203,12 +203,12 @@ verify_lock_crypto_json() {
         $c = $resp["conflict"] ?? null;
         if (!is_array($c) || ($c["entry_index"] ?? -1) !== 0) exit(1);
         $compHex = $c["competing_entry"] ?? "";
-        if (!is_string($compHex) || strlen($compHex) !== 1210 || !in_array($compHex, $oReq["entries"] ?? [], true)) exit(1);
+        if (!is_string($compHex) || strlen($compHex) !== 1402 || !in_array($compHex, $oReq["entries"] ?? [], true)) exit(1);
         $compBin = hex2bin($compHex);
         $r = $c["receipt"] ?? null;
         if (!is_array($r) || ($r["kind"] ?? "") !== "conflict_seen" || ($r["lock_pub"] ?? "") !== $expLp || ($r["bucket"] ?? "") !== ($cReq["bucket"] ?? "") || ($r["recipient_nonce"] ?? "") !== ($cReq["recipient_nonce"] ?? "")) exit(1);
         if (($r["slot"] ?? "") !== bin2hex(substr($compBin, 5, 32)) || ($r["child_lock"] ?? "") !== bin2hex(substr($compBin, 74, 32))) exit(1);
-        $eh = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($compBin, 0, 597), true);
+        $eh = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($compBin, 0, 693), true);
         if (($r["entry_hash"] ?? "") !== bin2hex($eh)) exit(1);
         $q = (int)$r["retain_until_quarter"]; $ws = (int)$r["write_seq"]; $sig = $r["sig"] ?? "";
         $pre = "HUMOCO_LOCK_RECEIPT_V1\x01" . hex2bin($expLp) . hex2bin($r["bucket"]) . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . $eh . pack("v", $q) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($r["recipient_nonce"]);
@@ -1147,11 +1147,11 @@ run_blackbox_protocol_suite() {
   }' "$TMP_ROOT/lock_conflict.json" > "$TMP_ROOT/lock_bad_causal_${label}.json"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/lock_bad_causal_${label}.json" "${endpoint}?lock")" "422" "POST ?lock rejects corrupted causal_sig with 422"
 
-  # Static .lock read: exact 605B bytes, ETag, Cache-Control: immutable, If-None-Match 304, POST 405
+  # Static .lock read: exact 701B bytes, ETag, Cache-Control: immutable, If-None-Match 304, POST 405
   local lock_read_rel static_len static_etag static_hdrs
   lock_read_rel="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --variant read_path)"
   static_len="$(curl -sf -D "$TMP_ROOT/lock_static_hdrs_${label}.txt" -o "$TMP_ROOT/lock_static_${label}.bin" "${data_url}/${lock_read_rel}" && wc -c < "$TMP_ROOT/lock_static_${label}.bin" | tr -d ' ')"
-  assert_eq "$static_len" "605" "Static lock read returns exact 605-byte wire entry"
+  assert_eq "$static_len" "701" "Static lock read returns exact 701-byte wire entry"
   static_hdrs="$(tr -d '\r' < "$TMP_ROOT/lock_static_hdrs_${label}.txt" | tr '[:upper:]' '[:lower:]')"
   assert_contains "$static_hdrs" "etag:" "Static lock read includes ETag header"
   assert_contains "$static_hdrs" "immutable" "Static lock read includes Cache-Control: immutable"
@@ -1167,7 +1167,7 @@ run_blackbox_protocol_suite() {
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
     -H "X-Drop-Pubkey: $del_bb_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $del_bb_sig" \
     "${endpoint}?account")" "200" "DELETE ?account succeeds without touching Lock Channel"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${lock_read_rel}")" "200" "Static 605B .lock file survives DELETE ?account"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${lock_read_rel}")" "200" "Static 701B .lock file survives DELETE ?account"
 
   echo "=== Group 11 ($label): Rotation Pre-Freeze, Veto & Timelock Parity ==="
   local s2_dum_sk s2_dum_pk anchor_g11
@@ -1338,7 +1338,7 @@ EOF
 
   local r2_rel
   r2_rel="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant read_path_seq:0)"
-  assert_eq "$(curl -sf "${u2}/humoco_sync_data/${r2_rel}" | wc -c | tr -d ' ')" "605" "Imported slot migrated onto S2 static read URL (605B)"
+  assert_eq "$(curl -sf "${u2}/humoco_sync_data/${r2_rel}" | wc -c | tr -d ' ')" "701" "Imported slot migrated onto S2 static read URL (701B)"
 
   "$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk2" --quarter "$qtr" --ticket-json "$r_dir/tresp.json" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant seq:1 > "$r_dir/b1_s2.json"
 

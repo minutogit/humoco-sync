@@ -341,7 +341,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
     assert_eq!(resp1.receipts[2].write_seq, 3);
     assert!(resp1.receipts.iter().all(|r| r.verify_signature()));
 
-    // Static read fetches exact 605 bytes for e0_v1
+    // Static read fetches exact 701 bytes for e0_v1
     let q_str = humoco_proto::format_quarter(quarter).unwrap();
     let file_s = hex::encode(humoco_proto::derive_slot_file_id(&e0_v1.slot, &lock_pub));
     let read_url = format!(
@@ -1618,7 +1618,7 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
     assert_eq!(info_60["lock"]["used_inodes"], 3);
     assert_eq!(info_60["lock"]["inode_warning"], false);
 
-    // 7. 4th slot reaches 4/5 = 80% -> inode_warning becomes true! Also verify static .lock 605B + ETag + 304 + 405
+    // 7. 4th slot reaches 4/5 = 80% -> inode_warning becomes true! Also verify static .lock 701B + ETag + 304 + 405
     let grand_child = sign_lock_entry_helper(
         anchor_id,
         [0x40; 32],
