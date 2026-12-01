@@ -396,7 +396,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                 (
                     "post".to_string(),
                     ChannelQuotaConfig {
-                        max_bytes: 131_072,
+                        max_bytes: 262_144,
                         ttl_days: 30,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -1139,5 +1139,21 @@ mod tests {
         ex.server.admin_pubkey = "b".repeat(64);
         ex.normalize();
         ex.validate().expect("config.example.toml must validate");
+    }
+
+    #[test]
+    fn free_profile_post_max_bytes_supports_multi_hop_proof_chains() {
+        let profiles = default_profiles();
+        let free = profiles.get("free").expect("free profile must exist");
+        assert_eq!(free.channels.get("post").expect("post channel").max_bytes, 262_144);
+        assert_eq!(free.channels.get("wot").expect("wot channel").max_bytes, 131_072);
+
+        let example_raw = include_str!("../../config.example.toml");
+        let ex: Config = toml::from_str(example_raw).expect("parse config.example.toml");
+        let ex_free = ex.profiles.get("free").expect("example free profile");
+        assert_eq!(
+            ex_free.channels.get("post").expect("example post channel").max_bytes,
+            262_144
+        );
     }
 }

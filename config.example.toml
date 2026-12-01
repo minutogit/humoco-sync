@@ -95,7 +95,7 @@ max_bytes = 524288
 ttl_days = 180
 
 [profiles.free.channels.post]
-max_bytes = 131072
+max_bytes = 262144
 ttl_days = 30
 
 [profiles.free.channels.media]
