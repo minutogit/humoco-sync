@@ -262,12 +262,11 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
         .unwrap();
 
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
-    let admin_pub_bytes = admin_sk.verifying_key().to_bytes();
     let creator_mig_sk = SigningKey::from_bytes(&[40u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
     let manifest =
-        build_single_server_manifest(admin_pub_bytes, lock_pub, creator_mig_pub, quarter);
+        build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
 
@@ -564,7 +563,8 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
     let (anchor_id, bucket, lock_pub, manifest, ticket, e0_v1, e1_v1) = {
         let db = humoco_sync_server::db::SyncDb::open(&db_path, "").unwrap();
         let lp = db.lock_pubkey_bytes().unwrap();
-        let man = build_single_server_manifest([9u8; 32], lp, creator_mig_pub, quarter);
+        let admin_sk_local = SigningKey::from_bytes(&[9u8; 32]);
+        let man = build_single_server_manifest(&admin_sk_local, lp, creator_mig_pub, quarter);
         let aid = man.rev1_anchor_id().unwrap();
         let bkt = humoco_proto::derive_bucket(&aid, &lp);
 
@@ -693,11 +693,10 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
 async fn test_s01_output_branch_claimed_aborts_partial_batch_atomically() {
     let (admin_sk, _, srv) = start_lock_test_server(true, None).await;
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
-    let admin_pub = admin_sk.verifying_key().to_bytes();
     let creator_mig_sk = SigningKey::from_bytes(&[121u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 3).unwrap();
-    let manifest = build_single_server_manifest(admin_pub, lock_pub, creator_mig_pub, quarter);
+    let manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
     let bucket_hex = hex::encode(bucket);
@@ -920,18 +919,17 @@ async fn test_s01_max_buckets_enforced_on_ticket_and_batch_creation() {
     let srv = TestServer::start(cfg).await;
 
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
-    let admin_pub = admin_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 3).unwrap();
 
     let cmig1_sk = SigningKey::from_bytes(&[161u8; 32]);
     let cmig1_pub = cmig1_sk.verifying_key().to_bytes();
-    let m1 = build_single_server_manifest(admin_pub, lock_pub, cmig1_pub, quarter);
+    let m1 = build_single_server_manifest(&admin_sk, lock_pub, cmig1_pub, quarter);
     let aid1 = m1.rev1_anchor_id().unwrap();
     let b1 = humoco_proto::derive_bucket(&aid1, &lock_pub);
 
     let cmig2_sk = SigningKey::from_bytes(&[162u8; 32]);
     let cmig2_pub = cmig2_sk.verifying_key().to_bytes();
-    let m2 = build_single_server_manifest(admin_pub, lock_pub, cmig2_pub, quarter);
+    let m2 = build_single_server_manifest(&admin_sk, lock_pub, cmig2_pub, quarter);
     let aid2 = m2.rev1_anchor_id().unwrap();
     let b2 = humoco_proto::derive_bucket(&aid2, &lock_pub);
 
@@ -1340,7 +1338,7 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
     let (creator_mig_sk, _creator_mig_pk_hex) = gen_keypair();
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest = build_single_server_manifest(
-        hex::decode(&admin_pk).unwrap().try_into().unwrap(),
+        &admin_sk,
         lock_pub_bytes,
         creator_mig_pub,
         quarter,
@@ -1365,7 +1363,7 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
     let (creator_mig_sk, _creator_mig_pk_hex) = gen_keypair();
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let manifest = build_single_server_manifest(
-        hex::decode(&admin_pk).unwrap().try_into().unwrap(),
+        &admin_sk,
         lock_pub_bytes,
         creator_mig_pub,
         quarter,
@@ -1702,4 +1700,113 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
 
     let static_405 = srv.client.post(&lock_url).send().await.unwrap();
     assert_eq!(static_405.status().as_u16(), 405);
+}
+
+#[tokio::test]
+async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_url() {
+    let (admin_sk, _, srv) = start_lock_test_server(true, None).await;
+    let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
+    let creator_mig_sk = SigningKey::from_bytes(&[199u8; 32]);
+    let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+
+    // Valid baseline manifest establishes anchor_id and proves POST ?lock path executes.
+    let valid_manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
+    let anchor_id = valid_manifest.rev1_anchor_id().unwrap();
+    let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
+    let ticket = issue_pow_ticket_http(&srv, anchor_id, quarter).await;
+    let g_sk = SigningKey::from_bytes(&[200u8; 32]);
+    let e0 = sign_lock_entry_helper(
+        anchor_id,
+        [0x88; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0x89; 32],
+        &g_sk,
+        [0x90; 32],
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    let entry_hex = e0.to_wire_hex().unwrap();
+
+    // Case 1: Attacker mutates write_url without valid admin locator_sig -> rejected with 400.
+    let mut tampered_manifest = valid_manifest.clone();
+    tampered_manifest.servers[0].write_url = "https://attacker.example/sync.php".to_string();
+    let bad_sig_resp = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(anchor_id),
+            "bucket": hex::encode(bucket),
+            "recipient_nonce": hex::encode([0x51; 32]),
+            "entries": [&entry_hex],
+            "manifest": tampered_manifest,
+            "genesis_ticket": &ticket,
+            "known_head_receipt": serde_json::Value::Null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sig_resp.status().as_u16(), 400);
+    let bad_sig_body: serde_json::Value = bad_sig_resp.json().await.unwrap();
+    assert!(
+        bad_sig_body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("manifest") || e.contains("locator") || e.contains("Invalid")),
+        "unexpected 400 error body for tampered locator_sig: {bad_sig_body}"
+    );
+
+    // Case 2: Non-loopback cleartext http:// URL even if admin-signed -> rejected with 400.
+    let http_signed_entry = signed_server_entry(
+        "http://evil.example/sync.php",
+        "https://evil.example/data",
+        &admin_sk,
+        lock_pub,
+        humoco_proto::NominatedBy::Creator,
+    );
+    let mut http_manifest = valid_manifest.clone();
+    http_manifest.servers = vec![http_signed_entry];
+    let bad_url_resp = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(anchor_id),
+            "bucket": hex::encode(bucket),
+            "recipient_nonce": hex::encode([0x52; 32]),
+            "entries": [&entry_hex],
+            "manifest": http_manifest,
+            "genesis_ticket": &ticket,
+            "known_head_receipt": serde_json::Value::Null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_url_resp.status().as_u16(), 400);
+    let bad_url_body: serde_json::Value = bad_url_resp.json().await.unwrap();
+    assert!(
+        bad_url_body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("write_url") || e.contains("Invalid")),
+        "unexpected 400 error body for non-loopback http:// URL: {bad_url_body}"
+    );
+
+    // Positive control: untouched signed manifest commits cleanly.
+    let ok_resp = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(anchor_id),
+            "bucket": hex::encode(bucket),
+            "recipient_nonce": hex::encode([0x53; 32]),
+            "entries": [&entry_hex],
+            "manifest": valid_manifest,
+            "genesis_ticket": &ticket,
+            "known_head_receipt": serde_json::Value::Null,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 200);
 }

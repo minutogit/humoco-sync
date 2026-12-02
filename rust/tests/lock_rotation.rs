@@ -2087,13 +2087,13 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
     let (lp1, manifest, anchor_id, bucket1, ticket1, e0, e1, e2, receipt_seq2) = {
         let db1 = humoco_sync_server::db::SyncDb::open(&db1_path, "").unwrap();
         let lp1 = db1.lock_pubkey_bytes().unwrap();
-        let e_s1 = humoco_proto::ServerEntry {
-            write_url: "https://s1.example/sync.php".to_string(),
-            read_url: "https://s1.example/humoco_sync_data".to_string(),
-            admin_pub: a1_sk.verifying_key().to_bytes(),
-            lock_pub: lp1,
-            nominated_by: humoco_proto::NominatedBy::Creator,
-        };
+        let e_s1 = signed_server_entry(
+            "https://s1.example/sync.php",
+            "https://s1.example/humoco_sync_data",
+            &a1_sk,
+            lp1,
+            humoco_proto::NominatedBy::Creator,
+        );
         let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
         let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Guarantor(0));
         let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Guarantor(0));
@@ -4056,22 +4056,22 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
     };
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
-    let e_s2 = humoco_proto::ServerEntry {
-        write_url: "https://s2.example/sync.php".to_string(),
-        read_url: "https://s2.example/humoco_sync_data".to_string(),
-        admin_pub: a2_sk.verifying_key().to_bytes(),
-        lock_pub: lp2,
-        nominated_by: humoco_proto::NominatedBy::Creator,
-    };
+    let e_s2 = signed_server_entry(
+        "https://s2.example/sync.php",
+        "https://s2.example/humoco_sync_data",
+        &a2_sk,
+        lp2,
+        humoco_proto::NominatedBy::Creator,
+    );
     let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
     let e_s5a = server_entry_for_test(&s5a, &a5a_sk, humoco_proto::NominatedBy::Creator);
-    let e_s5b = humoco_proto::ServerEntry {
-        write_url: "https://s5b.example/sync.php".to_string(),
-        read_url: "https://s5b.example/humoco_sync_data".to_string(),
-        admin_pub: a5b_sk.verifying_key().to_bytes(),
-        lock_pub: lp5b,
-        nominated_by: humoco_proto::NominatedBy::Creator,
-    };
+    let e_s5b = signed_server_entry(
+        "https://s5b.example/sync.php",
+        "https://s5b.example/humoco_sync_data",
+        &a5b_sk,
+        lp5b,
+        humoco_proto::NominatedBy::Creator,
+    );
 
     let cmig_sk = SigningKey::from_bytes(&[191u8; 32]);
     let cmig_pub = cmig_sk.verifying_key().to_bytes();
@@ -4594,14 +4594,13 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
 #[tokio::test]
 async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity() {
     let (admin_sk, _admin_pk, cold2) = start_lock_test_server(true, None).await;
-    let admin_pub = admin_sk.verifying_key().to_bytes();
     let creator_mig_sk = SigningKey::from_bytes(&[171u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
     let now = unix_now();
     let g_sk = SigningKey::from_bytes(&[172u8; 32]);
     let cold2_pub = cold2.state.db.lock_pubkey_bytes().unwrap();
-    let cold2_man = build_single_server_manifest(admin_pub, cold2_pub, creator_mig_pub, quarter);
+    let cold2_man = build_single_server_manifest(&admin_sk, cold2_pub, creator_mig_pub, quarter);
     let cold2_aid = cold2_man.rev1_anchor_id().unwrap();
     let cold2_ahex = hex::encode(cold2_aid);
     let cold2_bkt = humoco_proto::derive_bucket(&cold2_aid, &cold2_pub);
@@ -4639,7 +4638,7 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
     let _cold2_rcpt: humoco_proto::LockReceipt =
         serde_json::from_value(cold2_ok["receipts"][0].clone()).unwrap();
     let past_q = humoco_proto::encode_quarter(2025, 1).unwrap();
-    let past_man = build_single_server_manifest(admin_pub, cold2_pub, creator_mig_pub, past_q);
+    let past_man = build_single_server_manifest(&admin_sk, cold2_pub, creator_mig_pub, past_q);
     let past_aid = past_man.rev1_anchor_id().unwrap();
     let past_ahex = hex::encode(past_aid);
     let past_bkt = humoco_proto::derive_bucket(&past_aid, &cold2_pub);

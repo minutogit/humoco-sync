@@ -1065,7 +1065,7 @@ run_blackbox_protocol_suite() {
   fi
 
   local bb_quarter=8125 anchor_bb unauth_tkt_sk unauth_tkt_pk sig_bad_tkt
-  anchor_bb="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --variant anchor_id)"
+  anchor_bb="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --admin-sk "$admin_sk" --quarter "$bb_quarter" --variant anchor_id)"
   printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$anchor_bb" "$bb_quarter" > "$TMP_ROOT/ticket_req.json"
 
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${endpoint}?lock_ticket")" "405" "GET ?lock_ticket returns 405"
@@ -1104,7 +1104,7 @@ run_blackbox_protocol_suite() {
   verify_lock_crypto_json "ticket" "POST ?lock_ticket GenesisTicket Ed25519 sig verifies" "$TMP_ROOT/ticket_resp.json" "$lock_pub_bb" "$anchor_bb" "$bb_quarter"
 
   # Submit unauthenticated PoS batch (depth=0 + depth=1), verify receipts, bucket_head chain, idempotency, conflict, and error paths
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/ticket_resp.json" --variant init > "$TMP_ROOT/lock_batch.json"
+  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --admin-sk "$admin_sk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/ticket_resp.json" --variant init > "$TMP_ROOT/lock_batch.json"
   local bb_bucket
   bb_bucket="$(sed -n 's/.*"bucket":"\([0-9a-f]\{64\}\)".*/\1/p' "$TMP_ROOT/lock_batch.json")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
@@ -1123,7 +1123,7 @@ run_blackbox_protocol_suite() {
   assert_contains "$lock_retry_resp" '"write_seq":2' "POST ?lock retry is idempotent at write_seq=2"
   verify_lock_crypto_json "batch_retry" "POST ?lock idempotent retry FirstWrite receipt sigs verify" "$TMP_ROOT/lock_retry_resp_${label}.json" "$TMP_ROOT/lock_batch.json" "$lock_pub_bb"
 
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/ticket_resp.json" --variant conflict > "$TMP_ROOT/lock_conflict.json"
+  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --admin-sk "$admin_sk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/ticket_resp.json" --variant conflict > "$TMP_ROOT/lock_conflict.json"
   local lock_conflict_resp
   lock_conflict_resp="$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/lock_conflict.json" "${endpoint}?lock")"
   printf '%s' "$lock_conflict_resp" > "$TMP_ROOT/lock_conflict_resp_${label}.json"
@@ -1149,7 +1149,7 @@ run_blackbox_protocol_suite() {
 
   # Static .lock read: exact 701B bytes, ETag, Cache-Control: immutable, If-None-Match 304, POST 405
   local lock_read_rel static_len static_etag static_hdrs
-  lock_read_rel="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --variant read_path)"
+  lock_read_rel="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --admin-sk "$admin_sk" --quarter "$bb_quarter" --variant read_path)"
   static_len="$(curl -sf -D "$TMP_ROOT/lock_static_hdrs_${label}.txt" -o "$TMP_ROOT/lock_static_${label}.bin" "${data_url}/${lock_read_rel}" && wc -c < "$TMP_ROOT/lock_static_${label}.bin" | tr -d ' ')"
   assert_eq "$static_len" "701" "Static lock read returns exact 701-byte wire entry"
   static_hdrs="$(tr -d '\r' < "$TMP_ROOT/lock_static_hdrs_${label}.txt" | tr '[:upper:]' '[:lower:]')"
@@ -1173,8 +1173,8 @@ run_blackbox_protocol_suite() {
   local s2_dum_sk s2_dum_pk anchor_g11
   read -r s2_dum_sk s2_dum_pk <<< "$("$helper_bin" sign-test keygen)"
   "$helper_bin" sign-test rotation make-manifest \
-    --s1-lock-pub "$lock_pub_bb" --s1-admin-pub "$admin_pk" --s1-url "$base_url" \
-    --s2-lock-pub "$s2_dum_pk" --s2-admin-pub "$s2_dum_pk" --s2-url "http://127.0.0.1:1" \
+    --s1-lock-pub "$lock_pub_bb" --s1-admin-pub "$admin_pk" --s1-admin-sk "$admin_sk" --s1-url "$base_url" \
+    --s2-lock-pub "$s2_dum_pk" --s2-admin-pub "$s2_dum_pk" --s2-admin-sk "$s2_dum_sk" --s2-url "http://127.0.0.1:1" \
     --quarter "$bb_quarter" --anchor-tag "${label}-g11" > "$TMP_ROOT/g11_manifest_${label}.json"
   anchor_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant anchor_id)"
   printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$anchor_g11" "$bb_quarter" > "$TMP_ROOT/g11_treq.json"
@@ -1290,8 +1290,8 @@ EOF
   lp1="$(curl -sf "${u1}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
   lp2="$(curl -sf "${u2}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
   "$helper_bin" sign-test rotation make-manifest \
-    --s1-lock-pub "$lp1" --s1-admin-pub "$r_pk1" --s1-url "$u1" \
-    --s2-lock-pub "$lp2" --s2-admin-pub "$r_pk2" --s2-url "$u2" \
+    --s1-lock-pub "$lp1" --s1-admin-pub "$r_pk1" --s1-admin-sk "$r_sk1" --s1-url "$u1" \
+    --s2-lock-pub "$lp2" --s2-admin-pub "$r_pk2" --s2-admin-sk "$r_sk2" --s2-url "$u2" \
     --quarter "$qtr" --anchor-tag "${label}-e2e" > "$r_dir/manifest.json"
   anchor_e2e="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp1" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant anchor_id)"
 

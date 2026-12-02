@@ -186,12 +186,12 @@ LOCK_PUB="$(curl -sf "${URL1}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"
 QTR=8125
 
 echo "--- Test 1: 16-way parallel writer race on identical slot (link() + mkdir lock) ---"
-ANCHOR_RACE="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "race" --variant anchor_id)"
+ANCHOR_RACE="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --anchor-tag "race" --variant anchor_id)"
 assert_eq "$(issue_ticket "$URL1" "$ADMIN_SK" "$ADMIN_PK" "$ANCHOR_RACE" "$QTR" "$TMP_DIR/race_ticket.json")" "200" "Issued GenesisTicket for race test"
 
 mkdir -p "$TMP_DIR/race"
 for i in $(seq 0 15); do
-  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/race_ticket.json" --anchor-tag "race" --variant "race:${i}" > "$TMP_DIR/race/req_${i}.json"
+  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/race_ticket.json" --anchor-tag "race" --variant "race:${i}" > "$TMP_DIR/race/req_${i}.json"
 done
 
 pids=()
@@ -224,13 +224,13 @@ for i in $(seq 0 15); do
 done
 assert_eq "$ok_cnt" "1" "Exactly 1 parallel writer wins FirstWrite"
 assert_eq "$conf_cnt" "15" "Remaining 15 parallel writers receive ConflictSeen"
-RACE_REL="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "race" --variant read_path)"
+RACE_REL="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --anchor-tag "race" --variant read_path)"
 assert_eq "$(curl -sf "${DATA1}/${RACE_REL}" | wc -c | tr -d ' ')" "701" "Winning static .lock file is intact (701B)"
 
 echo "--- Test 2: Aborted client retry (ignore_user_abort(true) + idempotency) ---"
-ANCHOR_ABT="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "abort" --variant anchor_id)"
+ANCHOR_ABT="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --anchor-tag "abort" --variant anchor_id)"
 assert_eq "$(issue_ticket "$URL1" "$ADMIN_SK" "$ADMIN_PK" "$ANCHOR_ABT" "$QTR" "$TMP_DIR/abt_ticket.json")" "200" "Issued ticket for abort test"
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/abt_ticket.json" --anchor-tag "abort" --variant "seq:0" > "$TMP_DIR/abt_req.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/abt_ticket.json" --anchor-tag "abort" --variant "seq:0" > "$TMP_DIR/abt_req.json"
 curl --max-time 0.002 -s -o /dev/null -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/abt_req.json" "${URL1}/sync.php?lock" || true
 sleep 0.25
 ABT_RETRY="$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/abt_req.json" "${URL1}/sync.php?lock")"
@@ -238,26 +238,26 @@ assert_contains "$ABT_RETRY" '"status":"ok"' "Retry after aborted connection suc
 assert_contains "$ABT_RETRY" '"kind":"first_write"' "Retry receives FirstWrite (never treated as conflict)"
 
 echo "--- Test 3: Simulated hoster snapshot rollback triggers Self-Freeze ---"
-ANCHOR_RB="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "rollback" --variant anchor_id)"
+ANCHOR_RB="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --anchor-tag "rollback" --variant anchor_id)"
 assert_eq "$(issue_ticket "$URL1" "$ADMIN_SK" "$ADMIN_PK" "$ANCHOR_RB" "$QTR" "$TMP_DIR/rb_ticket.json")" "200" "Issued ticket for rollback test"
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:0" > "$TMP_DIR/rb_b0.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:0" > "$TMP_DIR/rb_b0.json"
 assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_b0.json" "${URL1}/sync.php?lock")" '"write_seq":1' "Committed write_seq=1 before backup snapshot"
 
 cp -a "${DOC1}/humoco_sync_data" "${TMP_DIR}/rollback_snapshot"
 
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:1" > "$TMP_DIR/rb_b1.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:1" > "$TMP_DIR/rb_b1.json"
 curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_b1.json" "${URL1}/sync.php?lock" > "$TMP_DIR/rb_head2.json"
 assert_contains "$(cat "$TMP_DIR/rb_head2.json")" '"write_seq":2' "Captured server-signed receipt at write_seq=2"
 
 rm -rf "${DOC1}/humoco_sync_data"
 cp -a "${TMP_DIR}/rollback_snapshot" "${DOC1}/humoco_sync_data"
 
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --receipt-json "$TMP_DIR/rb_head2.json" --anchor-tag "rollback" --variant "seq:2" > "$TMP_DIR/rb_detect.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --receipt-json "$TMP_DIR/rb_head2.json" --anchor-tag "rollback" --variant "seq:2" > "$TMP_DIR/rb_detect.json"
 RB_CODE="$(curl -s -o "$TMP_DIR/rb_detect_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_detect.json" "${URL1}/sync.php?lock")"
 assert_eq "$RB_CODE" "409" "Client presenting write_seq=2 receipt after rollback triggers 409"
 assert_contains "$(cat "$TMP_DIR/rb_detect_resp.json")" '"bucket_self_frozen"' "Bucket enters Self-Frozen state"
 
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:3" > "$TMP_DIR/rb_after.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --admin-sk "$ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/rb_ticket.json" --anchor-tag "rollback" --variant "seq:3" > "$TMP_DIR/rb_after.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/rb_after.json" "${URL1}/sync.php?lock")" "409" "Self-frozen bucket rejects subsequent writes (409)"
 
 stop_php_server
@@ -280,22 +280,22 @@ for ch in lock card; do
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $ADMIN2_PK" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$TMP_DIR/f2.json" "${URL2}/sync.php?members&channel=${ch}")" "200" "Authorized friend2 in channel $ch"
 done
 
-ANCHOR_Q="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --quarter "$QTR" --anchor-tag "quota" --variant anchor_id)"
+ANCHOR_Q="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --admin-sk "$ADMIN2_SK" --quarter "$QTR" --anchor-tag "quota" --variant anchor_id)"
 printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$ANCHOR_Q" "$QTR" > "$TMP_DIR/qt_req.json"
 ts="$(date +%s)"; nonce="$(rand_nonce)"
 sig="$("$SERVER_BIN" sign-test sign-member --sk "$FRIEND2_SK" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$TMP_DIR/qt_req.json")"
 curl -sf -X POST -H "X-Drop-Pubkey: $FRIEND2_PK" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/qt_req.json" "${URL2}/sync.php?lock_ticket" > "$TMP_DIR/qt_resp.json"
 
 for i in 0 1 2 3; do
-  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/qt_resp.json" --anchor-tag "quota" --variant "seq:${i}" > "$TMP_DIR/q_s${i}.json"
+  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --admin-sk "$ADMIN2_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/qt_resp.json" --anchor-tag "quota" --variant "seq:${i}" > "$TMP_DIR/q_s${i}.json"
   assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/q_s${i}.json" "${URL2}/sync.php?lock")" '"status":"ok"' "Committed quota slot $i (4/5 = 80%)"
 done
 assert_contains "$(curl -sf "${URL2}/sync.php?info")" '"inode_warning":true' "GET ?info flags inode_warning=true at 80% budget"
 
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/qt_resp.json" --anchor-tag "quota" --variant "seq:4" > "$TMP_DIR/q_s4.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --admin-sk "$ADMIN2_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/qt_resp.json" --anchor-tag "quota" --variant "seq:4" > "$TMP_DIR/q_s4.json"
 assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/q_s4.json" "${URL2}/sync.php?lock")" '"status":"ok"' "Committed 5th slot (100% budget)"
 
-ANCHOR_Q2="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --quarter "$QTR" --anchor-tag "quota-full" --variant anchor_id)"
+ANCHOR_Q2="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --admin-sk "$ADMIN2_SK" --quarter "$QTR" --anchor-tag "quota-full" --variant anchor_id)"
 assert_eq "$(issue_ticket "$URL2" "$ADMIN2_SK" "$ADMIN2_PK" "$ANCHOR_Q2" "$QTR" "$TMP_DIR/qt_full.json")" "507" "New POST ?lock_ticket rejected with 507 at 100% inode budget"
 
 # Friend deletes own account -> active locks MUST survive!
@@ -303,7 +303,7 @@ ts="$(date +%s)"; nonce="$(rand_nonce)"
 sig="$("$SERVER_BIN" sign-test sign-member --sk "$FRIEND2_SK" --method DELETE_ACCOUNT --ts "$ts" --nonce "$nonce")"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-Drop-Pubkey: $FRIEND2_PK" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" "${URL2}/sync.php?account")" "200" "DELETE ?account succeeds for friend2"
 
-Q_REL0="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --quarter "$QTR" --anchor-tag "quota" --variant read_path_seq:0)"
+Q_REL0="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP2" --admin-pub "$ADMIN2_PK" --admin-sk "$ADMIN2_SK" --quarter "$QTR" --anchor-tag "quota" --variant read_path_seq:0)"
 assert_eq "$(curl -sf "${DATA2}/${Q_REL0}" | wc -c | tr -d ' ')" "701" "Active 701B lock survives DELETE ?account & full inode budget"
 
 PURGE_AT="$(php -r "require '${DOC2}/lock_handler.php'; echo lock_purge_after_secs(${QTR});")"
@@ -327,9 +327,9 @@ URL3="http://127.0.0.1:${PORT3}"
 DATA3="${URL3}/humoco_sync_data"
 LP3="$(curl -sf "${URL3}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
 
-ANCHOR_C1="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --anchor-tag "s07-c1" --variant anchor_id)"
+ANCHOR_C1="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --anchor-tag "s07-c1" --variant anchor_id)"
 assert_eq "$(issue_ticket "$URL3" "$ADMIN3_SK" "$ADMIN3_PK" "$ANCHOR_C1" "$QTR" "$TMP_DIR/c1_ticket.json")" "200" "Issued ticket for S07-C1"
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/c1_ticket.json" --anchor-tag "s07-c1" --variant init > "$TMP_DIR/c1_init.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/c1_ticket.json" --anchor-tag "s07-c1" --variant init > "$TMP_DIR/c1_init.json"
 
 # Craft [entry0, entry1, entry2] where entry2 claims the exact same (entry0.slot, branch 0) -> 409 output_branch_already_claimed
 php -r '
@@ -359,7 +359,7 @@ php -r '
 ABT_CODE="$(curl -s -o "$TMP_DIR/c1_abort_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/c1_abort_claim.json" "${URL3}/sync.php?lock")"
 assert_eq "$ABT_CODE" "409" "SYNC-S07-01: duplicate branch claim in batch returns 409"
 assert_contains "$(cat "$TMP_DIR/c1_abort_resp.json")" '"output_branch_already_claimed"' "SYNC-S07-01: 409 error is output_branch_already_claimed"
-C1_REL0="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --anchor-tag "s07-c1" --variant read_path)"
+C1_REL0="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --anchor-tag "s07-c1" --variant read_path)"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${DATA3}/${C1_REL0}")" "404" "SYNC-S07-01: aborted prefix entry0 MUST NOT remain readable on disk (404)"
 assert_contains "$(curl -sf "${URL3}/sync.php?info")" '"used_inodes":0' "SYNC-S07-01: used_inodes stays 0 after aborted batch"
 
@@ -375,15 +375,15 @@ NONCE_BOUNDARY="$(php -r '
 assert_eq "$NONCE_BOUNDARY" "1:0:1" "SYNC-S07-02: lock_consume_nonce rejects replay at exact exp == now"
 
 # Self-frozen bucket ticket returns canonical bucket_self_frozen (SYNC-S07-02)
-ANCHOR_SF="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --anchor-tag "s07-sf" --variant anchor_id)"
+ANCHOR_SF="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --anchor-tag "s07-sf" --variant anchor_id)"
 assert_eq "$(issue_ticket "$URL3" "$ADMIN3_SK" "$ADMIN3_PK" "$ANCHOR_SF" "$QTR" "$TMP_DIR/sf_ticket.json")" "200" "Issued ticket for S07-SF"
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --anchor-tag "s07-sf" --variant seq:0 > "$TMP_DIR/sf_b0.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --anchor-tag "s07-sf" --variant seq:0 > "$TMP_DIR/sf_b0.json"
 curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/sf_b0.json" "${URL3}/sync.php?lock" > "$TMP_DIR/sf_rec0.json"
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --anchor-tag "s07-sf" --variant seq:1 > "$TMP_DIR/sf_b1.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --anchor-tag "s07-sf" --variant seq:1 > "$TMP_DIR/sf_b1.json"
 curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/sf_b1.json" "${URL3}/sync.php?lock" > "$TMP_DIR/sf_rec1.json"
 # Force bucket tombstone rollback check by deleting bucket metadata & presenting rec1
 rm -rf "${DOC3}/humoco_sync_data/.locks_meta/buckets/"*.json
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --receipt-json "$TMP_DIR/sf_rec1.json" --anchor-tag "s07-sf" --variant seq:2 > "$TMP_DIR/sf_rb.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LP3" --admin-pub "$ADMIN3_PK" --admin-sk "$ADMIN3_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/sf_ticket.json" --receipt-json "$TMP_DIR/sf_rec1.json" --anchor-tag "s07-sf" --variant seq:2 > "$TMP_DIR/sf_rb.json"
 assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_DIR/sf_rb.json" "${URL3}/sync.php?lock")" "409" "Triggered self_frozen on s07-sf"
 assert_eq "$(issue_ticket "$URL3" "$ADMIN3_SK" "$ADMIN3_PK" "$ANCHOR_SF" "$QTR" "$TMP_DIR/sf_ticket_after.json")" "409" "POST ?lock_ticket on self_frozen returns 409"
 assert_contains "$(cat "$TMP_DIR/sf_ticket_after.json")" '"error":"bucket_self_frozen"' "SYNC-S07-02: POST ?lock_ticket reports canonical bucket_self_frozen"
@@ -434,8 +434,8 @@ trap cleanup_with_rot EXIT
 
 # 6a) SelfFrozen must persist across propose -> veto (with guarantor 72h timelock)
 "$SERVER_BIN" sign-test rotation make-manifest \
-  --s1-lock-pub "$R1_LP" --s1-admin-pub "$R1_ADMIN_PK" --s1-url "$R1_URL" \
-  --s2-lock-pub "$R2_LP" --s2-admin-pub "$R2_ADMIN_PK" --s2-url "$R2_URL" \
+  --s1-lock-pub "$R1_LP" --s1-admin-pub "$R1_ADMIN_PK" --s1-admin-sk "$R1_ADMIN_SK" --s1-url "$R1_URL" \
+  --s2-lock-pub "$R2_LP" --s2-admin-pub "$R2_ADMIN_PK" --s2-admin-sk "$R2_ADMIN_SK" --s2-url "$R2_URL" \
   --quarter "$QTR" --anchor-tag "sf-veto" > "$TMP_DIR/sfv_m.json"
 SFV_ANCHOR="$(sed -n 's/.*"anchor_id":"\([0-9a-f]\{64\}\)".*/\1/p' "$TMP_DIR/sfv_m.json")"
 issue_ticket "$R1_URL" "$R1_ADMIN_SK" "$R1_ADMIN_PK" "$SFV_ANCHOR" "$QTR" "$TMP_DIR/sfv_t.json" >/dev/null
@@ -469,14 +469,20 @@ php -r '
   $r2Url = $argv[4]; $r2Ap = $argv[5]; $r2Lp = $argv[6];
   $r3Url = $argv[7]; $r3Ap = $argv[8]; $r3Lp = $argv[9];
   $q = (int)$argv[10]; $outDir = $argv[11];
+  $r1Ask = $argv[12]; $r2Ask = $argv[13]; $r3Ask = $argv[14];
   $cSeed = hash("sha256", "S07_C2_CREATOR", true);
   $cKp = sodium_crypto_sign_seed_keypair($cSeed);
   $cSk = sodium_crypto_sign_secretkey($cKp);
   $cPk = bin2hex(sodium_crypto_sign_publickey($cKp));
   $encSrv = fn($s) => hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . "\x00";
-  $s1 = ["write_url" => "$r1Url/sync.php", "read_url" => "$r1Url/humoco_sync_data", "admin_pub" => $r1Ap, "lock_pub" => $r1Lp, "nominated_by" => "creator"];
-  $s2 = ["write_url" => "$r2Url/sync.php", "read_url" => "$r2Url/humoco_sync_data", "admin_pub" => $r2Ap, "lock_pub" => $r2Lp, "nominated_by" => "creator"];
-  $s3 = ["write_url" => "$r3Url/sync.php", "read_url" => "$r3Url/humoco_sync_data", "admin_pub" => $r3Ap, "lock_pub" => $r3Lp, "nominated_by" => "creator"];
+  $signSrv = static function (string $u, string $ask, string $ap, string $lp): array {
+    $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($ap)));
+    return ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => "creator"];
+  };
+  $s1 = $signSrv($r1Url, $r1Ask, $r1Ap, $r1Lp);
+  $s2 = $signSrv($r2Url, $r2Ask, $r2Ap, $r2Lp);
+  $s3 = $signSrv($r3Url, $r3Ask, $r3Ap, $r3Lp);
   $mkRev1 = function($srvs, $tsMs) use ($cPk, $q, $encSrv) {
     $m = ["revision" => 1, "threshold" => count($srvs) === 1 ? 1 : 2, "servers" => $srvs, "successors" => [], "authority" => ["creator_mig_pub" => $cPk, "guarantor_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => $tsMs, "retain_until_quarter" => $q];
     $sBin = ""; foreach ($srvs as $s) $sBin .= $encSrv($s);
@@ -518,7 +524,7 @@ php -r '
     "rot_anchor" => $aRotHex, "rot_m1" => $mRot1, "rot_prop12" => $propRot12, "rot_prop23" => $propRot23, "rot_prop34" => $propRot34, "rot_entry" => $mkRootEntry($aRotHex),
     "unrel_anchor" => $aUnrelHex, "unrel_m1" => $mUnrel, "unrel_prop" => $propUnrel,
   ]));
-' "$R1_URL" "$R1_ADMIN_PK" "$R1_LP" "$R2_URL" "$R2_ADMIN_PK" "$R2_LP" "$R3_URL" "$R3_ADMIN_PK" "$R3_LP" "$QTR" "$TMP_DIR"
+' "$R1_URL" "$R1_ADMIN_PK" "$R1_LP" "$R2_URL" "$R2_ADMIN_PK" "$R2_LP" "$R3_URL" "$R3_ADMIN_PK" "$R3_LP" "$QTR" "$TMP_DIR" "$R1_ADMIN_SK" "$R2_ADMIN_SK" "$R3_ADMIN_SK"
 
 # Run full 6b rotation + rollback + replay sequence via PHP orchestration + curl HTTP assertions
 S07_6B_OUT="$(php -r '
@@ -723,8 +729,10 @@ B9_OUT="$(php -r '
   $migKp1 = sodium_crypto_sign_keypair();
   $migSk1 = sodium_crypto_sign_secretkey($migKp1); $migPk1 = bin2hex(sodium_crypto_sign_publickey($migKp1));
   $t0 = time() - 10;
-  $mkMan = static function (int $issuedMs) use ($url, $adminPkHex, $lpHex, $migPk1, $qtr): array {
-    $srv = ["write_url" => "$url/sync.php", "read_url" => "$url/humoco_sync_data", "admin_pub" => $adminPkHex, "lock_pub" => $lpHex, "nominated_by" => "creator"];
+  $mkMan = static function (int $issuedMs) use ($url, $adminSkHex, $adminPkHex, $lpHex, $migPk1, $qtr): array {
+    $wu = "$url/sync.php"; $ru = "$url/humoco_sync_data"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$adminPkHex}\n{$lpHex}\n{$wu}\n{$ru}\n{$ia}", hex2bin($adminSkHex) . hex2bin($adminPkHex)));
+    $srv = ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $adminPkHex, "lock_pub" => $lpHex, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => "creator"];
     $m = ["revision" => 1, "threshold" => 1, "servers" => [$srv], "successors" => [], "authority" => ["creator_mig_pub" => $migPk1, "guarantor_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => $issuedMs, "retain_until_quarter" => $qtr];
     $pre = "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x01\x01" . hex2bin($adminPkHex) . hex2bin($lpHex) . "\x00" . pack("v", 0) . hex2bin($migPk1) . "\x00" . pack("P", $issuedMs) . pack("v", $qtr);
     return [bin2hex(hash("sha256", $pre, true)), $m];
@@ -812,7 +820,7 @@ B10_OUT="$(php -r '
   $u1 = $argv[1]; $sk1 = $argv[2]; $pk1 = $argv[3]; $lp1 = $argv[4]; $doc1 = $argv[5];
   $u2 = $argv[6]; $pk2 = $argv[7]; $lp2 = $argv[8];
   $u3 = $argv[9]; $pk3 = $argv[10]; $lp3 = $argv[11];
-  $q = (int)$argv[12];
+  $q = (int)$argv[12]; $sk2 = $argv[13]; $sk3 = $argv[14];
   $post = static function (string $u, string $body, array $hdrs = []): array {
     $ch = curl_init($u);
     curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_HTTPHEADER => array_merge(["Content-Type: application/json"], $hdrs), CURLOPT_RETURNTRANSFER => true]);
@@ -828,7 +836,11 @@ B10_OUT="$(php -r '
   };
   $cKp = sodium_crypto_sign_seed_keypair(hash("sha256", "B10_CREATOR", true));
   $cSk = sodium_crypto_sign_secretkey($cKp); $cPk = bin2hex(sodium_crypto_sign_publickey($cKp));
-  $mkSrv = static fn(string $u, string $ap, string $lp) => ["write_url" => "$u/sync.php", "read_url" => "$u/humoco_sync_data", "admin_pub" => $ap, "lock_pub" => $lp, "nominated_by" => "creator"];
+  $mkSrv = static function (string $u, string $ask, string $ap, string $lp): array {
+    $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($ap)));
+    return ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => "creator"];
+  };
   $mkMan = static function (array $srvs, int $thr, int $ms) use ($cPk, $q): array {
     $m = ["revision" => 1, "threshold" => $thr, "servers" => $srvs, "successors" => [], "authority" => ["creator_mig_pub" => $cPk, "guarantor_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => $ms, "retain_until_quarter" => $q];
     $sBin = ""; foreach ($srvs as $s) $sBin .= hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . "\x00";
@@ -854,7 +866,7 @@ B10_OUT="$(php -r '
     return bin2hex("HMLK\x01" . $slot . str_repeat("\0", 32) . "\x00" . pack("V", 0) . $cl . $genPk . $rh . "\x00" . str_repeat("\0", 32) . $csig . "\x01" . $rsig . str_repeat("\x55", 361) . pack("P", $n));
   };
 
-  $s1 = $mkSrv($u1, $pk1, $lp1); $s2 = $mkSrv($u2, $pk2, $lp2); $s3 = $mkSrv($u3, $pk3, $lp3);
+  $s1 = $mkSrv($u1, $sk1, $pk1, $lp1); $s2 = $mkSrv($u2, $sk2, $pk2, $lp2); $s3 = $mkSrv($u3, $sk3, $pk3, $lp3);
   $t0 = time() - 10;
   [$aid1, $m1] = $mkMan([$s1], 1, $t0 * 1000);
   [$aid2, $m2] = $mkMan([$s1], 1, ($t0 + 1) * 1000);
@@ -938,7 +950,7 @@ B10_OUT="$(php -r '
     "imp_exist" => $impExistCode,
     "fin_exist" => $finExistCode,
   ]);
-' "$B10_URL" "$B10_ADMIN_SK" "$B10_ADMIN_PK" "$B10_LP" "$B10_DOC" "$B10T_URL" "$B10T_ADMIN_PK" "$B10T_LP" "$B10U_URL" "$B10U_ADMIN_PK" "$B10U_LP" "$QTR")"
+' "$B10_URL" "$B10_ADMIN_SK" "$B10_ADMIN_PK" "$B10_LP" "$B10_DOC" "$B10T_URL" "$B10T_ADMIN_PK" "$B10T_LP" "$B10U_URL" "$B10U_ADMIN_PK" "$B10U_LP" "$QTR" "$B10T_ADMIN_SK" "$B10U_ADMIN_SK")"
 
 assert_contains "$B10_OUT" '"t_cap":507' "SYNC-S07-08: POST ?lock_ticket rejects unseen bucket past max_buckets=1 (507)"
 assert_contains "$B10_OUT" '"t_exist":200' "SYNC-S07-08: POST ?lock_ticket allows existing bucket at max_buckets=1 (200)"
@@ -1000,7 +1012,7 @@ B11_OUT="$(php -r '
   $u1 = $argv[1]; $sk1 = $argv[2]; $pk1 = $argv[3]; $lp1 = $argv[4];
   $u2 = $argv[5]; $sk2 = $argv[6]; $pk2 = $argv[7]; $lp2 = $argv[8];
   $u3 = $argv[9]; $pk3 = $argv[10]; $lp3 = $argv[11];
-  $q = (int)$argv[12];
+  $q = (int)$argv[12]; $sk3 = $argv[13];
   $post = static function (string $u, string $body, array $hdrs = []): array {
     $ch = curl_init($u);
     curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_HTTPHEADER => array_merge(["Content-Type: application/json"], $hdrs), CURLOPT_RETURNTRANSFER => true]);
@@ -1016,7 +1028,11 @@ B11_OUT="$(php -r '
   };
   $cKp = sodium_crypto_sign_seed_keypair(hash("sha256", "B11_CREATOR", true));
   $cSk = sodium_crypto_sign_secretkey($cKp); $cPk = bin2hex(sodium_crypto_sign_publickey($cKp));
-  $mkSrv = static fn(string $u, string $ap, string $lp) => ["write_url" => "$u/sync.php", "read_url" => "$u/humoco_sync_data", "admin_pub" => $ap, "lock_pub" => $lp, "nominated_by" => "creator"];
+  $mkSrv = static function (string $u, string $ask, string $ap, string $lp): array {
+    $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($ap)));
+    return ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => "creator"];
+  };
   $mkMan = static function (array $srvs, int $thr, int $ms) use ($cPk, $q): array {
     $m = ["revision" => 1, "threshold" => $thr, "servers" => $srvs, "successors" => [], "authority" => ["creator_mig_pub" => $cPk, "guarantor_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => $ms, "retain_until_quarter" => $q];
     $sBin = ""; foreach ($srvs as $s) $sBin .= hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . "\x00";
@@ -1041,7 +1057,7 @@ B11_OUT="$(php -r '
     return [$slot, bin2hex($wire)];
   };
 
-  $s1 = $mkSrv($u1, $pk1, $lp1); $s2 = $mkSrv($u2, $pk2, $lp2); $s3 = $mkSrv($u3, $pk3, $lp3);
+  $s1 = $mkSrv($u1, $sk1, $pk1, $lp1); $s2 = $mkSrv($u2, $sk2, $pk2, $lp2); $s3 = $mkSrv($u3, $sk3, $pk3, $lp3);
   $t0 = time() - 10;
   [$aid, $m1] = $mkMan([$s1], 1, $t0 * 1000);
   $b1Hex = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid) . hex2bin($lp1));
@@ -1111,7 +1127,7 @@ B11_OUT="$(php -r '
     "catchup_code" => $catchupCode,
     "catchup_ws" => $catchupBody["receipts"][0]["write_seq"] ?? -1,
   ]);
-' "$B11_1_URL" "$B11_1_SK" "$B11_1_PK" "$B11_1_LP" "$B11_2_URL" "$B11_2_SK" "$B11_2_PK" "$B11_2_LP" "$B11_3_URL" "$B11_3_PK" "$B11_3_LP" "$QTR")"
+' "$B11_1_URL" "$B11_1_SK" "$B11_1_PK" "$B11_1_LP" "$B11_2_URL" "$B11_2_SK" "$B11_2_PK" "$B11_2_LP" "$B11_3_URL" "$B11_3_PK" "$B11_3_LP" "$QTR" "$B11_3_SK")"
 
 assert_contains "$B11_OUT" '"after_code":200' "SYNC-S07-09: pre-rotation known_head_receipt succeeds after out-of-order slot import (200)"
 assert_contains "$B11_OUT" '"after_ws":3' "SYNC-S07-09: post-rotation write_seq advances monotonically from 2 to 3"
@@ -1124,7 +1140,7 @@ B12_OUT="$(php -r '
   $u1 = $argv[1]; $sk1 = $argv[2]; $pk1 = $argv[3]; $lp1 = $argv[4];
   $u2 = $argv[5]; $pk2 = $argv[6]; $lp2 = $argv[7];
   $u3 = $argv[8]; $pk3 = $argv[9]; $lp3 = $argv[10];
-  $q = (int)$argv[11];
+  $q = (int)$argv[11]; $sk2 = $argv[12]; $sk3 = $argv[13];
   $post = static function (string $u, string $body, array $hdrs = []): array {
     $ch = curl_init($u);
     curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_HTTPHEADER => array_merge(["Content-Type: application/json"], $hdrs), CURLOPT_RETURNTRANSFER => true]);
@@ -1143,16 +1159,24 @@ B12_OUT="$(php -r '
   $mkSyn = static function (string $label): array {
     $akp = sodium_crypto_sign_seed_keypair(hash("sha256", "B12_ADM_$label", true));
     $lkp = sodium_crypto_sign_seed_keypair(hash("sha256", "B12_LCK_$label", true));
+    $wu = "http://127.0.0.1:9/sync.php"; $ru = "http://127.0.0.1:9/d"; $ia = 1794916800;
+    $ap = bin2hex(sodium_crypto_sign_publickey($akp)); $lp = bin2hex(sodium_crypto_sign_publickey($lkp));
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", sodium_crypto_sign_secretkey($akp)));
     return [
-      "srv" => ["write_url" => "http://127.0.0.1:9/sync.php", "read_url" => "http://127.0.0.1:9/d", "admin_pub" => bin2hex(sodium_crypto_sign_publickey($akp)), "lock_pub" => bin2hex(sodium_crypto_sign_publickey($lkp)), "nominated_by" => "creator"],
+      "srv" => ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => "creator"],
       "sk" => sodium_crypto_sign_secretkey($lkp),
-      "lp" => bin2hex(sodium_crypto_sign_publickey($lkp)),
+      "lp" => $lp,
     ];
   };
+  $signSrv = static function (string $u, string $ask, string $ap, string $lp): array {
+    $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($ap)));
+    return ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => "creator"];
+  };
   $syn4 = $mkSyn("S4"); $syn5 = $mkSyn("S5"); $syn6 = $mkSyn("S6");
-  $s1 = ["write_url" => "$u1/sync.php", "read_url" => "$u1/humoco_sync_data", "admin_pub" => $pk1, "lock_pub" => $lp1, "nominated_by" => "creator"];
-  $s2 = ["write_url" => "$u2/sync.php", "read_url" => "$u2/humoco_sync_data", "admin_pub" => $pk2, "lock_pub" => $lp2, "nominated_by" => "creator"];
-  $s3 = ["write_url" => "$u3/sync.php", "read_url" => "$u3/humoco_sync_data", "admin_pub" => $pk3, "lock_pub" => $lp3, "nominated_by" => "creator"];
+  $s1 = $signSrv($u1, $sk1, $pk1, $lp1);
+  $s2 = $signSrv($u2, $sk2, $pk2, $lp2);
+  $s3 = $signSrv($u3, $sk3, $pk3, $lp3);
   $s4 = $syn4["srv"]; $s5 = $syn5["srv"]; $s6 = $syn6["srv"];
 
   $t0 = time() - 10;
@@ -1273,7 +1297,7 @@ B12_OUT="$(php -r '
     "lin_ok" => $linCode,
     "fin_eq_tail_fork" => $finEqTailForkCode,
   ]);
-' "$B11_1_URL" "$B11_1_SK" "$B11_1_PK" "$B11_1_LP" "$B11_2_URL" "$B11_2_PK" "$B11_2_LP" "$B11_3_URL" "$B11_3_PK" "$B11_3_LP" "$QTR")"
+' "$B11_1_URL" "$B11_1_SK" "$B11_1_PK" "$B11_1_LP" "$B11_2_URL" "$B11_2_PK" "$B11_2_LP" "$B11_3_URL" "$B11_3_PK" "$B11_3_LP" "$QTR" "$B11_2_SK" "$B11_3_SK")"
 
 assert_contains "$B12_OUT" '"imp_fork":409' "SYNC-S07-10: lock_import rejects forked migration_chain prefix (409)"
 assert_contains "$B12_OUT" '"fin_higher_fork":409' "SYNC-S07-10: finalize rev > exRev rejects forked migration_chain prefix (409)"
@@ -1381,9 +1405,9 @@ B14_DOC="$TMP_DIR/b14_doc"
 start_php_server "$B14_DOC" "$B14_ADMIN_PK" 500 2 "$B14_PORT" "$TMP_DIR/b14.log" 0
 B14_URL="http://127.0.0.1:${B14_PORT}"
 B14_LP="$(curl -sf "${B14_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
-B14_ANCHOR="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$B14_LP" --admin-pub "$B14_ADMIN_PK" --quarter "$QTR" --anchor-tag "b14-sync-s09" --variant anchor_id)"
+B14_ANCHOR="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$B14_LP" --admin-pub "$B14_ADMIN_PK" --admin-sk "$B14_ADMIN_SK" --quarter "$QTR" --anchor-tag "b14-sync-s09" --variant anchor_id)"
 [[ "$(issue_ticket "$B14_URL" "$B14_ADMIN_SK" "$B14_ADMIN_PK" "$B14_ANCHOR" "$QTR" "$TMP_DIR/b14_ticket.json")" == "200" ]] || fail "B14 ticket issue failed"
-"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$B14_LP" --admin-pub "$B14_ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_DIR/b14_ticket.json" --anchor-tag "b14-sync-s09" --variant "entry0" > "$TMP_DIR/b14_sample.json"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$B14_LP" --admin-pub "$B14_ADMIN_PK" --admin-sk "$B14_ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/b14_ticket.json" --anchor-tag "b14-sync-s09" --variant "entry0" > "$TMP_DIR/b14_sample.json"
 
 B14_HTTP_OUT="$(php -r '
   require $argv[8];
@@ -1514,9 +1538,11 @@ B15_OUT="$(php -r '
 
   $sBin = hex2bin($apk) . hex2bin($lp) . "\x00";
   $ms = 1794916800000;
+  $wu15 = "$u/sync.php"; $ru15 = "$u/humoco_sync_data"; $ia15 = 1794916800;
+  $lsig15 = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$apk}\n{$lp}\n{$wu15}\n{$ru15}\n{$ia15}", hex2bin($ask) . hex2bin($apk)));
   $manifest = [
     "revision" => 1, "threshold" => 1,
-    "servers" => [["write_url" => "$u/sync.php", "read_url" => "$u/humoco_sync_data", "admin_pub" => $apk, "lock_pub" => $lp, "nominated_by" => "creator"]],
+    "servers" => [["write_url" => $wu15, "read_url" => $ru15, "admin_pub" => $apk, "lock_pub" => $lp, "locator_issued_at" => $ia15, "locator_sig" => $lsig15, "nominated_by" => "creator"]],
     "successors" => [], "authority" => ["creator_mig_pub" => bin2hex($cPk), "guarantor_mig_pubs" => []],
     "migration_chain" => [], "issued_at_ms" => $ms, "retain_until_quarter" => $q,
   ];
@@ -1689,7 +1715,7 @@ B16_OUT="$(php -r '
   $uB = $argv[6]; $pkB = $argv[7]; $lpB = $argv[8];
   $uC = $argv[9]; $skC = $argv[10]; $pkC = $argv[11]; $lpC = $argv[12];
   $uD = $argv[14]; $skD = $argv[15]; $pkD = $argv[16]; $lpD = $argv[17]; $docD = $argv[18];
-  $q = (int)$argv[19];
+  $q = (int)$argv[19]; $skB = $argv[20];
 
   $req = static function (string $method, string $url, string $body = "", array $hdrs = []): array {
     $ch = curl_init($url);
@@ -1715,9 +1741,13 @@ B16_OUT="$(php -r '
   };
   [$cSk, $cPk, $cHex] = $kp("B16_CREATOR");
   [$gSk, $gPk, $gHex] = $kp("B16_GUARANTOR0");
-  $mkSrv = static fn(string $u, string $ap, string $lp, mixed $nom = "creator") => [
-    "write_url" => "$u/sync.php", "read_url" => "$u/humoco_sync_data", "admin_pub" => $ap, "lock_pub" => $lp, "nominated_by" => $nom,
-  ];
+  $mkSrv = static function (string $u, string $ask, string $ap, string $lp, mixed $nom = "creator"): array {
+    $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($ap)));
+    return [
+      "write_url" => $wu, "read_url" => $ru, "admin_pub" => $ap, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => $nom,
+    ];
+  };
   $encSrv = static function (array $s): string {
     $nb = ($s["nominated_by"] === "creator") ? "\x00" : ("\x01" . chr((int)$s["nominated_by"]["guarantor"]));
     return hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . $nb;
@@ -1760,13 +1790,15 @@ B16_OUT="$(php -r '
   $mkSyn = static function (string $lbl, mixed $nom = "creator") use ($kp): array {
     [$ask, $apk, $ahex] = $kp("B16_SA_$lbl");
     [$lsk, $lpk, $lhex] = $kp("B16_SL_$lbl");
-    return ["srv" => ["write_url" => "http://127.0.0.1:19/sync.php", "read_url" => "http://127.0.0.1:19/d", "admin_pub" => $ahex, "lock_pub" => $lhex, "nominated_by" => $nom], "sk" => $lsk, "lp" => $lhex];
+    $wu = "http://127.0.0.1:19/sync.php"; $ru = "http://127.0.0.1:19/d"; $ia = 1794916800;
+    $lsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$ahex}\n{$lhex}\n{$wu}\n{$ru}\n{$ia}", $ask));
+    return ["srv" => ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $ahex, "lock_pub" => $lhex, "locator_issued_at" => $ia, "locator_sig" => $lsig, "nominated_by" => $nom], "sk" => $lsk, "lp" => $lhex];
   };
 
-  $sA = $mkSrv($uA, $pkA, $lpA, "creator"); $sB = $mkSrv($uB, $pkB, $lpB, "creator");
-  $sC = $mkSrv($uC, $pkC, $lpC, "creator"); $sD = $mkSrv($uD, $pkD, $lpD, "creator");
+  $sA = $mkSrv($uA, $skA, $pkA, $lpA, "creator"); $sB = $mkSrv($uB, $skB, $pkB, $lpB, "creator");
+  $sC = $mkSrv($uC, $skC, $pkC, $lpC, "creator"); $sD = $mkSrv($uD, $skD, $pkD, $lpD, "creator");
   $syn1 = $mkSyn("S1", ["guarantor" => 0]); $syn2 = $mkSyn("S2", ["guarantor" => 0]); $syn3 = $mkSyn("S3", "creator");
-  $sBg = $mkSrv($uB, $pkB, $lpB, ["guarantor" => 0]);
+  $sBg = $mkSrv($uB, $skB, $pkB, $lpB, ["guarantor" => 0]);
 
   $t0 = time() - 10;
   [$r0Sk, $r0Pk] = $kp("B16_R0"); [$r1Sk, $r1Pk] = $kp("B16_R1"); [$r2Sk, $r2Pk] = $kp("B16_R2"); [$r3Sk, $r3Pk] = $kp("B16_R3");
@@ -1960,7 +1992,7 @@ B16_OUT="$(php -r '
     "g_take" => $gTakeCode, "c_veto" => $cVetoCode,
     "qc_resolved_ok" => $qcResolvedOk, "unr_cs_ok" => $unrCsOk, "child_ok" => $childOkCode,
   ]);
-' "$B16A_URL" "$B16A_SK" "$B16A_PK" "$B16A_LP" "$B16A_DOC" "$B16B_URL" "$B16B_PK" "$B16B_LP" "$B16C_URL" "$B16C_SK" "$B16C_PK" "$B16C_LP" "${ROOT_DIR}/php/lock_handler.php" "$B16D_URL" "$B16D_SK" "$B16D_PK" "$B16D_LP" "$B16D_DOC" "$QTR")"
+' "$B16A_URL" "$B16A_SK" "$B16A_PK" "$B16A_LP" "$B16A_DOC" "$B16B_URL" "$B16B_PK" "$B16B_LP" "$B16C_URL" "$B16C_SK" "$B16C_PK" "$B16C_LP" "${ROOT_DIR}/php/lock_handler.php" "$B16D_URL" "$B16D_SK" "$B16D_PK" "$B16D_LP" "$B16D_DOC" "$QTR" "$B16B_SK")"
 
 for xp in "${B16A_PID:-}" "${B16B_PID:-}" "${B16C_PID:-}" "${B16D_PID:-}"; do
   if [[ -n "$xp" ]] && kill -0 "$xp" 2>/dev/null; then
@@ -2052,6 +2084,73 @@ assert_eq "$B17_C2" "404" "CLI router returns 404 for /<data_dir>/anchors/<id>.b
 assert_eq "$B17_C3" "404" "CLI router returns 404 for /<data_dir>/locks/.../*.lock when lock.enabled=false"
 assert_eq "$B17_C4" "405" "CLI router rejects POST on /anchors/<id>.bin with 405"
 assert_eq "$B17_C5" "405" "CLI router rejects POST on /<data_dir>/locks/.../*.lock with 405"
+
+echo ""
+echo "=== Test 18: T1-07b PHP rejects unsigned locator tamper, non-loopback http://, and credentials in URL ==="
+read -r B18_SK B18_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+B18_PORT="$(pick_free_port)"
+B18_DOC="$TMP_DIR/b18_doc"
+start_php_server "$B18_DOC" "$B18_PK" 500 2 "$B18_PORT" "$TMP_DIR/b18.log" 0
+B18_URL="http://127.0.0.1:${B18_PORT}"
+B18_LP="$(curl -sf "${B18_URL}/sync.php?lock_selftest" | sed -n 's/.*"lock_pub":"\([0-9a-f]\{64\}\)".*/\1/p')"
+B18_ANCHOR="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$B18_LP" --admin-pub "$B18_PK" --admin-sk "$B18_SK" --quarter "$QTR" --anchor-tag "b18-t107b" --variant anchor_id)"
+assert_eq "$(issue_ticket "$B18_URL" "$B18_SK" "$B18_PK" "$B18_ANCHOR" "$QTR" "$TMP_DIR/b18_ticket.json")" "200" "Issued ticket for T1-07b PHP test"
+"$SERVER_BIN" sign-test make-lock-sample --lock-pub "$B18_LP" --admin-pub "$B18_PK" --admin-sk "$B18_SK" --quarter "$QTR" --ticket-json "$TMP_DIR/b18_ticket.json" --anchor-tag "b18-t107b" --variant seq:0 > "$TMP_DIR/b18_valid.json"
+B18_RES="$(php -r '
+  $u = $argv[1]; $sk = $argv[2]; $pk = $argv[3]; $lp = $argv[4];
+  $base = json_decode(file_get_contents($argv[5]), true);
+  $post = static function (string $url, array $payload): array {
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_SLASHES), CURLOPT_HTTPHEADER => ["Content-Type: application/json"], CURLOPT_RETURNTRANSFER => true]);
+    $resp = curl_exec($ch); $code = curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch);
+    return [$code, json_decode((string)$resp, true) ?: []];
+  };
+  // 1) Attacker tampers write_url without updating locator_sig -> 400 Invalid AnchorManifest
+  $tampered = $base;
+  $tampered["manifest"]["servers"][0]["write_url"] = "https://attacker.example/sync.php";
+  [$cTamper, $bTamper] = $post("$u/sync.php?lock", $tampered);
+
+  // 2) Admin signs non-loopback http:// URL -> 400 (URL policy rejects cleartext remote host)
+  $httpUrl = $base;
+  $wu = "http://evil.example/sync.php"; $ru = "https://evil.example/data"; $ia = 1794916801;
+  $httpUrl["manifest"]["servers"][0]["write_url"] = $wu;
+  $httpUrl["manifest"]["servers"][0]["read_url"] = $ru;
+  $httpUrl["manifest"]["servers"][0]["locator_issued_at"] = $ia;
+  $httpUrl["manifest"]["servers"][0]["locator_sig"] = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$pk}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($sk) . hex2bin($pk)));
+  [$cHttp, $bHttp] = $post("$u/sync.php?lock", $httpUrl);
+
+  // 3) Embedded userinfo @ -> 400
+  $credUrl = $base;
+  $cwu = "https://user@sync1.example/sync.php"; $cru = "https://sync1.example/data"; $cia = 1794916802;
+  $credUrl["manifest"]["servers"][0]["write_url"] = $cwu;
+  $credUrl["manifest"]["servers"][0]["read_url"] = $cru;
+  $credUrl["manifest"]["servers"][0]["locator_issued_at"] = $cia;
+  $credUrl["manifest"]["servers"][0]["locator_sig"] = bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$pk}\n{$lp}\n{$cwu}\n{$cru}\n{$cia}", hex2bin($sk) . hex2bin($pk)));
+  [$cCred, $bCred] = $post("$u/sync.php?lock", $credUrl);
+
+  // 4) Positive baseline: untouched signed manifest commits with 200
+  [$cOk, $bOk] = $post("$u/sync.php?lock", $base);
+
+  echo json_encode([
+    "tamper_code" => $cTamper,
+    "tamper_err" => $bTamper["error"] ?? "",
+    "http_code" => $cHttp,
+    "http_err" => $bHttp["error"] ?? "",
+    "cred_code" => $cCred,
+    "cred_err" => $bCred["error"] ?? "",
+    "ok_code" => $cOk,
+    "ok_status" => $bOk["status"] ?? "",
+  ]);
+' "$B18_URL" "$B18_SK" "$B18_PK" "$B18_LP" "$TMP_DIR/b18_valid.json")"
+stop_php_server
+assert_contains "$B18_RES" '"tamper_code":400' "T1-07b: PHP rejects unsigned write_url tamper with 400"
+assert_contains "$B18_RES" '"tamper_err":"Manifest rev1_anchor_id mismatch"' "T1-07b: PHP rejects tampered ServerEntry manifest in lock_rev1_anchor_id"
+assert_contains "$B18_RES" '"http_code":400' "T1-07b: PHP rejects non-loopback http:// locator URL with 400"
+assert_contains "$B18_RES" '"http_err":"Manifest rev1_anchor_id mismatch"' "T1-07b: PHP http:// rejection returns Manifest rev1_anchor_id mismatch"
+assert_contains "$B18_RES" '"cred_code":400' "T1-07b: PHP rejects URL with embedded credentials with 400"
+assert_contains "$B18_RES" '"cred_err":"Manifest rev1_anchor_id mismatch"' "T1-07b: PHP credentials rejection returns Manifest rev1_anchor_id mismatch"
+assert_contains "$B18_RES" '"ok_code":200' "T1-07b: PHP accepts valid signed manifest (positive baseline)"
+assert_contains "$B18_RES" '"ok_status":"ok"' "T1-07b: PHP baseline commits FirstWrite status=ok"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

@@ -190,71 +190,14 @@ pub fn format_admin_post_lock_selftest_message(
 }
 
 pub fn is_valid_lock_delegation_url(url: &str) -> bool {
-    !url.is_empty()
-        && url.len() <= 2048
-        && (url.starts_with("https://") || url.starts_with("http://"))
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    humoco_proto::is_valid_locator_url(url)
 }
 
 /// Validates sync replacement URLs embedded in revocation notices:
 /// requires `https://` with a non-empty host, or `http://` strictly for loopback hosts
 /// (`127.0.0.1`, `localhost`, `[::1]`), with no embedded credentials, whitespace, or control chars.
 pub fn is_valid_sync_revocation_url(url: &str) -> bool {
-    if url.is_empty()
-        || url.len() > 2048
-        || url.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-    let (is_https, rest) = if let Some(rest) = url.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return false;
-    };
-
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-
-    let (host, port_part) = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return false;
-        };
-        let host = &authority[..=end];
-        let tail = &authority[end + 1..];
-        let port = if tail.is_empty() {
-            None
-        } else if let Some(p) = tail.strip_prefix(':') {
-            Some(p)
-        } else {
-            return false;
-        };
-        (host, port)
-    } else {
-        match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        }
-    };
-
-    if host.is_empty() || (host.starts_with('[') && host.len() <= 2) {
-        return false;
-    }
-    if let Some(p) = port_part {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
-            return false;
-        }
-    }
-
-    if is_https {
-        true
-    } else {
-        let host_lower = host.to_ascii_lowercase();
-        matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]")
-    }
+    humoco_proto::is_valid_locator_url(url)
 }
 
 pub fn format_lock_delegate_signature_message(
@@ -264,10 +207,7 @@ pub fn format_lock_delegate_signature_message(
     read_url: &str,
     issued_at: u64,
 ) -> String {
-    format!(
-        "HUMOCO-LOCK-DELEGATE-V1\n{}\n{}\n{}\n{}\n{}",
-        admin_pub, lock_pub, write_url, read_url, issued_at
-    )
+    humoco_proto::format_lock_delegate_hex_message(admin_pub, lock_pub, write_url, read_url, issued_at)
 }
 
 pub fn format_lock_probe_signature_message(

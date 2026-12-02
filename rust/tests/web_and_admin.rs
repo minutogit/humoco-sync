@@ -1708,11 +1708,10 @@ async fn test_s09_f4_admin_api_bearer_isolation_downgrade_and_lock_immunity() {
         )
         .unwrap();
     let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
-    let admin_pub_bytes = admin_sk.verifying_key().to_bytes();
     let mig_sk = SigningKey::from_bytes(&[77u8; 32]);
     let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
     let manifest = build_single_server_manifest(
-        admin_pub_bytes,
+        &admin_sk,
         lock_pub,
         mig_sk.verifying_key().to_bytes(),
         quarter,

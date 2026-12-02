@@ -224,7 +224,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      ```text
      HUMOCO-LOCK-DELEGATE-V1\n<admin_pub>\n<lock_pub>\n<write_url>\n<read_url>\n<issued_at>
      ```
-   - Server verifies `admin_pub == configured admin_pubkey`, `lock_pub == local lock_pub`, valid HTTP/HTTPS `write_url`/`read_url` (without requiring `HTTP_HOST` equality for reverse-proxy safety), non-zero `issued_at`, and `sig`. Returns `200 OK` with the persisted delegation object.
+   - Server verifies `admin_pub == configured admin_pubkey`, `lock_pub == local lock_pub`, valid locator `write_url`/`read_url` (`https://`, or `http://` strictly for loopback `127.0.0.1` / `localhost` / `[::1]`, no embedded credentials/whitespace/control characters, without requiring `HTTP_HOST` equality for reverse-proxy safety), non-zero `issued_at`, and `sig`. Returns `200 OK` with the persisted delegation object.
 3. **Extended `GET /sync.php?info` Payload:**
    Returns existing fields plus `lock`:
    ```json
@@ -319,8 +319,9 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
    - Migration key seed per anchor set:
      `mig_seed = HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_MIG_SEED_V1:" || anchor_nonce)`
    - `NominatedBy` canonical bytes: `0x00` for `Creator`; `0x01 || idx: u8` for `Guarantor(idx)`.
+   - `ServerEntry` fields & validation: `{ write_url, read_url, admin_pub, lock_pub, locator_issued_at, locator_sig, nominated_by }` where `write_url`/`read_url` satisfy the locator URL policy (`https://`, or `http://` strictly for loopback hosts, without credentials/whitespace/control chars), `locator_issued_at > 0`, and `locator_sig` is a valid Ed25519 signature by `admin_pub` over `HUMOCO-LOCK-DELEGATE-V1\n<admin_pub>\n<lock_pub>\n<write_url>\n<read_url>\n<locator_issued_at>`.
    - `ServerEntry` canonical bytes (`encode_server_entry`):
-     `admin_pub (32B) || lock_pub (32B) || nominated_by_bytes` (`write_url`/`read_url` are intentionally excluded from the manifest hash so server relocations preserve `anchor_id`).
+     `admin_pub (32B) || lock_pub (32B) || nominated_by_bytes` (`write_url`/`read_url`/`locator_issued_at`/`locator_sig` are excluded from the manifest hash and structural committee-identity equality in Rev>=2 so admin-signed server relocations preserve `anchor_id` and update endpoints cleanly).
    - `AnchorManifest` canonical `anchor_id` (`SHA-256`, always computed over Genesis Rev-1 layout):
      ```text
      SHA-256(

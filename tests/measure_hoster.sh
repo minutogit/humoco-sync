@@ -290,8 +290,13 @@ done
 PROBE_STATS="$(compute_stats_ms "$TMP_ROOT/lat_probe.txt")"
 
 # Issue GenesisTicket for latency anchor
+SAMPLE_ADMIN_SK="$ADMIN_SK"
+SAMPLE_ADMIN_PK="$ADMIN_PK"
+if [[ -z "$SAMPLE_ADMIN_SK" ]]; then
+  read -r SAMPLE_ADMIN_SK SAMPLE_ADMIN_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+fi
 QTR=8125
-ANCHOR_LAT="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "${RUN_TAG}-lat" --pow-bits "$POW_BITS" --variant anchor_id)"
+ANCHOR_LAT="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$SAMPLE_ADMIN_PK" --admin-sk "$SAMPLE_ADMIN_SK" --quarter "$QTR" --anchor-tag "${RUN_TAG}-lat" --pow-bits "$POW_BITS" --variant anchor_id)"
 printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$ANCHOR_LAT" "$QTR" > "$TMP_ROOT/lat_treq.json"
 ts="$(date +%s)"; nonce="$(rand_nonce)"
 sig="$("$SERVER_BIN" sign-test sign-member --sk "$CALLER_SK" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/lat_treq.json")"
@@ -301,7 +306,7 @@ TICKET_CODE="$(curl -s -o "$TMP_ROOT/lat_tresp.json" -w '%{http_code}' -X POST -
 # Pre-generate all seq payloads & retry payloads before timing
 mkdir -p "$TMP_ROOT/seq_reqs"
 for i in $(seq 0 "$((SAMPLES - 1))"); do
-  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_ROOT/lat_tresp.json" --anchor-tag "${RUN_TAG}-lat" --pow-bits "$POW_BITS" --variant "seq:${i}" > "$TMP_ROOT/seq_reqs/${i}.json"
+  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$SAMPLE_ADMIN_PK" --admin-sk "$SAMPLE_ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_ROOT/lat_tresp.json" --anchor-tag "${RUN_TAG}-lat" --pow-bits "$POW_BITS" --variant "seq:${i}" > "$TMP_ROOT/seq_reqs/${i}.json"
 done
 
 # Measure FirstWrite POST ?lock latency
@@ -334,7 +339,7 @@ RETRY_STATS="$(compute_stats_ms "$TMP_ROOT/lat_retry.txt")"
 : > "$TMP_ROOT/lat_get.txt"
 GET_OK=0
 for i in $(seq 0 "$((SAMPLES - 1))"); do
-  rel="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "${RUN_TAG}-lat" --pow-bits "$POW_BITS" --variant "read_path_seq:${i}")"
+  rel="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$SAMPLE_ADMIN_PK" --admin-sk "$SAMPLE_ADMIN_SK" --quarter "$QTR" --anchor-tag "${RUN_TAG}-lat" --pow-bits "$POW_BITS" --variant "read_path_seq:${i}")"
   line="$(curl -s -o "$TMP_ROOT/get_slot.bin" -w '%{http_code}\t%{time_total}' "${READ_URL%/}/${rel}")"
   code="${line%%$'\t'*}"; tm="${line#*$'\t'}"
   sz="$(wc -c < "$TMP_ROOT/get_slot.bin" | tr -d ' ')"
@@ -346,7 +351,7 @@ done
 GET_STATS="$(compute_stats_ms "$TMP_ROOT/lat_get.txt")"
 
 # Measure P-way parallel contention atomicity on fresh race anchor
-ANCHOR_RACE="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --anchor-tag "${RUN_TAG}-race" --pow-bits "$POW_BITS" --variant anchor_id)"
+ANCHOR_RACE="$("$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$SAMPLE_ADMIN_PK" --admin-sk "$SAMPLE_ADMIN_SK" --quarter "$QTR" --anchor-tag "${RUN_TAG}-race" --pow-bits "$POW_BITS" --variant anchor_id)"
 printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$ANCHOR_RACE" "$QTR" > "$TMP_ROOT/race_treq.json"
 ts="$(date +%s)"; nonce="$(rand_nonce)"
 sig="$("$SERVER_BIN" sign-test sign-member --sk "$CALLER_SK" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/race_treq.json")"
@@ -355,7 +360,7 @@ RACE_TCODE="$(curl -s -o "$TMP_ROOT/race_tresp.json" -w '%{http_code}' -X POST -
 
 mkdir -p "$TMP_ROOT/race_reqs"
 for i in $(seq 0 "$((CONCURRENCY - 1))"); do
-  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$ADMIN_PK" --quarter "$QTR" --ticket-json "$TMP_ROOT/race_tresp.json" --anchor-tag "${RUN_TAG}-race" --pow-bits "$POW_BITS" --variant "race:${i}" > "$TMP_ROOT/race_reqs/${i}.json"
+  "$SERVER_BIN" sign-test make-lock-sample --lock-pub "$LOCK_PUB" --admin-pub "$SAMPLE_ADMIN_PK" --admin-sk "$SAMPLE_ADMIN_SK" --quarter "$QTR" --ticket-json "$TMP_ROOT/race_tresp.json" --anchor-tag "${RUN_TAG}-race" --pow-bits "$POW_BITS" --variant "race:${i}" > "$TMP_ROOT/race_reqs/${i}.json"
 done
 
 pids=()

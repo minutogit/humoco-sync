@@ -178,6 +178,8 @@ enum SignTestCmd {
         #[arg(long)]
         admin_pub: String,
         #[arg(long)]
+        admin_sk: Option<String>,
+        #[arg(long)]
         quarter: u16,
         #[arg(long)]
         ticket_json: Option<PathBuf>,
@@ -207,11 +209,15 @@ enum RotationTestCmd {
         #[arg(long)]
         s1_admin_pub: String,
         #[arg(long)]
+        s1_admin_sk: String,
+        #[arg(long)]
         s1_url: String,
         #[arg(long)]
         s2_lock_pub: String,
         #[arg(long)]
         s2_admin_pub: String,
+        #[arg(long)]
+        s2_admin_sk: String,
         #[arg(long)]
         s2_url: String,
         #[arg(long)]
@@ -737,6 +743,7 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
         SignTestCmd::MakeLockSample {
             lock_pub,
             admin_pub,
+            admin_sk,
             quarter,
             ticket_json,
             receipt_json,
@@ -747,6 +754,7 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
         } => run_make_lock_sample(MakeLockSampleArgs {
             lock_pub_hex: &lock_pub,
             admin_pub_hex: &admin_pub,
+            admin_sk_hex: admin_sk.as_deref(),
             quarter,
             ticket_json_path: ticket_json.as_ref(),
             receipt_json_path: receipt_json.as_ref(),
@@ -762,6 +770,7 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
 struct MakeLockSampleArgs<'a> {
     lock_pub_hex: &'a str,
     admin_pub_hex: &'a str,
+    admin_sk_hex: Option<&'a str>,
     quarter: u16,
     ticket_json_path: Option<&'a PathBuf>,
     receipt_json_path: Option<&'a PathBuf>,
@@ -827,14 +836,42 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
             }
         }
     } else {
+        let Some(admin_sk_hex) = args.admin_sk_hex else {
+            eprintln!("--admin-sk is required when --manifest-json is not provided");
+            return 1;
+        };
+        let admin_sk = match parse_sk(admin_sk_hex) {
+            Ok(sk) => sk,
+            Err(e) => {
+                eprintln!("Invalid --admin-sk: {e}");
+                return 1;
+            }
+        };
+        if admin_sk.verifying_key().to_bytes() != admin_pub {
+            eprintln!("--admin-sk does not match --admin-pub");
+            return 1;
+        }
+        let write_url = "https://sync1.example/sync.php".to_string();
+        let read_url = "https://sync1.example/data".to_string();
+        let locator_issued_at = 1_794_916_800u64;
+        let msg = humoco_proto::format_lock_delegate_message(
+            &admin_pub,
+            &lock_pub,
+            &write_url,
+            &read_url,
+            locator_issued_at,
+        );
+        let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
         AnchorManifest {
             revision: 1,
             threshold: 1,
             servers: vec![ServerEntry {
-                write_url: "https://sync1.example/sync.php".to_string(),
-                read_url: "https://sync1.example/data".to_string(),
+                write_url,
+                read_url,
                 admin_pub,
                 lock_pub,
+                locator_issued_at,
+                locator_sig,
                 nominated_by: NominatedBy::Creator,
             }],
             successors: Vec::new(),
@@ -1090,35 +1127,78 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
         RotationTestCmd::MakeManifest {
             s1_lock_pub,
             s1_admin_pub,
+            s1_admin_sk,
             s1_url,
             s2_lock_pub,
             s2_admin_pub,
+            s2_admin_sk,
             s2_url,
             quarter,
             anchor_tag,
         } => {
             let s1_lp = humoco_proto::decode_hex_fixed::<32>(s1_lock_pub.trim())?;
             let s1_ap = humoco_proto::decode_hex_fixed::<32>(s1_admin_pub.trim())?;
+            let s1_sk = parse_sk(&s1_admin_sk)?;
+            if s1_sk.verifying_key().to_bytes() != s1_ap {
+                return Err("s1_admin_sk does not match s1_admin_pub".into());
+            }
             let s2_lp = humoco_proto::decode_hex_fixed::<32>(s2_lock_pub.trim())?;
             let s2_ap = humoco_proto::decode_hex_fixed::<32>(s2_admin_pub.trim())?;
+            let s2_sk = parse_sk(&s2_admin_sk)?;
+            if s2_sk.verifying_key().to_bytes() != s2_ap {
+                return Err("s2_admin_sk does not match s2_admin_pub".into());
+            }
             let tag = anchor_tag.as_deref();
             let c_sk = derive_sample_creator_sk(tag);
             let g_sk = derive_sample_guarantor_sk(tag);
+            let locator_issued_at = 1_794_916_800u64;
+            let s1_wu = format!("{}/sync.php", s1_url.trim_end_matches('/'));
+            let s1_ru = format!("{}/humoco_sync_data", s1_url.trim_end_matches('/'));
+            let s1_sig = s1_sk
+                .sign(
+                    humoco_proto::format_lock_delegate_message(
+                        &s1_ap,
+                        &s1_lp,
+                        &s1_wu,
+                        &s1_ru,
+                        locator_issued_at,
+                    )
+                    .as_bytes(),
+                )
+                .to_bytes();
+            let s2_wu = format!("{}/sync.php", s2_url.trim_end_matches('/'));
+            let s2_ru = format!("{}/humoco_sync_data", s2_url.trim_end_matches('/'));
+            let s2_sig = s2_sk
+                .sign(
+                    humoco_proto::format_lock_delegate_message(
+                        &s2_ap,
+                        &s2_lp,
+                        &s2_wu,
+                        &s2_ru,
+                        locator_issued_at,
+                    )
+                    .as_bytes(),
+                )
+                .to_bytes();
             let manifest = AnchorManifest {
                 revision: 1,
                 threshold: 1,
                 servers: vec![ServerEntry {
-                    write_url: format!("{}/sync.php", s1_url.trim_end_matches('/')),
-                    read_url: format!("{}/humoco_sync_data", s1_url.trim_end_matches('/')),
+                    write_url: s1_wu,
+                    read_url: s1_ru,
                     admin_pub: s1_ap,
                     lock_pub: s1_lp,
+                    locator_issued_at,
+                    locator_sig: s1_sig,
                     nominated_by: NominatedBy::Creator,
                 }],
                 successors: vec![ServerEntry {
-                    write_url: format!("{}/sync.php", s2_url.trim_end_matches('/')),
-                    read_url: format!("{}/humoco_sync_data", s2_url.trim_end_matches('/')),
+                    write_url: s2_wu,
+                    read_url: s2_ru,
                     admin_pub: s2_ap,
                     lock_pub: s2_lp,
+                    locator_issued_at,
+                    locator_sig: s2_sig,
                     nominated_by: NominatedBy::Creator,
                 }],
                 authority: AnchorAuthority {
@@ -1514,9 +1594,13 @@ mod tests {
         );
 
         // 3. run_make_lock_sample must not panic on invalid quarter=0
+        let sample_adm_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let sample_adm_pk_hex = hex::encode(sample_adm_sk.verifying_key().to_bytes());
+        let sample_adm_sk_hex = hex::encode(sample_adm_sk.to_bytes());
         let rc = run_make_lock_sample(MakeLockSampleArgs {
             lock_pub_hex: &"11".repeat(32),
-            admin_pub_hex: &"22".repeat(32),
+            admin_pub_hex: &sample_adm_pk_hex,
+            admin_sk_hex: Some(&sample_adm_sk_hex),
             quarter: 0,
             ticket_json_path: None,
             receipt_json_path: None,

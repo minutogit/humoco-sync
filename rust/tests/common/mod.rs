@@ -165,8 +165,38 @@ pub fn sign_lock_entry_helper(
     }
 }
 
+pub fn signed_server_entry(
+    write_url: impl Into<String>,
+    read_url: impl Into<String>,
+    admin_sk: &SigningKey,
+    lock_pub: [u8; 32],
+    nominated_by: humoco_proto::NominatedBy,
+) -> humoco_proto::ServerEntry {
+    let write_url = write_url.into();
+    let read_url = read_url.into();
+    let admin_pub = admin_sk.verifying_key().to_bytes();
+    let locator_issued_at = 1_794_916_800u64;
+    let msg = humoco_proto::format_lock_delegate_message(
+        &admin_pub,
+        &lock_pub,
+        &write_url,
+        &read_url,
+        locator_issued_at,
+    );
+    let locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+    humoco_proto::ServerEntry {
+        write_url,
+        read_url,
+        admin_pub,
+        lock_pub,
+        locator_issued_at,
+        locator_sig,
+        nominated_by,
+    }
+}
+
 pub fn build_single_server_manifest(
-    admin_pub: [u8; 32],
+    admin_sk: &SigningKey,
     lock_pub: [u8; 32],
     creator_mig_pub: [u8; 32],
     retain_until_quarter: u16,
@@ -174,13 +204,13 @@ pub fn build_single_server_manifest(
     humoco_proto::AnchorManifest {
         revision: 1,
         threshold: 1,
-        servers: vec![humoco_proto::ServerEntry {
-            write_url: "https://sync1.example/sync.php".to_string(),
-            read_url: "https://sync1.example/humoco_sync_data".to_string(),
-            admin_pub,
+        servers: vec![signed_server_entry(
+            "https://sync1.example/sync.php",
+            "https://sync1.example/humoco_sync_data",
+            admin_sk,
             lock_pub,
-            nominated_by: humoco_proto::NominatedBy::Creator,
-        }],
+            humoco_proto::NominatedBy::Creator,
+        )],
         successors: Vec::new(),
         authority: humoco_proto::AnchorAuthority {
             creator_mig_pub,
@@ -232,13 +262,13 @@ pub fn server_entry_for_test(
     admin_sk: &SigningKey,
     nominated_by: humoco_proto::NominatedBy,
 ) -> humoco_proto::ServerEntry {
-    humoco_proto::ServerEntry {
-        write_url: format!("{}/sync.php", srv.base_url),
-        read_url: format!("{}/humoco_sync_data", srv.base_url),
-        admin_pub: admin_sk.verifying_key().to_bytes(),
-        lock_pub: srv.state.db.lock_pubkey_bytes().unwrap(),
+    signed_server_entry(
+        format!("{}/sync.php", srv.base_url),
+        format!("{}/humoco_sync_data", srv.base_url),
+        admin_sk,
+        srv.state.db.lock_pubkey_bytes().unwrap(),
         nominated_by,
-    }
+    )
 }
 
 pub fn build_multi_server_manifest(

@@ -308,18 +308,57 @@ function lock_get_info_payload(array $config, string $configFile, string $dataDi
 }
 
 function lock_is_valid_url(mixed $url): bool {
-    if (!is_string($url) || $url === '' || strlen($url) > 2048) return false;
-    if (!str_starts_with($url, 'https://') && !str_starts_with($url, 'http://')) return false;
-    return preg_match('/[\p{C}\s]/u', $url) === 0;
+    if (!is_string($url) || $url === '' || strlen($url) > 2048 || preg_match('/[\p{C}\s]/u', $url) !== 0) return false;
+    if (str_starts_with($url, 'https://')) {
+        $isHttps = true;
+        $rest = substr($url, 8);
+    } elseif (str_starts_with($url, 'http://')) {
+        $isHttps = false;
+        $rest = substr($url, 7);
+    } else {
+        return false;
+    }
+    $authority = preg_split('/[\/?#]/', $rest, 2)[0];
+    if ($authority === '' || str_contains($authority, '@')) return false;
+    if (str_starts_with($authority, '[')) {
+        $end = strpos($authority, ']');
+        if ($end === false) return false;
+        $host = substr($authority, 0, $end + 1);
+        $tail = substr($authority, $end + 1);
+        if ($tail === '') {
+            $portPart = null;
+        } elseif (str_starts_with($tail, ':')) {
+            $portPart = substr($tail, 1);
+        } else {
+            return false;
+        }
+    } else {
+        $colon = strpos($authority, ':');
+        if ($colon !== false) {
+            $host = substr($authority, 0, $colon);
+            $portPart = substr($authority, $colon + 1);
+        } else {
+            $host = $authority;
+            $portPart = null;
+        }
+    }
+    if ($host === '' || (str_starts_with($host, '[') && strlen($host) <= 2)) return false;
+    if ($portPart !== null) {
+        if ($portPart === '' || !ctype_digit($portPart) || (int)$portPart > 65535) return false;
+    }
+    if ($isHttps) return true;
+    return in_array(strtolower($host), ['127.0.0.1', 'localhost', '[::1]'], true);
 }
 
 function lock_encode_server(array $s, int $gCount): ?string {
     $wu = $s['write_url'] ?? null; $ru = $s['read_url'] ?? null;
     $ap = lock_hex_bytes($s['admin_pub'] ?? null, 32); $lp = lock_hex_bytes($s['lock_pub'] ?? null, 32);
+    $ia = $s['locator_issued_at'] ?? null;
+    $lsig = lock_hex_bytes($s['locator_sig'] ?? null, 64);
     $nb = $s['nominated_by'] ?? null;
-    if (!is_string($wu) || $wu === '' || strlen($wu) > 2048 || preg_match('/[\p{C}\s]/u', $wu) !== 0
-        || !is_string($ru) || $ru === '' || strlen($ru) > 2048 || preg_match('/[\p{C}\s]/u', $ru) !== 0
-        || $ap === null || $lp === null) return null;
+    if (!lock_is_valid_url($wu) || !lock_is_valid_url($ru) || $ap === null || $lp === null || !is_int($ia) || $ia <= 0 || $lsig === null) return null;
+    $msg = "HUMOCO-LOCK-DELEGATE-V1\n{$s['admin_pub']}\n{$s['lock_pub']}\n{$wu}\n{$ru}\n{$ia}";
+    if (!lock_verify_sig($ap, $lsig, $msg)) return null;
     if ($nb === 'creator') $nbBytes = "\x00";
     elseif (is_array($nb) && isset($nb['guarantor']) && is_int($nb['guarantor']) && $nb['guarantor'] >= 0 && $nb['guarantor'] < $gCount) $nbBytes = "\x01" . chr($nb['guarantor']);
     else return null;
