@@ -386,6 +386,7 @@ fn bootstrap_bucket_and_rotation_if_supplied(
                 write_seq: 0,
                 bucket_head: compute_bucket_init_head(&bucket, manifest.retain_until_quarter),
                 bound_root_slot: None,
+                ticket_admitted: false,
                 entry_count: 0,
                 freeze_state: BucketFreezeState::Active,
             };
@@ -1181,6 +1182,7 @@ impl SyncDb {
                 (prev_brs, union_brs) => union_brs.or(prev_brs),
             };
 
+            let prev_ticket_admitted = prev_bucket.as_ref().is_some_and(|b| b.ticket_admitted);
             // Preserve PermanentProposal/SelfFrozen freeze state if this server is ALSO in OldCommittee
             // until Phase 3 (?lock_commit Finalize) switches epoch; pure new target starts Active.
             let freeze_state = match prev_bucket {
@@ -1205,6 +1207,9 @@ impl SyncDb {
                 write_seq,
                 bucket_head,
                 bound_root_slot: resolved_bound_root,
+                ticket_admitted: prev_ticket_admitted
+                    || resolved_bound_root.is_some()
+                    || req.active_manifest.authority.cosigner_mig_pubs.is_empty(),
                 entry_count: union.slots.len() as u64,
                 freeze_state,
             };
@@ -1531,6 +1536,7 @@ impl SyncDb {
                                 new_manifest.retain_until_quarter,
                             ),
                             bound_root_slot: None,
+                            ticket_admitted: false,
                             entry_count: 0,
                             freeze_state: if in_new_committee {
                                 BucketFreezeState::Active

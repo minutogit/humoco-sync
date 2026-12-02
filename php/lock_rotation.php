@@ -361,7 +361,7 @@ function lock_bootstrap_anchor(array $cfg, array $keys, array $p, string $aHex, 
     if ($b === null) {
         if (lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
         if (lock_used_inodes_get($p) >= $cfg['max_inodes']) lock_fail(507, 'Lock inode budget exhausted');
-        $b = ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . hex2bin($bHex) . pack('v', $q)), 'bound_root_slot' => null, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
+        $b = ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . hex2bin($bHex) . pack('v', $q)), 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
         lock_write_json($bFile, $b);
     } elseif (lock_is_retention_expired((int)$b['retain_until_quarter'], $now)) {
         lock_fail(410, 'retention_expired');
@@ -588,7 +588,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     $oldC = $histComms[count($histComms) - 1];
     if (count($snaps) < $oldC['threshold']) lock_fail(400, 'Fewer than Q_old freeze snapshots supplied');
     $pHash32 = lock_proposal_digest($prop); $pHashHex = bin2hex($pHash32);
-    $seenSrv = []; $matured = 0; $candBySlot = []; $hasBoundRoot = false; $boundRootHex = null;
+    $seenSrv = []; $matured = 0; $candBySlot = []; $boundRootHex = null;
 
     foreach ($snaps as $exp) {
         if (!is_array($exp)) lock_fail(400, 'Invalid FreezeSnapshot');
@@ -610,8 +610,10 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             $sBrsHex = bin2hex($sBrs32);
         }
         $sBrsBytes = $sBrs32 !== null ? "\x01" . $sBrs32 : "\x00";
-        if (!$hasBoundRoot) { $hasBoundRoot = true; $boundRootHex = $sBrsHex; }
-        elseif ($boundRootHex !== $sBrsHex) lock_fail(400, 'Conflicting bound_root_slot across FreezeSnapshots');
+        if ($sBrsHex !== null) {
+            if ($boundRootHex === null) $boundRootHex = $sBrsHex;
+            elseif ($boundRootHex !== $sBrsHex) lock_fail(400, 'Conflicting bound_root_slot across FreezeSnapshots');
+        }
         $sPre = 'HUMOCO_FREEZE_SNAP_V1' . $a32 . $sbk . pack('P', $sn['from_rev']) . pack('v', $sn['retain_until_quarter']) . pack('P', $sn['write_seq']) . $sbh . $ssh . $sBrsBytes . "\x01\x01" . $pHash32 . pack('P', $sn['frozen_at']) . pack('P', 0) . $slp;
         if (!lock_verify_sig($slp, $ssig, hash('sha256', $sPre, true))) lock_fail(400, 'Invalid FreezeSnapshot signature');
         if ((int)$sn['frozen_at'] <= ($now - $timelockSecs)) $matured++;
@@ -704,6 +706,10 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         if (is_array($ei) && $ei['proposal_hash'] === $pHashHex && (int)$ei['to_rev'] === (int)$prop['to_rev'] && $ei['imported_state_hash'] === $impHashHex) return (int)$ei['acked_at'];
         $oldB = lock_read_json($bFile);
         if ($oldB !== null && lock_is_retention_expired((int)$oldB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
+        $oldBrs = $oldB['bound_root_slot'] ?? null;
+        if ($oldBrs !== null && $boundRootHex !== null && $oldBrs !== $boundRootHex) lock_fail(409, 'Imported bound_root_slot conflicts with existing bucket bound_root_slot');
+        $resolvedBoundRoot = $boundRootHex ?? $oldBrs;
+        $ticketAdmitted = ($oldB !== null && !empty($oldB['ticket_admitted'])) || $resolvedBoundRoot !== null || empty($m['authority']['cosigner_mig_pubs']);
         if ($oldB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
         $oldInodes = $oldB ? (count($oldB['slots'] ?? []) + count($oldB['conflicts'] ?? [])) : 0; $newInodes = count($slotsResolved);
         $used = max(0, lock_used_inodes_get($p) - $oldInodes);
@@ -745,7 +751,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             if (isset($ofs['self_frozen']) || isset($ofs['permanent_proposal']) || isset($ofs['epoch_frozen'])) $fState = $ofs;
             elseif (isset($ofs['pre_proposal']) && $now < (int)$ofs['pre_proposal']['expires_at']) $fState = $ofs;
         }
-        lock_write_json($bFile, ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => $ws, 'bucket_head' => bin2hex($bh), 'bound_root_slot' => $boundRootHex, 'freeze_state' => $fState, 'slots' => $newSlots, 'conflicts' => $newConflicts, 'output_claims' => $outClaims]);
+        lock_write_json($bFile, ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => $ws, 'bucket_head' => bin2hex($bh), 'bound_root_slot' => $resolvedBoundRoot, 'ticket_admitted' => $ticketAdmitted, 'freeze_state' => $fState, 'slots' => $newSlots, 'conflicts' => $newConflicts, 'output_claims' => $outClaims]);
         lock_used_inodes_add($p, $newInodes - $oldInodes);
         $r['imported_proposal'] = ['proposal_hash' => $pHashHex, 'to_rev' => (int)$prop['to_rev'], 'imported_state_hash' => $impHashHex, 'acked_at' => $now];
         lock_write_json($rFile, $r);
@@ -834,7 +840,7 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
             $r['active_manifest'] = $nm; $r['imported_proposal'] = null;
             lock_write_json($rFile, $r);
             lock_write_json($p['anchors'] . "/{$aHex}.bin", $nm);
-            $b = $existingB ?? ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $nm['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => null, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
+            $b = $existingB ?? ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $nm['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
             $b['freeze_state'] = $inNew ? ((is_array($b['freeze_state']) && isset($b['freeze_state']['self_frozen'])) ? $b['freeze_state'] : lock_restore_non_proposal_freeze_state($r)) : ['epoch_frozen' => ['committed_rev' => (int)$nm['revision'], 'frozen_at' => $now]];
             lock_write_json($bFile, $b);
             return $b['freeze_state'];

@@ -156,6 +156,8 @@ pub struct LockBucketRecord {
     #[serde(default, with = "humoco_proto::types::serde_hex_opt_32")]
     pub bound_root_slot: Option<[u8; 32]>,
     #[serde(default)]
+    pub ticket_admitted: bool,
+    #[serde(default)]
     pub entry_count: u64,
     pub freeze_state: BucketFreezeState,
 }
@@ -189,6 +191,7 @@ enum LockBatchTxOutcome {
         parent_slot: String,
         output_branch: u8,
     },
+    MissingParent,
     BucketEntryLimitReached,
     Committed {
         retain_until_quarter: u16,
@@ -761,7 +764,9 @@ impl SyncDb {
                 if is_quarter_retention_expired(b.retain_until_quarter, now_secs) {
                     return Err(DbError::http(410, "retention_expired"));
                 }
-                if b.bound_root_slot != req.bound_root_slot {
+                if (b.ticket_admitted || b.bound_root_slot.is_some())
+                    && b.bound_root_slot != req.bound_root_slot
+                {
                     return Err(DbError::http(
                         409,
                         "bound_root_slot mismatch with existing bucket",
@@ -897,7 +902,17 @@ impl SyncDb {
                 Ok((
                     507,
                     serde_json::json!({
-                        "error": "bucket_entry_limit_reached",
+                        "error": humoco_proto::LOCK_ERR_BUCKET_ENTRY_LIMIT_REACHED,
+                    }),
+                ))
+            }
+            LockBatchTxOutcome::MissingParent => {
+                drop(write_txn);
+                Ok((
+                    422,
+                    serde_json::json!({
+                        "error": humoco_proto::LOCK_ERR_MISSING_PARENT,
+                        "detail": "Missing causal parent lock entry for spend depth >= 1",
                     }),
                 ))
             }
@@ -1003,6 +1018,7 @@ impl SyncDb {
                         write_seq: kr.write_seq,
                         bucket_head: kr.bucket_head,
                         bound_root_slot: None,
+                        ticket_admitted: false,
                         entry_count: 0,
                         freeze_state: BucketFreezeState::SelfFrozen {
                             frozen_at: now_secs,
@@ -1055,7 +1071,7 @@ impl SyncDb {
                     return Ok(LockBatchTxOutcome::Frozen {
                         status_code: 410,
                         body: serde_json::json!({
-                            "error": "retention_expired",
+                            "error": humoco_proto::LOCK_ERR_RETENTION_EXPIRED,
                         }),
                     });
                 }
@@ -1117,7 +1133,67 @@ impl SyncDb {
                         });
                     }
                     BucketFreezeState::Active => {
-                        if let Some(ref m) = req.manifest {
+                        if !b.ticket_admitted {
+                            // Bucket was cold-bootstrapped (e.g. via ?lock_freeze) or empty-rotated
+                            // before a GenesisTicket was ever presented: enforce Step 3 admission now.
+                            let manifest = req.manifest.as_ref().ok_or_else(|| {
+                                DbError::http(
+                                    400,
+                                    "Missing AnchorManifest for bucket ticket admission",
+                                )
+                            })?;
+                            let ticket = req.genesis_ticket.as_ref().ok_or_else(|| {
+                                DbError::http(
+                                    400,
+                                    "Missing GenesisTicket for bucket ticket admission",
+                                )
+                            })?;
+                            let verified = manifest
+                                .verify_anchor_id(&req.anchor_id)
+                                .map_err(|e| DbError::http(400, e))?;
+                            if verified
+                                .historical_committees
+                                .last()
+                                .is_none_or(|c| !c.contains(&lock_pub))
+                            {
+                                return Err(DbError::http(
+                                    400,
+                                    "This server's lock_pub is not a member of manifest committee",
+                                ));
+                            }
+                            if ticket.anchor_id != req.anchor_id
+                                || ticket.lock_pub != lock_pub
+                                || ticket.retain_until_quarter != b.retain_until_quarter
+                                || ticket.retain_until_quarter != manifest.retain_until_quarter
+                                || !ticket.verify()
+                            {
+                                return Err(DbError::http(
+                                    401,
+                                    "Invalid or mismatched GenesisTicket",
+                                ));
+                            }
+                            if !manifest.authority.cosigner_mig_pubs.is_empty()
+                                && ticket.bound_root_slot.is_none()
+                            {
+                                return Err(DbError::http(
+                                    422,
+                                    "Cosigner-anchored bucket requires bound_root_slot GenesisTicket",
+                                ));
+                            }
+                            if let (Some(existing_brs), Some(ticket_brs)) =
+                                (b.bound_root_slot, ticket.bound_root_slot)
+                            {
+                                if existing_brs != ticket_brs {
+                                    return Err(DbError::http(
+                                        401,
+                                        "Invalid or mismatched GenesisTicket",
+                                    ));
+                                }
+                            } else if b.bound_root_slot.is_none() {
+                                b.bound_root_slot = ticket.bound_root_slot;
+                            }
+                            b.ticket_admitted = true;
+                        } else if let Some(ref m) = req.manifest {
                             let aid = m.effective_anchor_id().map_err(|e| DbError::http(400, e))?;
                             if aid != b.anchor_id {
                                 return Err(DbError::http(400, "Manifest anchor_id mismatch"));
@@ -1166,7 +1242,7 @@ impl SyncDb {
                     return Ok(LockBatchTxOutcome::Frozen {
                         status_code: 410,
                         body: serde_json::json!({
-                            "error": "retention_expired",
+                            "error": humoco_proto::LOCK_ERR_RETENTION_EXPIRED,
                         }),
                     });
                 }
@@ -1212,6 +1288,7 @@ impl SyncDb {
                         manifest.retain_until_quarter,
                     ),
                     bound_root_slot: ticket.bound_root_slot,
+                    ticket_admitted: true,
                     entry_count: 0,
                     freeze_state: BucketFreezeState::Active,
                 };
@@ -1292,10 +1369,7 @@ impl SyncDb {
                 } else if let Some(cg) = conflicts_tbl.get(p_key.as_str())? {
                     LockEntryStorageExt::decode_conflict_group(cg.value())?
                 } else {
-                    return Err(DbError::http(
-                        422,
-                        "Missing causal parent lock entry for spend depth >= 1",
-                    ));
+                    return Ok(LockBatchTxOutcome::MissingParent);
                 }
             };
 
@@ -1428,12 +1502,20 @@ impl SyncDb {
                         let encoded = LockEntryStorageExt::encode_conflict_group(&group)?;
                         conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
                     }
-                    if idx + 1 < parsed_entries.len() {
-                        pending_receipts.push(c_pending);
-                        if let Some(parent_entry_hash) = matched_parent_hash {
+                    if let Some(parent_entry_hash) = matched_parent_hash {
+                        let claim_k = output_claim_key(
+                            bucket_hex,
+                            &hex::encode(parent_entry_hash),
+                            entry.output_branch,
+                        );
+                        claims_tbl.insert(claim_k.as_str(), entry.slot.as_slice())?;
+                        if idx + 1 < parsed_entries.len() {
                             batch_claims
                                 .insert((parent_entry_hash, entry.output_branch), entry.slot);
                         }
+                    }
+                    if idx + 1 < parsed_entries.len() {
+                        pending_receipts.push(c_pending);
                         batch_accepted.insert(entry.slot, entry.clone());
                         continue;
                     }
@@ -1547,14 +1629,22 @@ impl SyncDb {
                             let encoded = LockEntryStorageExt::encode_conflict_group(&group)?;
                             conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
 
-                            if idx + 1 < parsed_entries.len() {
-                                pending_receipts.push(c_pending);
-                                if let Some(parent_entry_hash) = matched_parent_hash {
+                            if let Some(parent_entry_hash) = matched_parent_hash {
+                                let claim_k = output_claim_key(
+                                    bucket_hex,
+                                    &hex::encode(parent_entry_hash),
+                                    entry.output_branch,
+                                );
+                                claims_tbl.insert(claim_k.as_str(), entry.slot.as_slice())?;
+                                if idx + 1 < parsed_entries.len() {
                                     batch_claims.insert(
                                         (parent_entry_hash, entry.output_branch),
                                         entry.slot,
                                     );
                                 }
+                            }
+                            if idx + 1 < parsed_entries.len() {
+                                pending_receipts.push(c_pending);
                                 batch_accepted.insert(entry.slot, entry.clone());
                                 continue;
                             }
@@ -1791,6 +1881,7 @@ mod tests {
                     write_seq: 1,
                     bucket_head: [0x33; 32],
                     bound_root_slot: None,
+                    ticket_admitted: true,
                     entry_count: 0,
                     freeze_state: BucketFreezeState::Active,
                 };

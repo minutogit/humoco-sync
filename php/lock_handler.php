@@ -562,7 +562,7 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
     $b = lock_read_json($p['meta'] . "/buckets/{$bHex}.json");
     if ($b !== null) {
         if (lock_is_retention_expired((int)$b['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
-        if (($b['bound_root_slot'] ?? null) !== $brsHex) lock_fail(409, 'bound_root_slot mismatch with existing bucket');
+        if ((!empty($b['ticket_admitted']) || ($b['bound_root_slot'] ?? null) !== null) && ($b['bound_root_slot'] ?? null) !== $brsHex) lock_fail(409, 'bound_root_slot mismatch with existing bucket');
         lock_auto_expire_pre_freeze($b, $now);
         if (is_array($b['freeze_state'])) {
             $fk = (string)array_key_first($b['freeze_state']);
@@ -579,6 +579,28 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
     $brsBytes = $brs32 !== null ? "\x01" . $brs32 : "\x00";
     $dig = hash('sha256', 'HUMOCO_GENESIS_TICKET_V1' . $a32 . pack('v', $q) . pack('P', $now) . $keys['pk32'] . $brsBytes, true);
     lock_ok(200, ['ticket' => ['anchor_id' => $req['anchor_id'], 'retain_until_quarter' => $q, 'issued_at' => $now, 'lock_pub' => $keys['pkHex'], 'bound_root_slot' => $brsHex, 'sig' => bin2hex(lock_sign($keys['sk64'], $dig))]]);
+}
+
+function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $req, string $a32, string $aHex, ?int $expectedQuarter): array {
+    $m = $req['manifest'] ?? null; $t = $req['genesis_ticket'] ?? null;
+    if (!is_array($m) || !is_array($t)) lock_fail(400, 'Missing AnchorManifest or GenesisTicket for bucket admission');
+    if (lock_rev1_anchor_id($m) !== $a32) lock_fail(400, 'Manifest rev1_anchor_id mismatch');
+    $comm = lock_validate_committee($m['servers'], (int)$m['threshold']);
+    if ($comm === null || !in_array($keys['pkHex'], $comm['members'], true)) lock_fail(400, 'This server lock_pub is not in manifest committee');
+    $q = (int)$m['retain_until_quarter'];
+    if ($expectedQuarter !== null && $q !== $expectedQuarter) lock_fail(401, 'Invalid or mismatched GenesisTicket');
+    $tSig = lock_hex_bytes($t['sig'] ?? null, 64); $tIss = $t['issued_at'] ?? null;
+    $tBrsRaw = $t['bound_root_slot'] ?? null; $tBrs32 = null; $tBrsHex = null;
+    if ($tBrsRaw !== null) {
+        $tBrs32 = lock_hex_bytes($tBrsRaw, 32);
+        if ($tBrs32 === null || $tBrs32 === str_repeat("\0", 32)) lock_fail(401, 'Invalid or mismatched GenesisTicket');
+        $tBrsHex = bin2hex($tBrs32);
+    }
+    $tBrsBytes = $tBrs32 !== null ? "\x01" . $tBrs32 : "\x00";
+    $tDig = is_int($tIss) && $tIss > 0 ? hash('sha256', 'HUMOCO_GENESIS_TICKET_V1' . $a32 . pack('v', $q) . pack('P', $tIss) . $keys['pk32'] . $tBrsBytes, true) : '';
+    if (($t['anchor_id'] ?? '') !== $aHex || ($t['lock_pub'] ?? '') !== $keys['pkHex'] || ($t['retain_until_quarter'] ?? -1) !== $q || $tSig === null || $tDig === '' || !lock_verify_sig($keys['pk32'], $tSig, $tDig)) lock_fail(401, 'Invalid or mismatched GenesisTicket');
+    if (!empty($m['authority']['cosigner_mig_pubs']) && $tBrsHex === null) lock_fail(422, 'Cosigner-anchored bucket requires bound_root_slot GenesisTicket');
+    return [$m, $q, $tBrsHex];
 }
 
 function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): never {
@@ -614,7 +636,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
         if ($kr !== null) {
             if (lock_is_retention_expired((int)$kr['retain_until_quarter'], $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
             if ($b === null) {
-                $tomb = ['anchor_id' => $aHex, 'retain_until_quarter' => $kr['retain_until_quarter'], 'creator_mig_pub' => str_repeat('00', 32), 'write_seq' => $kr['write_seq'], 'bucket_head' => $kr['bucket_head'], 'bound_root_slot' => null, 'freeze_state' => ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Rollback detected on missing bucket']], 'slots' => [], 'conflicts' => [], 'output_claims' => []];
+                $tomb = ['anchor_id' => $aHex, 'retain_until_quarter' => $kr['retain_until_quarter'], 'creator_mig_pub' => str_repeat('00', 32), 'write_seq' => $kr['write_seq'], 'bucket_head' => $kr['bucket_head'], 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Rollback detected on missing bucket']], 'slots' => [], 'conflicts' => [], 'output_claims' => []];
                 lock_write_json($bFile, $tomb);
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
@@ -626,6 +648,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
         }
         $bExisted = ($b !== null);
         $newManifest = null;
+        $bucketDirty = false;
         if ($bExisted) {
             if (lock_is_retention_expired((int)$b['retain_until_quarter'], $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
             $changed = lock_auto_expire_pre_freeze($b, $now); $fs = $b['freeze_state'];
@@ -636,28 +659,22 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if (isset($fs['epoch_frozen'])) return ['code' => 409, 'body' => ['error' => 'epoch_frozen', 'bucket' => $bHex, 'current_revision' => $fs['epoch_frozen']['committed_rev'], 'latest_manifest' => lock_read_json($p['anchors'] . "/{$aHex}.bin")]];
             }
             if ($changed) lock_write_json($bFile, $b);
-        } else {
-            $m = $req['manifest'] ?? null; $t = $req['genesis_ticket'] ?? null;
-            if (!is_array($m) || !is_array($t)) lock_fail(400, 'Missing AnchorManifest or GenesisTicket for initial bucket creation');
-            if (lock_rev1_anchor_id($m) !== $a32) lock_fail(400, 'Manifest rev1_anchor_id mismatch');
-            $comm = lock_validate_committee($m['servers'], (int)$m['threshold']);
-            if ($comm === null || !in_array($keys['pkHex'], $comm['members'], true)) lock_fail(400, 'This server lock_pub is not in manifest committee');
-            $q = (int)$m['retain_until_quarter']; $tSig = lock_hex_bytes($t['sig'] ?? null, 64); $tIss = $t['issued_at'] ?? null;
-            $tBrsRaw = $t['bound_root_slot'] ?? null; $tBrs32 = null; $tBrsHex = null;
-            if ($tBrsRaw !== null) {
-                $tBrs32 = lock_hex_bytes($tBrsRaw, 32);
-                if ($tBrs32 === null || $tBrs32 === str_repeat("\0", 32)) lock_fail(401, 'Invalid or mismatched GenesisTicket');
-                $tBrsHex = bin2hex($tBrs32);
+            if (empty($b['ticket_admitted'])) {
+                [$m, , $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, (int)$b['retain_until_quarter']);
+                $exBrs = $b['bound_root_slot'] ?? null;
+                if ($exBrs !== null && $tBrsHex !== null && $exBrs !== $tBrsHex) lock_fail(401, 'Invalid or mismatched GenesisTicket');
+                if ($exBrs === null) $b['bound_root_slot'] = $tBrsHex;
+                $b['ticket_admitted'] = true;
+                $bucketDirty = true;
+                $newManifest = $m;
             }
-            $tBrsBytes = $tBrs32 !== null ? "\x01" . $tBrs32 : "\x00";
-            $tDig = is_int($tIss) && $tIss > 0 ? hash('sha256', 'HUMOCO_GENESIS_TICKET_V1' . $a32 . pack('v', $q) . pack('P', $tIss) . $keys['pk32'] . $tBrsBytes, true) : '';
-            if (($t['anchor_id'] ?? '') !== $aHex || ($t['lock_pub'] ?? '') !== $keys['pkHex'] || ($t['retain_until_quarter'] ?? -1) !== $q || $tSig === null || $tDig === '' || !lock_verify_sig($keys['pk32'], $tSig, $tDig)) lock_fail(401, 'Invalid or mismatched GenesisTicket');
+        } else {
+            [$m, $q, $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, null);
             if (lock_is_retention_expired($q, $now)) return ['code' => 410, 'body' => ['error' => 'retention_expired']];
             if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
-            if (!empty($m['authority']['cosigner_mig_pubs']) && $tBrsHex === null) lock_fail(422, 'Cosigner-anchored bucket requires bound_root_slot GenesisTicket');
             if (lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
             if (lock_used_inodes_get($p) >= $cfg['max_inodes']) lock_fail(507, 'Lock inode budget exhausted');
-            $b = ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => $tBrsHex, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
+            $b = ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => $tBrsHex, 'ticket_admitted' => true, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
             $newManifest = $m;
         }
 
@@ -674,7 +691,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
         }
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
-        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $bucketDirty = false; $toWrite = []; $toUnlink = [];
+        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $toUnlink = [];
 
         foreach ($entries as $idx => $e) {
             $slotHex = bin2hex($e['slot']); $pSlotHex = bin2hex($e['parentSlot']); $parents = [];
@@ -685,7 +702,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if (isset($batchAcc[$pSlotHex])) $parents = [$batchAcc[$pSlotHex]];
                 elseif (isset($b['slots'][$pSlotHex])) { $pr = @file_get_contents("{$slotDir}/" . $b['slots'][$pSlotHex] . '.lock'); if ($pr !== false) $parents = [lock_parse_entry(bin2hex($pr))]; }
                 elseif (isset($b['conflicts'][$pSlotHex])) { foreach ($b['conflicts'][$pSlotHex] as $ch) $parents[] = lock_parse_entry($ch); }
-                else return ['code' => 422, 'body' => ['error' => 'Missing causal parent lock entry']];
+                else return ['code' => 422, 'body' => ['error' => 'missing_parent', 'detail' => 'Missing causal parent lock entry']];
             }
             $matchedParentHashHex = null;
             if ($e['depth'] === 0) {
@@ -719,9 +736,13 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         $b['conflicts'][$slotHex] = array_map(static fn($x) => $x['hex'], $parsedGroup);
                         $bucketDirty = true;
                     }
+                    if ($matchedParentHashHex !== null) {
+                        $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                        $bucketDirty = true;
+                        if ($idx + 1 < count($entries)) $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                    }
                     if ($idx + 1 < count($entries)) {
                         $pending[] = $cPending;
-                        if ($matchedParentHashHex !== null) $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
                         $batchAcc[$slotHex] = $e;
                         continue;
                     }
@@ -766,9 +787,12 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         unset($b['slots'][$slotHex]);
                         if (is_file($slotPath)) $toUnlink[] = $slotPath;
                         $bucketDirty = true;
+                        if ($matchedParentHashHex !== null) {
+                            $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                            if ($idx + 1 < count($entries)) $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                        }
                         if ($idx + 1 < count($entries)) {
                             $pending[] = $cPending;
-                            if ($matchedParentHashHex !== null) $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
                             $batchAcc[$slotHex] = $e;
                             continue;
                         }

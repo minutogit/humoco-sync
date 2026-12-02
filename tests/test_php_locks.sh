@@ -2291,30 +2291,36 @@ B19_OUT="$(php -r '
   [$serChildC, ] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidSer, "bucket" => $bSer1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eChildB["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
   [$ser507C, $ser507B] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidSer, "bucket" => $bSer1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eExtra["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
 
-  // B) Cosigner bound_root_slot + rotation threshold drop on S1/S2/S3/S4 (bound bucket only uses 2 slots).
-  [$aidCo, $mCo] = $mkMan([$s1, $s2, $s3], [$gHex], 2, $q, $cHex, time() * 1000);
+  // B) Cosigner bound_root_slot + rotation threshold drop on S1/S2/S3/S4 (bound bucket only uses 2 slots before 507).
+  $nowCo = time();
+  [$aidCo, $mCo] = $mkMan([$s1, $s2, $s3], [$gHex], 2, $q, $cHex, $nowCo * 1000);
   $bCo1 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidCo) . hex2bin($s1["lock_pub"]));
   $bCo2 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidCo) . hex2bin($s2["lock_pub"]));
   $bCo3 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidCo) . hex2bin($s3["lock_pub"]));
   $bCo4 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidCo) . hex2bin($s4["lock_pub"]));
   $coR1 = $mkEntry($aidCo, str_repeat("\x21", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x11", 32), $r0Sk, $r0Pk, hash("sha3-256", $bobPk, true), $cSk);
   $coR2 = $mkEntry($aidCo, str_repeat("\x22", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x12", 32), $r0Sk, $r0Pk, str_repeat("\x99", 32), $cSk);
+  $coCh1 = $mkEntry($aidCo, str_repeat("\x23", 32), $coR1["slot"], 0, 1, str_repeat("\x13", 32), $bobSk, $bobPk, hash("sha3-256", $bobPk, true), null);
+  $coCh2 = $mkEntry($aidCo, str_repeat("\x24", 32), $coCh1["slot"], 0, 2, str_repeat("\x14", 32), $bobSk, $bobPk, str_repeat("\x62", 32), null);
   [, $tUnbound] = $ticket($u1, $sk1, $pk1, $aidCo, $q, null);
   [$unb422, ] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR1["hex"]], "manifest" => $mCo, "genesis_ticket" => $tUnbound["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
 
   [, $tB1] = $ticket($u1, $sk1, $pk1, $aidCo, $q, $coR1["slotHex"]);
   [, $tB2] = $ticket($u2, $sk2, $pk2, $aidCo, $q, $coR1["slotHex"]);
   [, $tB3] = $ticket($u3, $sk3, $pk3, $aidCo, $q, $coR1["slotHex"]);
+  [$mp422C, $mp422B] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coCh1["hex"]], "manifest" => $mCo, "genesis_ticket" => $tB1["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
   [$coOk1, ] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR1["hex"]], "manifest" => $mCo, "genesis_ticket" => $tB1["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
   $req("POST", "$u2/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo2, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR1["hex"]], "manifest" => $mCo, "genesis_ticket" => $tB2["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
   $req("POST", "$u3/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo3, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR1["hex"]], "manifest" => $mCo, "genesis_ticket" => $tB3["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
   [$co403, ] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR2["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  [$coChOk, ] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coCh1["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  [$co507C, $co507B] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coCh2["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
 
   // Threshold drop without cosigner consent MUST return 400!
-  $mkProp = static function (array $srvs, int $thr, array $cosigs) use ($aidCo, $q, $cSk, $encSrv): array {
+  $mkProp = static function (array $srvs, int $thr, array $cosigs) use ($aidCo, $q, $cSk, $encSrv, $nowCo): array {
     $sb = ""; foreach ($srvs as $s) $sb .= $encSrv($s);
-    $dig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aidCo) . pack("P", 1) . pack("P", 2) . chr($thr) . chr(count($srvs)) . $sb . pack("v", 0) . pack("v", $q) . pack("P", time()) . "\x00", true);
-    $p = ["anchor_id" => $aidCo, "from_rev" => 1, "to_rev" => 2, "new_threshold" => $thr, "new_servers" => $srvs, "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => time(), "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($dig, $cSk)), "cosigner_cosigs" => []];
+    $dig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aidCo) . pack("P", 1) . pack("P", 2) . chr($thr) . chr(count($srvs)) . $sb . pack("v", 0) . pack("v", $q) . pack("P", $nowCo) . "\x00", true);
+    $p = ["anchor_id" => $aidCo, "from_rev" => 1, "to_rev" => 2, "new_threshold" => $thr, "new_servers" => $srvs, "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $nowCo, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($dig, $cSk)), "cosigner_cosigs" => []];
     foreach ($cosigs as [$i, $sk]) $p["cosigner_cosigs"][] = ["cosigner_index" => $i, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $sk))];
     return $p;
   };
@@ -2333,9 +2339,34 @@ B19_OUT="$(php -r '
   $acks = [$imp1["import_ack"], $imp2["import_ack"], $imp3["import_ack"], $imp4["import_ack"]];
   [, $sc1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks]), ["Content-Type: application/json"]);
   [, $sc2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks]), ["Content-Type: application/json"]);
-  $mCo2 = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4], "successors" => [], "authority" => $mCo["authority"], "migration_chain" => [["anchor_id" => $aidCo, "genesis_manifest" => $mCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks, "commit_sigs" => [$sc1["committee_signature"], $sc2["committee_signature"]]]], "issued_at_ms" => time() * 1000, "retain_until_quarter" => $q];
+  $mCo2 = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4], "successors" => [], "authority" => $mCo["authority"], "migration_chain" => [["anchor_id" => $aidCo, "genesis_manifest" => $mCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks, "commit_sigs" => [$sc1["committee_signature"], $sc2["committee_signature"]]]], "issued_at_ms" => $nowCo * 1000, "retain_until_quarter" => $q];
   $req("POST", "$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidCo, "new_manifest" => $mCo2]), ["Content-Type: application/json"]);
   [$s4Root403, ] = $req("POST", "$u4/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo4, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR2["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
+
+  // Mixed bound_root_slot FreezeSnapshots (s1 has bound_root_slot vs s3 cold-bootstrapped has null) MUST succeed & preserve bound_root_slot!
+  [$aidMix, $mMix] = $mkMan([$s1, $s2, $s3], [$gHex], 2, $q, $cHex, ($nowCo * 1000) + 1);
+  $bMix1 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidMix) . hex2bin($s1["lock_pub"]));
+  $bMix4 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidMix) . hex2bin($s4["lock_pub"]));
+  $mixR1 = $mkEntry($aidMix, str_repeat("\x25", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x15", 32), $r0Sk, $r0Pk, str_repeat("\x63", 32), $cSk);
+  $mixR2 = $mkEntry($aidMix, str_repeat("\x26", 32), str_repeat("\0", 32), 0, 0, str_repeat("\x16", 32), $r0Sk, $r0Pk, str_repeat("\x64", 32), $cSk);
+  [, $tMix1] = $ticket($u1, $sk1, $pk1, $aidMix, $q, $mixR1["slotHex"]);
+  // Cold-bootstrap s3 via heartbeat before POST ?lock: POST ?lock without ticket MUST return 400, unbound ticket 422!
+  $hbDig = hash("sha256", "HUMOCO_CREATOR_HB_V1" . hex2bin($aidMix) . pack("P", $nowCo), true);
+  [$hb3C, ] = $req("POST", "$u3/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "current_manifest" => $mMix, "heartbeat" => ["anchor_id" => $aidMix, "timestamp_secs" => $nowCo, "sig" => bin2hex(sodium_crypto_sign_detached($hbDig, $cSk))]]), ["Content-Type: application/json"]);
+  $bMix3 = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidMix) . hex2bin($s3["lock_pub"]));
+  [$cbNoTkt400, ] = $req("POST", "$u3/sync.php?lock", json_encode(["anchor_id" => $aidMix, "bucket" => $bMix3, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$mixR1["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  [, $tMix3Unb] = $ticket($u3, $sk3, $pk3, $aidMix, $q, null);
+  [$cbUnb422, ] = $req("POST", "$u3/sync.php?lock", json_encode(["anchor_id" => $aidMix, "bucket" => $bMix3, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$mixR1["hex"]], "manifest" => $mMix, "genesis_ticket" => $tMix3Unb["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidMix, "bucket" => $bMix1, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$mixR1["hex"]], "manifest" => $mMix, "genesis_ticket" => $tMix1["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  // Propose on s1 (bound_root_slot=mixR1) and s3 (bound_root_slot=null), import both mixed snapshots to s4
+  $sbMix = ""; foreach ([$s1, $s2, $s3, $s4] as $sv) $sbMix .= $encSrv($sv);
+  $digMix = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aidMix) . pack("P", 1) . pack("P", 2) . chr(3) . chr(4) . $sbMix . pack("v", 0) . pack("v", $q) . pack("P", $nowCo) . "\x00", true);
+  $pMix = ["anchor_id" => $aidMix, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 3, "new_servers" => [$s1, $s2, $s3, $s4], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $nowCo, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($digMix, $cSk)), "cosigner_cosigs" => [["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($digMix, $gSk))]]];
+  [, $mf1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pMix]), ["Content-Type: application/json"]);
+  [, $mf3] = $req("POST", "$u3/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pMix]), ["Content-Type: application/json"]);
+  [$mixImpC, $mixImpB] = $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidMix, "active_manifest" => $mMix, "proposal" => $pMix, "snapshots" => [$mf1["snapshot_export"], $mf3["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $s4MixBkt = json_decode((string)file_get_contents($argv[15] . "/humoco_sync_data/.locks_meta/buckets/$bMix4.json"), true);
+  $mixPreserved = ($s4MixBkt["bound_root_slot"] ?? null) === $mixR1["slotHex"];
 
   // C) Expired retention (2025-Q1) returns 410 retention_expired with NO revocation field
   $qExp = 2025 * 4;
@@ -2360,11 +2391,21 @@ B19_OUT="$(php -r '
     "ser_507" => $ser507C,
     "ser_507_err" => $ser507B["error"] ?? "",
     "unb_422" => $unb422,
+    "mp_422" => $mp422C,
+    "mp_err" => $mp422B["error"] ?? "",
     "co_ok" => $coOk1,
     "co_403" => $co403,
+    "co_ch_ok" => $coChOk,
+    "co_507" => $co507C,
+    "co_507_err" => $co507B["error"] ?? "",
     "drop_400" => $drop400,
     "imp4_ok" => $imp4C,
     "s4_root_403" => $s4Root403,
+    "hb3_ok" => $hb3C,
+    "cb_no_tkt_400" => $cbNoTkt400,
+    "cb_unb_422" => $cbUnb422,
+    "mix_imp_ok" => $mixImpC,
+    "mix_preserved" => $mixPreserved,
     "t_exp_410" => $tExp410C,
     "t_exp_err" => $tExp410B["error"] ?? "",
     "t_exp_no_rev" => !array_key_exists("revocation", $tExp410B),
@@ -2373,7 +2414,7 @@ B19_OUT="$(php -r '
     "kr_no_rev" => !array_key_exists("revocation", $kr410B),
     "s3_qc_payload" => ["aid" => $aidSer, "b3" => $bSer3, "m" => $mSer, "t3" => $tSer3["ticket"], "eA" => $eA["hex"], "cA" => $eChildA["hex"], "eB" => $eB["hex"], "cB" => $eChildB["hex"], "qcB" => $qcB],
   ]);
-' "$P3_PORT1" "$P3_S1_SK" "$P3_S1_PK" "$P3_PORT2" "$P3_S2_SK" "$P3_S2_PK" "$P3_PORT3" "$P3_S3_SK" "$P3_S3_PK" "$P3_PORT4" "$P3_S4_SK" "$P3_S4_PK" "$QTR" "$TMP_DIR/p3_doc1")"
+' "$P3_PORT1" "$P3_S1_SK" "$P3_S1_PK" "$P3_PORT2" "$P3_S2_SK" "$P3_S2_PK" "$P3_PORT3" "$P3_S3_SK" "$P3_S3_PK" "$P3_PORT4" "$P3_S4_SK" "$P3_S4_PK" "$QTR" "$TMP_DIR/p3_doc1" "$TMP_DIR/p3_doc4")"
 
 # Separate Server-3 QC conflict promotion test on a dedicated default-cap PHP server (max_entries=1024)
 P3_PORT5="$(pick_free_port)"
@@ -2406,8 +2447,9 @@ B19_QC="$(php -r '
   [$cSk, , $cHex] = $kp("B19_C"); [$r0Sk, $r0Pk] = $kp("B19_R0"); [$eveSk, $evePk] = $kp("B19_EVE"); [$bobSk, $bobPk] = $kp("B19_BOB");
   $s1 = $srv($u1, $sk1, $pk1, "creator"); $s2 = $srv($u2, $sk2, $pk2, "creator"); $s5 = $srv($u5, $sk5, $pk5, "creator");
   $sb = ""; foreach ([$s1, $s2, $s5] as $s) $sb .= hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . "\x00";
-  $aid = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x02\x03" . $sb . pack("v", 0) . hex2bin($cHex) . "\x00" . pack("P", time() * 1000) . pack("v", $q), true));
-  $m = ["revision" => 1, "threshold" => 2, "servers" => [$s1, $s2, $s5], "successors" => [], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => time() * 1000, "retain_until_quarter" => $q];
+  $nowQc = time();
+  $aid = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x02\x03" . $sb . pack("v", 0) . hex2bin($cHex) . "\x00" . pack("P", $nowQc * 1000) . pack("v", $q), true));
+  $m = ["revision" => 1, "threshold" => 2, "servers" => [$s1, $s2, $s5], "successors" => [], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => $nowQc * 1000, "retain_until_quarter" => $q];
   $mkE = static function (string $tag, string $pSlot, string $cl, string $sSk, string $sPk, string $rHash, int $depth, ?string $rootSk) use ($aid): array {
     $a32 = hex2bin($aid); $sl = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . $a32 . $tag, true);
     $cd = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . $a32 . $sl . $pSlot . "\x00" . pack("V", $depth) . $cl . $sPk . $rHash . "\x00" . str_repeat("\0", 32), true);
@@ -2450,11 +2492,21 @@ assert_contains "$B19_OUT" '"ser_child":200' "PLAN-03 PHP: zero pow_nonce passes
 assert_contains "$B19_OUT" '"ser_507":507' "PLAN-03 PHP: enforces 507 on max_entries_per_bucket"
 assert_contains "$B19_OUT" '"ser_507_err":"bucket_entry_limit_reached"' "PLAN-03 PHP: reports bucket_entry_limit_reached"
 assert_contains "$B19_OUT" '"unb_422":422' "PLAN-03 PHP: cosigner bucket rejects unbound GenesisTicket (422)"
+assert_contains "$B19_OUT" '"mp_422":422' "PLAN-03 PHP: missing parent returns 422"
+assert_contains "$B19_OUT" '"mp_err":"missing_parent"' "PLAN-03 PHP: missing parent returns canonical missing_parent error"
 assert_contains "$B19_OUT" '"co_ok":200' "PLAN-03 PHP: bound cosigner root succeeds (200)"
 assert_contains "$B19_OUT" '"co_403":403' "PLAN-03 PHP: rejects 2nd depth=0 root on bound bucket (403)"
+assert_contains "$B19_OUT" '"co_ch_ok":200' "PLAN-03 PHP: bound bucket commits 2nd entry (200)"
+assert_contains "$B19_OUT" '"co_507":507' "PLAN-03 PHP: bound bucket enforces 3rd entry 507 limit"
+assert_contains "$B19_OUT" '"co_507_err":"bucket_entry_limit_reached"' "PLAN-03 PHP: bound bucket reports bucket_entry_limit_reached"
 assert_contains "$B19_OUT" '"drop_400":400' "PLAN-03 PHP: lock_rotation rejects threshold drop without full cosigner consent (400)"
 assert_contains "$B19_OUT" '"imp4_ok":200' "PLAN-03 PHP: bound_root_slot imports cleanly across rotation (200)"
 assert_contains "$B19_OUT" '"s4_root_403":403' "PLAN-03 PHP: target server retains bound_root_slot and rejects 2nd root (403)"
+assert_contains "$B19_OUT" '"hb3_ok":200' "PLAN-03 PHP: heartbeat cold-bootstrap returns 200"
+assert_contains "$B19_OUT" '"cb_no_tkt_400":400' "PLAN-03 PHP: cold-bootstrapped bucket still requires GenesisTicket on POST ?lock"
+assert_contains "$B19_OUT" '"cb_unb_422":422' "PLAN-03 PHP: cold-bootstrapped cosigner bucket rejects unbound ticket (422)"
+assert_contains "$B19_OUT" '"mix_imp_ok":200' "PLAN-03 PHP: mixed bound_root_slot + null FreezeSnapshots import cleanly (200)"
+assert_contains "$B19_OUT" '"mix_preserved":true' "PLAN-03 PHP: mixed import preserves bound_root_slot on target server"
 assert_contains "$B19_OUT" '"t_exp_410":410' "PLAN-03 PHP: expired ?lock_ticket returns 410"
 assert_contains "$B19_OUT" '"t_exp_err":"retention_expired"' "PLAN-03 PHP: expired ?lock_ticket returns retention_expired"
 assert_contains "$B19_OUT" '"t_exp_no_rev":true' "PLAN-03 PHP: 410 retention_expired omits revocation object"
