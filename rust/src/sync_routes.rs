@@ -493,17 +493,22 @@ async fn handle_put_revoke(state: &AppState, headers: &HeaderMap, body: Body) ->
         rep.drop_pub = rep.drop_pub.to_ascii_lowercase();
     }
 
-    if let Err(err) = verify_revocation_notice(&notice, &state.config.server.admin_pubkey) {
+    let base = state
+        .config
+        .server
+        .public_base_url
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let expected_write_url = format!("{}/sync.php", base);
+    if let Err(err) = verify_revocation_notice(
+        &notice,
+        &state.config.server.admin_pubkey,
+        &expected_write_url,
+    ) {
         return json_error(StatusCode::BAD_REQUEST, &err);
     }
 
     if let Some(ref rep) = notice.replacement {
-        let base = state
-            .config
-            .server
-            .public_base_url
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
         let own_sync_php = format!("{}/sync.php", base);
         let own_sync = format!("{}/sync", base);
         let own_read = state

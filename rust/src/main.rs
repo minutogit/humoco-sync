@@ -139,6 +139,8 @@ enum SignTestCmd {
         #[arg(long)]
         sk: String,
         #[arg(long)]
+        write_url: String,
+        #[arg(long)]
         issued: u64,
         #[arg(long)]
         effective: u64,
@@ -630,6 +632,7 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
         }
         SignTestCmd::SignRevokeNotice {
             sk,
+            write_url,
             issued,
             effective,
             reason,
@@ -655,6 +658,7 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
             };
             let mut notice = RevocationNotice {
                 drop_pub,
+                write_url,
                 issued_at: issued,
                 effective_at: effective,
                 reason,

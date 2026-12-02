@@ -359,6 +359,7 @@ function is_sync_url_valid($url) {
 
 function build_revocation_canonical_message(array $notice) {
     $dropPub = isset($notice['drop_pub']) ? strtolower((string)$notice['drop_pub']) : '';
+    $writeUrl = isset($notice['write_url']) ? (string)$notice['write_url'] : '';
     $issuedAt = isset($notice['issued_at']) ? (string)(int)$notice['issued_at'] : '0';
     $effectiveAt = isset($notice['effective_at']) ? (string)(int)$notice['effective_at'] : '0';
     $rep = isset($notice['replacement']) && is_array($notice['replacement']) ? $notice['replacement'] : null;
@@ -369,6 +370,7 @@ function build_revocation_canonical_message(array $notice) {
 
     return "HUMOCO-DROP-REVOKE-V1\n"
         . $dropPub . "\n"
+        . $writeUrl . "\n"
         . $issuedAt . "\n"
         . $effectiveAt . "\n"
         . $repWrite . "\n"
@@ -692,7 +694,7 @@ function rebuild_index($dataDir, array $channels) {
                 continue;
             }
             $ch = $parsed['channel'];
-            if ($ch === 'media') {
+            if ($ch === 'media' || $ch === 'backup') {
                 continue;
             }
             if (!isset($channels[$ch])) {
@@ -1380,6 +1382,24 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Notice drop_pub mismatch', $commonHeaders);
     }
 
+    $noticeWriteUrl = $bodyData['write_url'] ?? null;
+    if (!is_sync_url_valid($noticeWriteUrl)) {
+        sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid notice write_url', $commonHeaders);
+    }
+    list($ownWriteUrl, $ownReadUrl) = resolve_own_sync_urls($config, $dataDirSetting);
+    $normOwnWrite = strtolower(rtrim($ownWriteUrl, '/'));
+    $normOwnRead = strtolower(rtrim($ownReadUrl, '/'));
+    $ownWriteTargets = [$normOwnWrite];
+    if (str_ends_with($normOwnWrite, '/sync.php')) {
+        $ownWriteTargets[] = substr($normOwnWrite, 0, -4);
+    } elseif (str_ends_with($normOwnWrite, '/sync')) {
+        $ownWriteTargets[] = $normOwnWrite . '.php';
+    }
+    $normNoticeWrite = strtolower(rtrim($noticeWriteUrl, '/'));
+    if (!in_array($normNoticeWrite, $ownWriteTargets, true)) {
+        sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Notice write_url mismatches this server', $commonHeaders);
+    }
+
     $reason = null;
     if (isset($bodyData['reason']) && $bodyData['reason'] !== null) {
         if (!is_string($bodyData['reason']) || strlen($bodyData['reason']) > 200 || contains_control_chars($bodyData['reason'])) {
@@ -1406,15 +1426,7 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
             sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid replacement fields', $commonHeaders);
         }
         $repPub = strtolower($rawRepPub);
-        list($ownWriteUrl, $ownReadUrl) = resolve_own_sync_urls($config, $dataDirSetting);
-        $normOwnWrite = strtolower(rtrim($ownWriteUrl, '/'));
-        $normOwnRead = strtolower(rtrim($ownReadUrl, '/'));
-        $ownTargets = [$normOwnWrite, $normOwnRead];
-        if (str_ends_with($normOwnWrite, '/sync.php')) {
-            $ownTargets[] = substr($normOwnWrite, 0, -4);
-        } elseif (str_ends_with($normOwnWrite, '/sync')) {
-            $ownTargets[] = $normOwnWrite . '.php';
-        }
+        $ownTargets = array_merge($ownWriteTargets, [$normOwnRead]);
         $normRepWrite = strtolower(rtrim($repWrite, '/'));
         $normRepRead = strtolower(rtrim($repRead, '/'));
         if (in_array($normRepWrite, $ownTargets, true) || in_array($normRepRead, $ownTargets, true)) {
@@ -1435,6 +1447,7 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
 
     $cleanNotice = [
         'drop_pub'     => $noticeDropPub,
+        'write_url'    => $noticeWriteUrl,
         'issued_at'    => $issuedAt,
         'effective_at' => $effectiveAt,
         'reason'       => $reason,
@@ -1845,6 +1858,32 @@ if ($method === 'PUT' && empty($_GET)) {
     }
 
     sync_check_put_preconditions($currentEtag, $lockFp, $stateFile, $state, $commonHeaders);
+
+    if ($currentEtag === null) {
+        $liveChannelSlots = 0;
+        $existingFiles = glob($dataDir . DIRECTORY_SEPARATOR . $pubkey . '*.' . $channel . '.bin');
+        if ($existingFiles !== false) {
+            $ttlDays = (int)$channelCfg['ttl_days'];
+            foreach ($existingFiles as $f) {
+                $parsedExisting = parse_slot_filename(basename($f));
+                if ($parsedExisting === null
+                    || $parsedExisting['id'] !== $pubkey
+                    || $parsedExisting['channel'] !== $channel
+                    || $f === $slotFile
+                ) {
+                    continue;
+                }
+                clearstatcache(true, $f);
+                $fMtime = filemtime($f);
+                if ($fMtime !== false && ($ttlDays <= 0 || ($now - $fMtime <= $ttlDays * 86400))) {
+                    $liveChannelSlots++;
+                }
+            }
+        }
+        if ($liveChannelSlots >= 16) {
+            sync_save_and_respond(403, $lockFp, $stateFile, $state, 'Forbidden: Prefix slot limit exceeded (max 16 per channel)', $commonHeaders);
+        }
+    }
 
     // Verify lock signing key availability (anti-amnesia) BEFORE evicting media or committing slot
     try {

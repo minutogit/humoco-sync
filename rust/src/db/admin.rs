@@ -220,7 +220,7 @@ impl SyncDb {
             for entry in slot_meta.iter()? {
                 let (_, v) = entry?;
                 let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                if meta.channel == "media" {
+                if meta.channel == "media" || meta.channel == "backup" {
                     continue;
                 }
                 // Hybrid invariant: ONLY admin_app member slots appear in index.json!

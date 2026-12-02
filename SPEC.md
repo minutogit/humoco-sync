@@ -104,9 +104,9 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
    ```
    Inner notice signature (`HUMOCO-DROP-REVOKE-V1`):
    ```text
-   HUMOCO-DROP-REVOKE-V1\n<drop_pub>\n<issued_at>\n<effective_at>\n<rep_write>\n<rep_read>\n<rep_pub>\n<reason>
+   HUMOCO-DROP-REVOKE-V1\n<drop_pub>\n<write_url>\n<issued_at>\n<effective_at>\n<rep_write>\n<rep_read>\n<rep_pub>\n<reason>
    ```
-   - **Canonicalization:** `drop_pub`, `signature`, and `replacement.drop_pub` are normalized to lowercase hex; empty `reason` (`""`) is normalized to `null`.
+   - **Canonicalization & Server Binding:** `drop_pub`, `signature`, and `replacement.drop_pub` are normalized to lowercase hex; empty `reason` (`""`) is normalized to `null`. `write_url` must be a valid sync endpoint URL matching this server's configured write endpoint (`/sync` and `/sync.php` treated as aliases of the same endpoint), preventing cross-server revocation notice replay.
    - **Replacement URL policy:** `replacement.write_url` and `replacement.read_url` must be `https://` with a non-empty host (or `http://` strictly for loopback hosts `127.0.0.1`, `localhost`, `[::1]`), free of embedded credentials/whitespace/control characters, and must not redirect back to this server (`<public_base_url>/sync.php`, `<public_base_url>/sync`, or own read URL -> `400 Bad Request`).
    - **Monotonicity:** Publishing a new notice requires `issued_at > existing.issued_at`, otherwise returning `409 Conflict`.
    - **Clearing vs. publishing:** `null`, `{"clear": true}`, `{"revoked": false}`, or an object whose notice lacks `effective_at` or sets `effective_at` to `null` or `0` clears the revocation and returns `{"status":"ok","revoked":false}`. Valid publishes return `{"status":"ok","revoked":true,"revocation":<notice>}`.
@@ -177,7 +177,7 @@ HUMOCO-SLOT-ACK-V1\n<lock_pub>\n<pubkey>\n<prefix_or_empty>\n<channel>\n<etag>\n
 The Rust server supports `admin_app` (friends managed via App `PUT ?members`) and `registered` (public/paid users via `/register` or `/api/v1/admin`) simultaneously:
 
 1. **Authorization Isolation:** `PUT ?members&channel=<ch>` replaces and prunes **only** `admin_app` memberships for `<ch>`. It NEVER modifies or deletes `registered` users or their slots/media.
-2. **Privacy & Scalability of `index.json`:** Only `admin_app` slots (capped at `max_members`, e.g. 300) appear in `<read_url>/index.json`. Public/paid `registered` users rely on $O(1)$ `slot_id` direct fetches (`<read_url>/<id>[_<prefix>].<ch>.bin`), keeping `index.json` tiny and preventing enumeration of public user pubkeys.
+2. **Privacy & Scalability of `index.json` + Prefix Cap:** Only `admin_app` public/discoverable slots (`card`, `card-delta`, `wot`, `post` — never `backup` or `media`, which always use direct $O(1)$ fetches) appear in `<read_url>/index.json`, keeping `index.json` tiny and preventing enumeration of private subaccount backup slots or public user pubkeys. Each `(pubkey, channel)` pair is capped at **16 active (non-TTL-expired) prefix slots** (overwriting existing active slots always succeeds; a 17th distinct active prefix returns `403 Forbidden`).
 3. **Storage Pool Isolation:** Profiles flagged `is_free_pool = true` share `max_free_pool_mb`. Free-tier spam can never starve `friends` (`admin_app`) or paid (`pro`) accounts.
 4. **Zero-PII Email Verification:** For `free` accounts with `store_contact_email = false`, email addresses are NEVER persisted in plaintext — only `HMAC-SHA256(canonical_email, server_pepper)` is stored to enforce one free account per email and enable verified web self-deletion.
 5. **Authenticated Self-Deletion:** Unauthenticated web deletion by pubkey `R` alone is forbidden (since contacts know `slot_id = R`). Accounts may only be deleted via Ed25519-signed `DELETE /sync.php?account`, email-confirmed `/register/delete-confirm`, or Admin authorization.

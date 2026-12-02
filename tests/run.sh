@@ -574,6 +574,51 @@ run_blackbox_protocol_suite() {
     ok "Media blob excluded from index.json"
   fi
 
+  # Private backup slots are directly readable O(1) but omitted from index.json; 16-prefix cap returns 403 on 17th
+  local ch_auth ch_sig
+  for ch_auth in backup post; do
+    ts="$(date +%s)"; nonce="$(rand_nonce)"
+    ch_sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_MEMBERS --channel "$ch_auth" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/members.json")"
+    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+      -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $ch_sig" \
+      --data-binary "@$TMP_ROOT/members.json" "${endpoint}?members&channel=${ch_auth}")" "200" "Authorize friend on ${ch_auth}"
+  done
+  printf 'bkp-secret' > "$TMP_ROOT/bkp_priv.bin"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --prefix priv --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" -H "X-Drop-Prefix: priv" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "PUT prefixed backup succeeds"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}_priv.backup.bin")" "200" "Prefixed backup readable directly O(1)"
+  if [[ "$(curl -sf "${data_url}/index.json")" == *"\"channel\":\"backup\""* ]]; then
+    fail "index.json must NEVER include backup slots"
+  else
+    ok "Backup slot excluded from index.json"
+  fi
+
+  local pi p_sig
+  for pi in $(seq 1 16); do
+    ts="$(date +%s)"; nonce="$(rand_nonce)"
+    p_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --prefix "p${pi}" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
+    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+      -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" -H "X-Drop-Prefix: p${pi}" \
+      -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $p_sig" \
+      --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "PUT post prefix ${pi}/16 succeeds"
+  done
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  p_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --prefix "p17" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" -H "X-Drop-Prefix: p17" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $p_sig" \
+    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "403" "17th active prefix in same channel rejected with 403"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  p_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --prefix "p1" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" -H "X-Drop-Prefix: p1" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $p_sig" \
+    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "Overwriting existing active prefix succeeds at 16 cap"
+
   # PUT media precondition If-None-Match matching ETag -> 412
   ts="$(date +%s)"
   nonce="$(rand_nonce)"
@@ -765,7 +810,14 @@ run_blackbox_protocol_suite() {
 
   echo "=== Group 8 ($label): Revocation (?revoke -> 410 Gone -> Clear) ==="
   ts="$(date +%s)"
-  "$helper_bin" sign-test sign-revoke-notice --sk "$admin_sk" --issued "$ts" --effective "$((ts + 60))" --reason "Server moving" > "$TMP_ROOT/revoke.json"
+  "$helper_bin" sign-test sign-revoke-notice --sk "$admin_sk" --write-url "https://wrong.example/sync.php" --issued "$ts" --effective "$((ts + 60))" --reason "Replay" > "$TMP_ROOT/revoke_wrong_url.json"
+  nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/revoke_wrong_url.json")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/revoke_wrong_url.json" "${endpoint}?revoke")" "400" "PUT ?revoke rejects cross-server write_url mismatch with 400"
+
+  "$helper_bin" sign-test sign-revoke-notice --sk "$admin_sk" --write-url "$endpoint" --issued "$ts" --effective "$((ts + 60))" --reason "Server moving" > "$TMP_ROOT/revoke.json"
   nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/revoke.json")"
   assert_eq "$(curl -s -o "$TMP_ROOT/revoke_resp.json" -w '%{http_code}' -X PUT \
@@ -1353,7 +1405,7 @@ EOF
   # 410 Gone across all lock & rotation endpoints while static reads stay 200 (SPEC.md §7.1)
   local rev_ts
   rev_ts="$(date +%s)"
-  "$helper_bin" sign-test sign-revoke-notice --sk "$r_sk2" --issued "$rev_ts" --effective "$((rev_ts + 60))" --reason "Committee retiring" > "$r_dir/s2_rev.json"
+  "$helper_bin" sign-test sign-revoke-notice --sk "$r_sk2" --write-url "${u2}/sync.php" --issued "$rev_ts" --effective "$((rev_ts + 60))" --reason "Committee retiring" > "$r_dir/s2_rev.json"
   nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-admin --sk "$r_sk2" --action PUT_REVOKE --ts "$rev_ts" --nonce "$nonce" --body-file "$r_dir/s2_rev.json")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $r_pk2" -H "X-Drop-Timestamp: $rev_ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$r_dir/s2_rev.json" "${u2}/sync.php?revoke")" "200" "PUT ?revoke on S2 publishes revocation"
@@ -1654,17 +1706,17 @@ EOF
 
   # 6) PUT ?revoke SYNC-S01-06 validation parity
   php -r '
-    $adminSkHex = $argv[1]; $adminPkHex = $argv[2]; $outDir = $argv[3];
+    $adminSkHex = $argv[1]; $adminPkHex = $argv[2]; $outDir = $argv[3]; $ownWriteUrl = $argv[4];
     $sk = hex2bin($adminSkHex) . hex2bin($adminPkHex);
     $ts = time();
-    $mk = function($drop, $issued, $eff, $rw, $rr, $rp, $reason) use ($sk) {
-      $msg = "HUMOCO-DROP-REVOKE-V1\n" . strtolower($drop) . "\n{$issued}\n{$eff}\n{$rw}\n{$rr}\n" . strtolower($rp) . "\n" . ($reason ?? "");
+    $mk = function($drop, $wu, $issued, $eff, $rw, $rr, $rp, $reason) use ($sk) {
+      $msg = "HUMOCO-DROP-REVOKE-V1\n" . strtolower($drop) . "\n{$wu}\n{$issued}\n{$eff}\n{$rw}\n{$rr}\n" . strtolower($rp) . "\n" . ($reason ?? "");
       $sig = bin2hex(sodium_crypto_sign_detached($msg, $sk));
-      return json_encode(["drop_pub" => $drop, "issued_at" => $issued, "effective_at" => $eff, "reason" => $reason, "replacement" => ["write_url" => $rw, "read_url" => $rr, "drop_pub" => $rp], "signature" => $sig], JSON_UNESCAPED_SLASHES);
+      return json_encode(["drop_pub" => $drop, "write_url" => $wu, "issued_at" => $issued, "effective_at" => $eff, "reason" => $reason, "replacement" => ["write_url" => $rw, "read_url" => $rr, "drop_pub" => $rp], "signature" => $sig], JSON_UNESCAPED_SLASHES);
     };
-    file_put_contents("$outDir/rev_bad_host.json", $mk($adminPkHex, $ts, $ts+60, "http://localhost.evil.com/sync.php", "https://new.example/data", $adminPkHex, "ok"));
-    file_put_contents("$outDir/rev_bad_ctrl.json", $mk($adminPkHex, $ts, $ts+60, "https://new.example/sync.php", "https://new.example/data", $adminPkHex, "ok\x07bell"));
-  ' "$s_admin_sk" "$s_admin_pk" "$s06_dir"
+    file_put_contents("$outDir/rev_bad_host.json", $mk($adminPkHex, $ownWriteUrl, $ts, $ts+60, "http://localhost.evil.com/sync.php", "https://new.example/data", $adminPkHex, "ok"));
+    file_put_contents("$outDir/rev_bad_ctrl.json", $mk($adminPkHex, $ownWriteUrl, $ts, $ts+60, "https://new.example/sync.php", "https://new.example/data", $adminPkHex, "ok\x07bell"));
+  ' "$s_admin_sk" "$s_admin_pk" "$s06_dir" "${c3_ep}"
   for bad_rev in "$s06_dir/rev_bad_host.json" "$s06_dir/rev_bad_ctrl.json"; do
     ts="$(date +%s)"; nonce="$(rand_nonce)"
     sig="$("$helper_bin" sign-test sign-admin --sk "$s_admin_sk" --action PUT_REVOKE --ts "$ts" --nonce "$nonce" --body-file "$bad_rev")"
@@ -1817,13 +1869,13 @@ EOF
 
   # SYNC-S06-10: PUT ?revoke URL credential, bracket/port, /sync self-redirect & clear type safety
   php -r '
-    $adminSkHex = $argv[1]; $adminPkHex = $argv[2]; $outDir = $argv[3]; $c4Port = $argv[4];
+    $adminSkHex = $argv[1]; $adminPkHex = $argv[2]; $outDir = $argv[3]; $c4Port = $argv[4]; $ownWriteUrl = $argv[5];
     $sk = hex2bin($adminSkHex) . hex2bin($adminPkHex);
     $ts = time();
-    $mk = function($rw, $rr) use ($sk, $adminPkHex, $ts) {
-      $msg = "HUMOCO-DROP-REVOKE-V1\n" . strtolower($adminPkHex) . "\n{$ts}\n" . ($ts + 60) . "\n{$rw}\n{$rr}\n" . strtolower($adminPkHex) . "\nmove";
+    $mk = function($rw, $rr) use ($sk, $adminPkHex, $ownWriteUrl, $ts) {
+      $msg = "HUMOCO-DROP-REVOKE-V1\n" . strtolower($adminPkHex) . "\n{$ownWriteUrl}\n{$ts}\n" . ($ts + 60) . "\n{$rw}\n{$rr}\n" . strtolower($adminPkHex) . "\nmove";
       $sig = bin2hex(sodium_crypto_sign_detached($msg, $sk));
-      return json_encode(["drop_pub" => $adminPkHex, "issued_at" => $ts, "effective_at" => $ts + 60, "reason" => "move", "replacement" => ["write_url" => $rw, "read_url" => $rr, "drop_pub" => $adminPkHex], "signature" => $sig], JSON_UNESCAPED_SLASHES);
+      return json_encode(["drop_pub" => $adminPkHex, "write_url" => $ownWriteUrl, "issued_at" => $ts, "effective_at" => $ts + 60, "reason" => "move", "replacement" => ["write_url" => $rw, "read_url" => $rr, "drop_pub" => $adminPkHex], "signature" => $sig], JSON_UNESCAPED_SLASHES);
     };
     file_put_contents("$outDir/c4_rev_creds.json", $mk("https://user:pass@evil.example/sync.php", "https://new.example/data"));
     file_put_contents("$outDir/c4_rev_at.json", $mk("https://@evil.example/sync.php", "https://new.example/data"));
@@ -1831,7 +1883,7 @@ EOF
     file_put_contents("$outDir/c4_rev_portbad.json", $mk("http://localhost:99999/sync.php", "https://new.example/data"));
     file_put_contents("$outDir/c4_rev_selfclean.json", $mk("http://127.0.0.1:{$c4Port}/sync", "https://new.example/data"));
     file_put_contents("$outDir/c4_rev_ok_at_path.json", $mk("https://new.example/sync.php?tag=a@b", "https://new.example/data"));
-  ' "$s_admin_sk" "$s_admin_pk" "$s06_dir" "$c4_port"
+  ' "$s_admin_sk" "$s_admin_pk" "$s06_dir" "$c4_port" "${c4_ep}"
 
   for bad_rev in c4_rev_creds.json c4_rev_at.json c4_rev_v6bad.json c4_rev_portbad.json c4_rev_selfclean.json; do
     ts="$(date +%s)"; nonce="$(rand_nonce)"

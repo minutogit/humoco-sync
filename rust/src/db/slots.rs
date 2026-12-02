@@ -81,6 +81,32 @@ impl SyncDb {
 
             precondition.evaluate(live_meta.map(|em| em.etag.as_str()))?;
 
+            const MAX_SLOTS_PER_CHANNEL: usize = 16;
+            if live_meta.is_none() {
+                let prefix_scan = format!("{}:{}", channel, pubkey);
+                let mut live_count = 0usize;
+                for entry in slot_meta.range(prefix_scan.as_str()..)? {
+                    let (k, v) = entry?;
+                    if !k.value().starts_with(&prefix_scan) {
+                        break;
+                    }
+                    let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
+                    if meta.owner_pubkey == pubkey
+                        && meta.channel == channel
+                        && meta.slot_id != slot_id
+                        && !is_ttl_expired(meta.mtime, ch_ttl_days, now_secs)
+                    {
+                        live_count += 1;
+                        if live_count >= MAX_SLOTS_PER_CHANNEL {
+                            return Err(DbError::http(
+                                403,
+                                "Forbidden: Prefix slot limit exceeded (max 16 per channel)",
+                            ));
+                        }
+                    }
+                }
+            }
+
             let old_size = existing_meta.as_ref().map(|m| m.size).unwrap_or(0);
             let mut evicted_media = 0usize;
 

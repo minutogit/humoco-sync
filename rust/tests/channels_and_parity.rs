@@ -301,6 +301,7 @@ async fn test_1_wire_parity_and_delete_account() {
     // 7. Revocation lifecycle (set -> 410 Gone -> revocation.json -> clear with effective_at: null)
     let mut notice = RevocationNotice {
         drop_pub: admin_pk.clone(),
+        write_url: format!("{}/sync.php", srv.base_url),
         issued_at: now as u64,
         effective_at: (now + 60) as u64,
         reason: Some("Migrating server".to_string()),
@@ -2310,6 +2311,7 @@ async fn test_audit_decisions_cluster4_revoke_and_delete_account_parity() {
                                reason: Option<&str>| {
         let mut n = RevocationNotice {
             drop_pub: admin_pk.clone(),
+            write_url: format!("{}/sync.php", srv.base_url),
             issued_at,
             effective_at,
             reason: reason.map(|s| s.to_string()),
@@ -2408,6 +2410,7 @@ async fn test_audit_decisions_cluster4_revoke_and_delete_account_parity() {
     );
     let upper_payload = serde_json::json!({
         "drop_pub": admin_pk.to_ascii_uppercase(),
+        "write_url": format!("{}/sync.php", srv.base_url),
         "issued_at": 100u64,
         "effective_at": 200u64,
         "reason": "",
@@ -2770,5 +2773,194 @@ async fn test_parity_zero_media_caps_and_zero_rotation_timestamps() {
         zero_veto.status().as_u16(),
         400,
         "veto.vetoed_at=0 must reject with 400 Bad Request (PHP parity)"
+    );
+}
+
+#[tokio::test]
+async fn test_backup_omitted_from_index_16_prefix_cap_and_revocation_write_url() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now() as i64;
+
+    for ch in ["backup", "post"] {
+        let members_body = serde_json::json!({ "pubkeys": [&member_pk] }).to_string();
+        let nonce = random_hex(16);
+        let msg =
+            format_admin_put_members_message(ch, now, &nonce, &sha256_hex(members_body.as_bytes()));
+        let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+        let resp = srv
+            .client
+            .put(format!("{}/sync.php?members&channel={}", srv.base_url, ch))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", now.to_string())
+            .header("X-Drop-Nonce", &nonce)
+            .header("X-Drop-Signature", &sig)
+            .body(members_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // 1. Upload backup slot with prefix -> O(1) readable, MUST NOT appear in index.json
+    let mut put_bkp = srv.client.put(format!("{}/sync.php", srv.base_url));
+    for (k, v) in sign_member_headers(&member_sk, "PUT", "backup", "firma", "", now, b"bkp-bytes") {
+        put_bkp = put_bkp.header(k, v);
+    }
+    assert_eq!(
+        put_bkp
+            .body(b"bkp-bytes".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let direct_bkp = srv
+        .client
+        .get(format!(
+            "{}/humoco_sync_data/{}_firma.backup.bin",
+            srv.base_url, member_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_bkp.status().as_u16(), 200);
+    assert_eq!(direct_bkp.bytes().await.unwrap().as_ref(), b"bkp-bytes");
+
+    let idx_json = srv
+        .client
+        .get(format!("{}/humoco_sync_data/index.json", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !idx_json.contains("backup") && !idx_json.contains(&format!("{}_firma", member_pk)),
+        "backup slots must be omitted from index.json: {idx_json}"
+    );
+
+    // 2. 16 active prefix slots per (pubkey, channel): 1..=16 succeed, 17 fails 403, overwrite existing p1 succeeds
+    for i in 1..=16usize {
+        let pfx = format!("slot{}", i);
+        let mut req = srv.client.put(format!("{}/sync.php", srv.base_url));
+        for (k, v) in sign_member_headers(&member_sk, "PUT", "post", &pfx, "", now, b"p-data") {
+            req = req.header(k, v);
+        }
+        assert_eq!(
+            req.body(b"p-data".to_vec())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200,
+            "prefix {i}/16 must succeed"
+        );
+    }
+
+    let mut req_17 = srv.client.put(format!("{}/sync.php", srv.base_url));
+    for (k, v) in sign_member_headers(&member_sk, "PUT", "post", "slot17", "", now, b"p-data") {
+        req_17 = req_17.header(k, v);
+    }
+    assert_eq!(
+        req_17
+            .body(b"p-data".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403,
+        "17th live prefix in same channel must return 403"
+    );
+
+    let mut req_overwrite = srv.client.put(format!("{}/sync.php", srv.base_url));
+    for (k, v) in sign_member_headers(&member_sk, "PUT", "post", "slot1", "", now, b"p-data-v2") {
+        req_overwrite = req_overwrite.header(k, v);
+    }
+    assert_eq!(
+        req_overwrite
+            .body(b"p-data-v2".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200,
+        "overwriting existing live slot must succeed even at 16 cap"
+    );
+
+    // TTL-expired slot must not count toward 16-prefix cap (db unit verification)
+    let mut cfg_short = (*srv.state.config).clone();
+    cfg_short
+        .profiles
+        .get_mut("friends")
+        .unwrap()
+        .channels
+        .get_mut("post")
+        .unwrap()
+        .ttl_days = 1;
+    let future_now = (now as u64) + 2 * 86_400;
+    assert_eq!(
+        srv.state
+            .db
+            .put_slot(
+                &cfg_short,
+                &member_pk,
+                "post",
+                Some("slot17"),
+                b"expired-freed",
+                &ConditionalPrecondition::None,
+                future_now,
+            )
+            .unwrap()
+            .bytes,
+        13
+    );
+
+    // 3. PUT ?revoke rejects cross-server write_url mismatch with 400
+    let mut wrong_url_notice = RevocationNotice {
+        drop_pub: admin_pk.clone(),
+        write_url: "https://other-server.example/sync.php".to_string(),
+        issued_at: now as u64,
+        effective_at: (now + 60) as u64,
+        reason: Some("replay".to_string()),
+        replacement: None,
+        signature: String::new(),
+    };
+    wrong_url_notice.signature = hex::encode(
+        admin_sk
+            .sign(canonical_revocation_message(&wrong_url_notice).as_bytes())
+            .to_bytes(),
+    );
+    let rev_body = serde_json::to_vec(&wrong_url_notice).unwrap();
+    let rev_nonce = random_hex(16);
+    let rev_sig = hex::encode(
+        admin_sk
+            .sign(
+                format_admin_put_revoke_message(now, &rev_nonce, &sha256_hex(&rev_body)).as_bytes(),
+            )
+            .to_bytes(),
+    );
+    assert_eq!(
+        srv.client
+            .put(format!("{}/sync.php?revoke", srv.base_url))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", now.to_string())
+            .header("X-Drop-Nonce", &rev_nonce)
+            .header("X-Drop-Signature", &rev_sig)
+            .body(rev_body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        400,
+        "revocation notice bound to a different write_url must be rejected with 400"
     );
 }

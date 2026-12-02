@@ -1727,6 +1727,7 @@ async fn test_sync007_sync_revocation_returns_410_gone_across_lock_endpoints() {
     let now = unix_now();
     let mut notice = RevocationNotice {
         drop_pub: admin_pk.clone(),
+        write_url: format!("{}/sync.php", s1.base_url),
         issued_at: now,
         effective_at: now,
         reason: Some("Server decommissioned".to_string()),

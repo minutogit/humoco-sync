@@ -250,6 +250,7 @@ pub struct RevocationReplacementTarget {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RevocationNotice {
     pub drop_pub: String,
+    pub write_url: String,
     pub issued_at: u64,
     pub effective_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,6 +258,44 @@ pub struct RevocationNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<RevocationReplacementTarget>,
     pub signature: String,
+}
+
+pub fn normalize_revocation_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !is_valid_sync_revocation_url(trimmed) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    Some(format!(
+        "{}://{}{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase(),
+        tail.trim_end_matches('/')
+    ))
+}
+
+pub fn revocation_write_urls_match(a: &str, b: &str) -> bool {
+    let Some(na) = normalize_revocation_url(a) else {
+        return false;
+    };
+    let Some(nb) = normalize_revocation_url(b) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    let alias = |u: &str| -> String {
+        if let Some(stem) = u.strip_suffix("/sync.php") {
+            format!("{}/sync", stem)
+        } else {
+            u.to_string()
+        }
+    };
+    alias(&na) == alias(&nb)
 }
 
 pub fn canonical_revocation_message(notice: &RevocationNotice) -> String {
@@ -269,8 +308,9 @@ pub fn canonical_revocation_message(notice: &RevocationNotice) -> String {
         None => ("", "", String::new()),
     };
     format!(
-        "HUMOCO-DROP-REVOKE-V1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "HUMOCO-DROP-REVOKE-V1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         notice.drop_pub.to_ascii_lowercase(),
+        notice.write_url,
         notice.issued_at,
         notice.effective_at,
         rep_w,
@@ -283,12 +323,19 @@ pub fn canonical_revocation_message(notice: &RevocationNotice) -> String {
 pub fn verify_revocation_notice(
     notice: &RevocationNotice,
     expected_drop_pub: &str,
+    expected_write_url: &str,
 ) -> Result<(), String> {
     let expected = normalize_pubkey_hex(expected_drop_pub)
         .ok_or_else(|| "Invalid admin pubkey".to_string())?;
     let drop_pub_lower = notice.drop_pub.to_ascii_lowercase();
     if !is_hex_exact(&drop_pub_lower, 64) || drop_pub_lower != expected {
         return Err("Revocation drop_pub mismatch".to_string());
+    }
+    if !is_valid_sync_revocation_url(&notice.write_url) {
+        return Err("Invalid notice write_url".to_string());
+    }
+    if !revocation_write_urls_match(&notice.write_url, expected_write_url) {
+        return Err("Notice write_url mismatches this server".to_string());
     }
     if notice.issued_at == 0 || notice.effective_at == 0 {
         return Err("Missing revocation timestamps".to_string());
@@ -306,6 +353,13 @@ pub fn verify_revocation_notice(
             || !is_valid_sync_revocation_url(&rep.read_url)
         {
             return Err("Invalid replacement URLs".to_string());
+        }
+        if revocation_write_urls_match(&rep.write_url, &notice.write_url)
+            || revocation_write_urls_match(&rep.read_url, &notice.write_url)
+        {
+            return Err(
+                "Revocation replacement URLs must not point back to this server".to_string(),
+            );
         }
     }
     if !is_hex_exact(&notice.signature.to_ascii_lowercase(), 128) {
@@ -742,10 +796,12 @@ mod tests {
             n.signature = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
             n
         };
+        let target_write = "https://old.example/sync.php";
 
         // Case A: newline delimiter injection in replacement.write_url
         let case_a = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: Some("ok".to_string()),
@@ -756,11 +812,15 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_a, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_a, &pk_hex, target_write),
+            Err("Invalid replacement URLs".to_string())
+        );
 
         // Case B: whitespace in replacement.read_url
         let case_b = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
@@ -771,11 +831,15 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_b, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_b, &pk_hex, target_write),
+            Err("Invalid replacement URLs".to_string())
+        );
 
         // Case C: trailing newline in replacement.drop_pub
         let case_c = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
@@ -786,22 +850,30 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_c, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_c, &pk_hex, target_write),
+            Err("Invalid replacement drop_pub".to_string())
+        );
 
         // Case D: trailing newline in notice.drop_pub
         let case_d = sign_notice(RevocationNotice {
             drop_pub: format!("{}\n", pk_hex),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
             replacement: None,
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_d, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_d, &pk_hex, target_write),
+            Err("Revocation drop_pub mismatch".to_string())
+        );
 
         // Case E: oversized replacement URL > 2048 bytes
         let case_e = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
@@ -812,11 +884,15 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_e, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_e, &pk_hex, target_write),
+            Err("Invalid replacement URLs".to_string())
+        );
 
         // Case E2: plain non-loopback http:// URL rejected
         let case_e2 = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
@@ -827,11 +903,15 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_e2, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_e2, &pk_hex, target_write),
+            Err("Invalid replacement URLs".to_string())
+        );
 
         // Case E3: localhost loopback http:// URL and userinfo rejection
         let case_e3_ok = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
@@ -842,10 +922,14 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_e3_ok, &pk_hex).is_ok());
+        assert_eq!(
+            verify_revocation_notice(&case_e3_ok, &pk_hex, target_write),
+            Ok(())
+        );
 
         let case_e4_cred = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: None,
@@ -856,11 +940,15 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_e4_cred, &pk_hex).is_err());
+        assert_eq!(
+            verify_revocation_notice(&case_e4_cred, &pk_hex, target_write),
+            Err("Invalid replacement URLs".to_string())
+        );
 
         // Case F: valid replacement notice succeeds
         let case_f = sign_notice(RevocationNotice {
             drop_pub: pk_hex.clone(),
+            write_url: target_write.to_string(),
             issued_at: 100,
             effective_at: 200,
             reason: Some("Migrating server".to_string()),
@@ -871,24 +959,58 @@ mod tests {
             }),
             signature: String::new(),
         });
-        assert!(verify_revocation_notice(&case_f, &pk_hex).is_ok());
+        assert_eq!(
+            verify_revocation_notice(&case_f, &pk_hex, target_write),
+            Ok(())
+        );
 
         // Case G: trailing/leading whitespace in notice.signature must be rejected (no .trim() bypass)
         let mut case_g = case_f.clone();
         case_g.signature = format!("{}\n", case_f.signature);
-        assert!(
-            verify_revocation_notice(&case_g, &pk_hex).is_err(),
-            "expected revocation signature with trailing newline to be rejected"
+        assert_eq!(
+            verify_revocation_notice(&case_g, &pk_hex, target_write),
+            Err("Invalid revocation signature".to_string())
         );
         let mut case_g_pad = case_f.clone();
         case_g_pad.signature = format!(" {} ", case_f.signature);
-        assert!(
-            verify_revocation_notice(&case_g_pad, &pk_hex).is_err(),
-            "expected revocation signature with leading/trailing spaces to be rejected"
+        assert_eq!(
+            verify_revocation_notice(&case_g_pad, &pk_hex, target_write),
+            Err("Invalid revocation signature".to_string())
         );
         // Uppercase hex signature still passes verify_revocation_notice (normalized by PUT ?revoke)
         let mut case_g_upper = case_f;
         case_g_upper.signature = case_g_upper.signature.to_ascii_uppercase();
-        assert!(verify_revocation_notice(&case_g_upper, &pk_hex).is_ok());
+        assert_eq!(
+            verify_revocation_notice(&case_g_upper, &pk_hex, target_write),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_revocation_write_url_binding_rejects_cross_server_replay() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let sk = SigningKey::from_bytes(&[79u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().as_bytes());
+        let mut notice = RevocationNotice {
+            drop_pub: pk_hex.clone(),
+            write_url: "https://privat.example/sync.php".to_string(),
+            issued_at: 100,
+            effective_at: 200,
+            reason: None,
+            replacement: None,
+            signature: String::new(),
+        };
+        let msg = canonical_revocation_message(&notice);
+        notice.signature = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
+
+        assert_eq!(
+            verify_revocation_notice(&notice, &pk_hex, "https://PRIVAT.example/sync/"),
+            Ok(())
+        );
+        assert_eq!(
+            verify_revocation_notice(&notice, &pk_hex, "https://firma.example/sync.php"),
+            Err("Notice write_url mismatches this server".to_string())
+        );
     }
 }
