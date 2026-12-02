@@ -191,7 +191,9 @@ verify_lock_crypto_json() {
           $ehBin = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($wBin, 0, 693), true);
           $head = hash("sha256", "HUMOCO_BUCKET_STEP_V1" . $head . pack("P", $ws) . $slotBin . $ehBin, true);
           if ($mode === "batch" && ($ws !== ($i + 1) || ($r["bucket_head"] ?? "") !== bin2hex($head))) exit(1);
-          $pre = "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($expLp) . $bBin . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . hex2bin($r["entry_hash"]) . pack("v", $q) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($req["recipient_nonce"]);
+          $mrev = $r["manifest_revision"] ?? null;
+          if (!is_int($mrev) || $mrev < 1) exit(1);
+          $pre = "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($expLp) . $bBin . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . hex2bin($r["entry_hash"]) . pack("v", $q) . pack("P", $mrev) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($req["recipient_nonce"]);
           if (!sodium_crypto_sign_verify_detached(hex2bin($sig), hash("sha256", $pre, true), hex2bin($expLp))) exit(1);
         }
       } elseif ($mode === "conflict") {
@@ -210,8 +212,9 @@ verify_lock_crypto_json() {
         if (($r["slot"] ?? "") !== bin2hex(substr($compBin, 5, 32)) || ($r["child_lock"] ?? "") !== bin2hex(substr($compBin, 74, 32))) exit(1);
         $eh = hash("sha256", "HUMOCO_LOCK_ENTRY_V1" . substr($compBin, 0, 693), true);
         if (($r["entry_hash"] ?? "") !== bin2hex($eh)) exit(1);
-        $q = (int)$r["retain_until_quarter"]; $ws = (int)$r["write_seq"]; $sig = $r["sig"] ?? "";
-        $pre = "HUMOCO_LOCK_RECEIPT_V1\x01" . hex2bin($expLp) . hex2bin($r["bucket"]) . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . $eh . pack("v", $q) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($r["recipient_nonce"]);
+        $q = (int)$r["retain_until_quarter"]; $mrev = (int)($r["manifest_revision"] ?? 0); $ws = (int)$r["write_seq"]; $sig = $r["sig"] ?? "";
+        if ($mrev < 1) exit(1);
+        $pre = "HUMOCO_LOCK_RECEIPT_V1\x01" . hex2bin($expLp) . hex2bin($r["bucket"]) . hex2bin($r["slot"]) . hex2bin($r["child_lock"]) . $eh . pack("v", $q) . pack("P", $mrev) . pack("P", $ws) . hex2bin($r["bucket_head"]) . hex2bin($r["recipient_nonce"]);
         if (!sodium_crypto_sign_verify_detached(hex2bin($sig), hash("sha256", $pre, true), hex2bin($expLp))) exit(1);
       } else {
         exit(1);

@@ -2403,6 +2403,7 @@ async fn test_plan03_server3_qc_conflict_promotion_with_poisoned_output_claim() 
         assert_eq!(c, 200);
         let r: humoco_proto::LockReceipt =
             serde_json::from_value(v["receipts"][0].clone()).unwrap();
+        assert_eq!(r.manifest_revision, 1);
         qc_receipts.push(r);
     }
     let qc_b = humoco_proto::QuorumCertificate {

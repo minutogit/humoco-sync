@@ -305,6 +305,7 @@ async fn test_sync007_full_http_three_phase_rotation_overlap_and_discovery() {
         assert_eq!(resp.status().as_u16(), 200);
         let lr: humoco_sync_server::locks::LockBatchResponse = resp.json().await.unwrap();
         assert_eq!(lr.status, "ok");
+        assert_eq!(lr.receipts[0].manifest_revision, 2);
         assert!(lr.receipts[0].verify_signature());
     }
 

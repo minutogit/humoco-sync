@@ -450,15 +450,15 @@ function lock_verify_receipt(array $r, string $expectedLock32, string $expectedB
     $sl = lock_hex_bytes($r['slot'] ?? null, 32); $cl = lock_hex_bytes($r['child_lock'] ?? null, 32);
     $eh = lock_hex_bytes($r['entry_hash'] ?? null, 32); $bh = lock_hex_bytes($r['bucket_head'] ?? null, 32);
     $rn = lock_hex_bytes($r['recipient_nonce'] ?? null, 32); $sig = lock_hex_bytes($r['sig'] ?? null, 64);
-    $q = $r['retain_until_quarter'] ?? null; $ws = $r['write_seq'] ?? null;
-    if ($lp !== $expectedLock32 || $bk !== $expectedBucket32 || $sl === null || $cl === null || $eh === null || $bh === null || $rn === null || $rn === str_repeat("\0", 32) || $sig === null || !is_int($q) || lock_decode_quarter($q) === null || !is_int($ws) || $ws < 0 || ($kb === 0 && $ws === 0)) return false;
-    return lock_verify_sig($lp, $sig, hash('sha256', 'HUMOCO_LOCK_RECEIPT_V1' . chr($kb) . $lp . $bk . $sl . $cl . $eh . pack('v', $q) . pack('P', $ws) . $bh . $rn, true));
+    $q = $r['retain_until_quarter'] ?? null; $mrev = $r['manifest_revision'] ?? null; $ws = $r['write_seq'] ?? null;
+    if ($lp !== $expectedLock32 || $bk !== $expectedBucket32 || $sl === null || $cl === null || $eh === null || $bh === null || $rn === null || $rn === str_repeat("\0", 32) || $sig === null || !is_int($q) || lock_decode_quarter($q) === null || !is_int($mrev) || $mrev < 1 || !is_int($ws) || $ws < 0 || ($kb === 0 && $ws === 0)) return false;
+    return lock_verify_sig($lp, $sig, hash('sha256', 'HUMOCO_LOCK_RECEIPT_V1' . chr($kb) . $lp . $bk . $sl . $cl . $eh . pack('v', $q) . pack('P', $mrev) . pack('P', $ws) . $bh . $rn, true));
 }
 
-function lock_sign_receipt(string $sk64, string $pk32, string $bucket32, int $q, string $nonce32, array $pending): array {
+function lock_sign_receipt(string $sk64, string $pk32, string $bucket32, int $q, int $manifestRev, string $nonce32, array $pending): array {
     $kb = ($pending['kind'] === 'first_write') ? 0 : 1;
-    $dig = hash('sha256', 'HUMOCO_LOCK_RECEIPT_V1' . chr($kb) . $pk32 . $bucket32 . $pending['slot'] . $pending['childLock'] . $pending['entryHash'] . pack('v', $q) . pack('P', $pending['writeSeq']) . $pending['head'] . $nonce32, true);
-    return ['kind' => $pending['kind'], 'lock_pub' => bin2hex($pk32), 'bucket' => bin2hex($bucket32), 'slot' => bin2hex($pending['slot']), 'child_lock' => bin2hex($pending['childLock']), 'entry_hash' => bin2hex($pending['entryHash']), 'retain_until_quarter' => $q, 'write_seq' => $pending['writeSeq'], 'bucket_head' => bin2hex($pending['head']), 'recipient_nonce' => bin2hex($nonce32), 'sig' => bin2hex(lock_sign($sk64, $dig))];
+    $dig = hash('sha256', 'HUMOCO_LOCK_RECEIPT_V1' . chr($kb) . $pk32 . $bucket32 . $pending['slot'] . $pending['childLock'] . $pending['entryHash'] . pack('v', $q) . pack('P', $manifestRev) . pack('P', $pending['writeSeq']) . $pending['head'] . $nonce32, true);
+    return ['kind' => $pending['kind'], 'lock_pub' => bin2hex($pk32), 'bucket' => bin2hex($bucket32), 'slot' => bin2hex($pending['slot']), 'child_lock' => bin2hex($pending['childLock']), 'entry_hash' => bin2hex($pending['entryHash']), 'retain_until_quarter' => $q, 'manifest_revision' => $manifestRev, 'write_seq' => $pending['writeSeq'], 'bucket_head' => bin2hex($pending['head']), 'recipient_nonce' => bin2hex($nonce32), 'sig' => bin2hex(lock_sign($sk64, $dig))];
 }
 
 function lock_check_revoked(string $dataDir): void {
@@ -498,7 +498,7 @@ function lock_is_retention_expired(int $q, int $now): bool {
     return $thr === null || $now >= $thr;
 }
 
-function lock_qc_matches_entry(array $qc, array $e, array $comm, string $a32, int $q): bool {
+function lock_qc_matches_entry(array $qc, array $e, array $comm, string $a32, int $q, int $rev): bool {
     $qcSlot = $qc['slot'] ?? null; $qcCl = $qc['child_lock'] ?? null; $rs = $qc['receipts'] ?? null;
     if (!is_string($qcSlot) || !is_string($qcCl) || !is_array($rs) || count($rs) < $comm['threshold']) return false;
     $memSet = array_flip($comm['members']); $seen = []; $ehHex = bin2hex($e['entryHash']);
@@ -507,19 +507,19 @@ function lock_qc_matches_entry(array $qc, array $e, array $comm, string $a32, in
         $lph = $r['lock_pub'] ?? ''; $lp = lock_hex_bytes($lph, 32);
         if ($lp === null || !isset($memSet[$lph]) || isset($seen[$lph]) || ($r['kind'] ?? '') !== 'first_write'
             || ($r['slot'] ?? '') !== $qcSlot || ($r['child_lock'] ?? '') !== $qcCl || ($r['entry_hash'] ?? '') !== $ehHex
-            || ($r['retain_until_quarter'] ?? -1) !== $q || !lock_verify_receipt($r, $lp, hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $lp, true))) return false;
+            || ($r['retain_until_quarter'] ?? -1) !== $q || ($r['manifest_revision'] ?? -1) !== $rev
+            || !lock_verify_receipt($r, $lp, hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $lp, true))) return false;
         $seen[$lph] = true;
     }
     return count($seen) >= $comm['threshold'];
 }
 
-function lock_has_valid_qc(array $e, array $qcs, array $histComms, string $a32, int $q): bool {
+function lock_has_valid_qc(array $e, array $qcs, ?array $activeComm, string $a32, int $q, int $rev): bool {
+    if ($activeComm === null) return false;
     $slotHex = bin2hex($e['slot']); $clHex = bin2hex($e['childLock']);
     foreach ($qcs as $qc) {
         if (!is_array($qc) || ($qc['slot'] ?? '') !== $slotHex || ($qc['child_lock'] ?? '') !== $clHex) continue;
-        foreach ($histComms as $hc) {
-            if (lock_qc_matches_entry($qc, $e, $hc, $a32, $q)) return true;
-        }
+        if (lock_qc_matches_entry($qc, $e, $activeComm, $a32, $q, $rev)) return true;
     }
     return false;
 }
@@ -680,14 +680,18 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
 
         $q = (int)$b['retain_until_quarter']; $qStr = lock_format_quarter($q); $slotDir = $p['locks'] . "/{$qStr}/{$bHex}";
         $maxBucketEntries = (($b['bound_root_slot'] ?? null) !== null) ? $cfg['max_entries_per_bound_bucket'] : $cfg['max_entries_per_bucket'];
-        $histComms = [];
+        $rRec = lock_read_json($rFile);
+        $activeManifest = ($rRec !== null && isset($rRec['active_manifest'])) ? $rRec['active_manifest'] : $newManifest;
+        $currentRev = is_array($activeManifest) ? (int)$activeManifest['revision'] : 1;
+        $activeComm = null;
         if (!empty($qcs)) {
             require_once __DIR__ . '/lock_rotation.php';
-            $rRec = lock_read_json($rFile);
             if ($rRec !== null && isset($rRec['active_manifest'])) {
                 $histComms = lock_verify_manifest_chain($rRec['active_manifest'], $a32) ?? lock_fail(500, 'Corrupted rotation manifest');
+                $activeComm = $histComms[count($histComms) - 1] ?? null;
             } elseif ($newManifest !== null) {
                 $histComms = lock_verify_manifest_chain($newManifest, $a32) ?? lock_fail(400, 'Invalid manifest chain');
+                $activeComm = $histComms[count($histComms) - 1] ?? null;
             }
         }
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
@@ -729,7 +733,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if ($comp === null && isset($parsedGroup[0])) $comp = $parsedGroup[0];
                 if ($comp === null) lock_fail(500, 'Empty or corrupted conflict group');
                 $cPending = ['kind' => 'conflict_seen', 'slot' => $comp['slot'], 'childLock' => $comp['childLock'], 'entryHash' => $comp['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
-                if (!empty($qcs) && lock_has_valid_qc($e, $qcs, $histComms, $a32, $q)) {
+                if (!empty($qcs) && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev)) {
                     if (!$alreadyPresent) {
                         $parsedGroup[] = $e;
                         usort($parsedGroup, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
@@ -780,7 +784,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     $pending[] = ['kind' => 'first_write', 'slot' => $stored['slot'], 'childLock' => $stored['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
                 } else {
                     $cPending = ['kind' => 'conflict_seen', 'slot' => $stored['slot'], 'childLock' => $stored['childLock'], 'entryHash' => $stored['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
-                    if (!empty($qcs) && lock_has_valid_qc($e, $qcs, $histComms, $a32, $q)) {
+                    if (!empty($qcs) && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev)) {
                         $grp = [$stored, $e];
                         usort($grp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                         $b['conflicts'][$slotHex] = array_map(static fn($x) => $x['hex'], $grp);
@@ -866,16 +870,16 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
             lock_used_inodes_add($p, $addedInodes);
         }
-        return ['code' => 200, 'retain' => $q, 'pending' => $pending, 'conflict' => $conflict];
+        return ['code' => 200, 'retain' => $q, 'rev' => $currentRev, 'pending' => $pending, 'conflict' => $conflict];
     });
 
     if ($result['code'] !== 200) lock_ok($result['code'], $result['body']);
     $receipts = [];
-    foreach ($result['pending'] as $pr) $receipts[] = lock_sign_receipt($keys['sk64'], $keys['pk32'], $b32, $result['retain'], $rn32, $pr);
+    foreach ($result['pending'] as $pr) $receipts[] = lock_sign_receipt($keys['sk64'], $keys['pk32'], $b32, $result['retain'], $result['rev'], $rn32, $pr);
     $confDto = null;
     if ($result['conflict'] !== null) {
         [$ci, $cSlotHex, $cPend, $cWire] = $result['conflict'];
-        $confDto = ['entry_index' => $ci, 'slot' => $cSlotHex, 'receipt' => lock_sign_receipt($keys['sk64'], $keys['pk32'], $b32, $result['retain'], $rn32, $cPend), 'competing_entry' => $cWire];
+        $confDto = ['entry_index' => $ci, 'slot' => $cSlotHex, 'receipt' => lock_sign_receipt($keys['sk64'], $keys['pk32'], $b32, $result['retain'], $result['rev'], $rn32, $cPend), 'competing_entry' => $cWire];
     }
     lock_ok(200, ['status' => $confDto ? 'conflict' : 'ok', 'bucket' => $bHex, 'retain_until_quarter' => $result['retain'], 'receipts' => $receipts, 'conflict' => $confDto]);
 }

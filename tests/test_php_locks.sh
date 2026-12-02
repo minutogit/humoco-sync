@@ -1457,11 +1457,11 @@ B14_HTTP_OUT="$(php -r '
   $lockSkBin = $lk["sk64"]; $lockPkBin = $lk["pk32"];
   $mkRcpt = static function (string $kind, int $kb, int $ws) use ($lockSkBin, $lockPkBin, $b32, $slot, $childLock, $rn32, $q): array {
     $eh = hash("sha3-256", "ENTRY", true); $bh = str_repeat("\x55", 32);
-    $pre = "HUMOCO_LOCK_RECEIPT_V1" . chr($kb) . $lockPkBin . $b32 . $slot . $childLock . $eh . pack("v", $q) . pack("P", $ws) . $bh . $rn32;
+    $pre = "HUMOCO_LOCK_RECEIPT_V1" . chr($kb) . $lockPkBin . $b32 . $slot . $childLock . $eh . pack("v", $q) . pack("P", 1) . pack("P", $ws) . $bh . $rn32;
     return [
       "kind" => $kind, "lock_pub" => bin2hex($lockPkBin), "bucket" => bin2hex($b32),
       "slot" => bin2hex($slot), "child_lock" => bin2hex($childLock), "entry_hash" => bin2hex($eh),
-      "retain_until_quarter" => $q, "write_seq" => $ws, "bucket_head" => bin2hex($bh),
+      "retain_until_quarter" => $q, "manifest_revision" => 1, "write_seq" => $ws, "bucket_head" => bin2hex($bh),
       "recipient_nonce" => bin2hex($rn32), "sig" => bin2hex(sodium_crypto_sign_detached(hash("sha256", $pre, true), $lockSkBin)),
     ];
   };
@@ -1940,8 +1940,8 @@ B16_OUT="$(php -r '
   $post("$uD/sync.php?lock", json_encode(["anchor_id" => $aidU1, "bucket" => $bDHex, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eU0["hex"], $eU1Alt["hex"]], "manifest" => $mU1, "genesis_ticket" => $tUD, "known_head_receipt" => null]));
   $synBk = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidU1) . hex2bin($syn1c["lp"]), true);
   $synRn = random_bytes(32); $synBh = random_bytes(32);
-  $synRcptDig = hash("sha256", "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($syn1c["lp"]) . $synBk . $eU1Win["slot"] . str_repeat("\x42", 32) . $eU1Win["eh"] . pack("v", $q) . pack("P", 2) . $synBh . $synRn, true);
-  $synRcpt = ["kind" => "first_write", "lock_pub" => $syn1c["lp"], "bucket" => bin2hex($synBk), "slot" => bin2hex($eU1Win["slot"]), "child_lock" => str_repeat("42", 32), "entry_hash" => bin2hex($eU1Win["eh"]), "retain_until_quarter" => $q, "write_seq" => 2, "bucket_head" => bin2hex($synBh), "recipient_nonce" => bin2hex($synRn), "sig" => bin2hex(sodium_crypto_sign_detached($synRcptDig, $syn1c["sk"]))];
+  $synRcptDig = hash("sha256", "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($syn1c["lp"]) . $synBk . $eU1Win["slot"] . str_repeat("\x42", 32) . $eU1Win["eh"] . pack("v", $q) . pack("P", 1) . pack("P", 2) . $synBh . $synRn, true);
+  $synRcpt = ["kind" => "first_write", "lock_pub" => $syn1c["lp"], "bucket" => bin2hex($synBk), "slot" => bin2hex($eU1Win["slot"]), "child_lock" => str_repeat("42", 32), "entry_hash" => bin2hex($eU1Win["eh"]), "retain_until_quarter" => $q, "manifest_revision" => 1, "write_seq" => 2, "bucket_head" => bin2hex($synBh), "recipient_nonce" => bin2hex($synRn), "sig" => bin2hex(sodium_crypto_sign_detached($synRcptDig, $syn1c["sk"]))];
   $qc = ["slot" => bin2hex($eU1Win["slot"]), "child_lock" => str_repeat("42", 32), "receipts" => [$bUC["receipts"][1], $synRcpt]];
   [$pQc, ] = $mkProp($aidU1, 1, 2, 2, [$sC, $sD, $syn2c["srv"]], [], $t0, ["kind" => "creator"], $cSk);
   [, $frQcC] = $post("$uC/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pQc]));
@@ -2379,8 +2379,8 @@ B19_OUT="$(php -r '
   $u1KeyRaw = file_get_contents($argv[14] . "/humoco_sync_data/.lock_key.php");
   $u1LockSk = substr($u1KeyRaw, strlen("<?php http_response_code(403); __halt_compiler(); ?>\n"), 64);
   $krRn = random_bytes(32); $krBh = random_bytes(32);
-  $krDig = hash("sha256", "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($s1["lock_pub"]) . $expRcptB32 . $eA["slot"] . str_repeat("\x11", 32) . $eA["eh"] . pack("v", $qExp) . pack("P", 1) . $krBh . $krRn, true);
-  $krExp = ["kind" => "first_write", "lock_pub" => $s1["lock_pub"], "bucket" => bin2hex($expRcptB32), "slot" => $eA["slotHex"], "child_lock" => str_repeat("11", 32), "entry_hash" => bin2hex($eA["eh"]), "retain_until_quarter" => $qExp, "write_seq" => 1, "bucket_head" => bin2hex($krBh), "recipient_nonce" => bin2hex($krRn), "sig" => bin2hex(sodium_crypto_sign_detached($krDig, $u1LockSk))];
+  $krDig = hash("sha256", "HUMOCO_LOCK_RECEIPT_V1\x00" . hex2bin($s1["lock_pub"]) . $expRcptB32 . $eA["slot"] . str_repeat("\x11", 32) . $eA["eh"] . pack("v", $qExp) . pack("P", 1) . pack("P", 1) . $krBh . $krRn, true);
+  $krExp = ["kind" => "first_write", "lock_pub" => $s1["lock_pub"], "bucket" => bin2hex($expRcptB32), "slot" => $eA["slotHex"], "child_lock" => str_repeat("11", 32), "entry_hash" => bin2hex($eA["eh"]), "retain_until_quarter" => $qExp, "manifest_revision" => 1, "write_seq" => 1, "bucket_head" => bin2hex($krBh), "recipient_nonce" => bin2hex($krRn), "sig" => bin2hex(sodium_crypto_sign_detached($krDig, $u1LockSk))];
   [$kr410C, $kr410B] = $req("POST", "$u1/sync.php?lock", json_encode(["anchor_id" => $aidExp, "bucket" => bin2hex($expRcptB32), "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$eA["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => $krExp]), ["Content-Type: application/json"]);
 
   echo json_encode([
@@ -2477,6 +2477,7 @@ B19_QC="$(php -r '
     "heal_status" => $healB["status"] ?? "",
     "r0_kind" => $healB["receipts"][0]["kind"] ?? "",
     "r1_kind" => $healB["receipts"][1]["kind"] ?? "",
+    "r1_mrev" => $healB["receipts"][1]["manifest_revision"] ?? -1,
     "r1_seq" => $healB["receipts"][1]["write_seq"] ?? -1,
     "conf_count" => count($bktJson["conflicts"][$eB["slotHex"]] ?? []),
     "unlinked" => !file_exists($argv[12] . "/humoco_sync_data/locks/{$qStr}/$b5/$slotF.lock"),
@@ -2517,6 +2518,7 @@ assert_contains "$B19_QC" '"heal_code":200' "PLAN-03 PHP: Server-3 QC conflict p
 assert_contains "$B19_QC" '"heal_status":"ok"' "PLAN-03 PHP: Server-3 QC conflict promotion returns status=ok"
 assert_contains "$B19_QC" '"r0_kind":"conflict_seen"' "PLAN-03 PHP: Server-3 never signs second FirstWrite for conflicting parent"
 assert_contains "$B19_QC" '"r1_kind":"first_write"' "PLAN-03 PHP: Server-3 signs FirstWrite for child_of_B even with Eve poisoned ob=0 claim"
+assert_contains "$B19_QC" '"r1_mrev":1' "PLAN-04 PHP: LockReceipt includes manifest_revision=1"
 assert_contains "$B19_QC" '"r1_seq":3' "PLAN-03 PHP: Server-3 increments write_seq only for committed child_of_B"
 assert_contains "$B19_QC" '"conf_count":2' "PLAN-03 PHP: Server-3 preserves [A, B] conflict pair in bucket metadata"
 assert_contains "$B19_QC" '"unlinked":true' "PLAN-03 PHP: Server-3 unlinks promoted slot .lock file cleanly"

@@ -1086,6 +1086,11 @@ impl SyncDb {
                 Some(g) => Some(serde_json::from_slice(g.value())?),
                 None => None,
             };
+            if let Some(ref pb) = prev_bucket {
+                if is_quarter_retention_expired(pb.retain_until_quarter, now_secs) {
+                    return Err(DbError::http(410, "retention_expired"));
+                }
+            }
             if prev_bucket.is_none() && buckets.len()? >= cfg.lock.max_buckets {
                 return Err(DbError::http(507, "Lock bucket budget exhausted"));
             }
@@ -1423,9 +1428,6 @@ impl SyncDb {
                     .core_digest()
                     .map_err(|e| DbError::http(400, e))?;
 
-                if is_quarter_retention_expired(new_manifest.retain_until_quarter, now_secs) {
-                    return Err(DbError::http(410, "retention_expired"));
-                }
                 let anchor_hex = hex::encode(anchor_id);
                 let bucket = derive_bucket(&anchor_id, &lock_pub);
                 let bucket_hex = hex::encode(bucket);

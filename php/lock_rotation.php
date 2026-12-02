@@ -654,7 +654,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     }
     if ($hasRootEntry && $boundRootHex === null && !empty($m['authority']['cosigner_mig_pubs'])) lock_fail(400, 'Cosigner import with root entries requires bound_root_slot');
 
-    $qcs = $req['quorum_certificates']; $q = (int)$prop['retain_until_quarter']; $slotsResolved = []; $outClaims = [];
+    $qcs = $req['quorum_certificates']; $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision']; $activeComm = $histComms[count($histComms) - 1] ?? null; $slotsResolved = []; $outClaims = [];
     $recClaim = static function (array $e) use (&$outClaims, &$verified, $a32, $cMig32, $cfg): void {
         if ($e['depth'] === 0) return;
         $matchedPar = null;
@@ -676,7 +676,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             foreach ($qcs as $qc) {
                 if (!is_array($qc)) lock_fail(400, 'Invalid QuorumCertificate');
                 if (($qc['slot'] ?? '') !== $slotHex || ($qc['child_lock'] ?? '') !== $clHex) continue;
-                foreach ($histComms as $hc) { if (lock_qc_matches_entry($qc, $e, $hc, $a32, $q)) { $winner = $e; break 3; } }
+                if ($activeComm !== null && lock_qc_matches_entry($qc, $e, $activeComm, $a32, $q, $activeRev)) { $winner = $e; break 2; }
             }
         }
         if ($winner !== null) { $recClaim($winner); $slotsResolved[$slot32] = ['single', $winner]; }
@@ -808,6 +808,7 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
         foreach ($comms as $hc) { if (in_array($keys['pkHex'], $hc['members'], true)) { $inChain = true; break; } }
         if (!$inChain) lock_fail(400, 'Server lock_pub is not a member of manifest chain');
         $q = (int)$nm['retain_until_quarter'];
+        if (lock_is_retention_expired($q, $now)) lock_fail(410, 'retention_expired');
         if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
         $latest = $nm['migration_chain'][count($nm['migration_chain']) - 1];
         $lpHashHex = bin2hex(lock_proposal_digest($latest['proposal']));
@@ -835,7 +836,6 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
             }
             $existingB = lock_read_json($bFile);
             if ($existingB !== null && lock_is_retention_expired((int)$existingB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
-            if (lock_is_retention_expired($q, $now)) lock_fail(410, 'retention_expired');
             if ($existingB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
             $r['active_manifest'] = $nm; $r['imported_proposal'] = null;
             lock_write_json($rFile, $r);

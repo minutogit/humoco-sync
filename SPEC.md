@@ -478,6 +478,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "child_lock": "<64-hex>",
      "entry_hash": "<64-hex>",
      "retain_until_quarter": 8125,
+     "manifest_revision": 1,
      "write_seq": 1,
      "bucket_head": "<64-hex>",
      "recipient_nonce": "<64-hex>",
@@ -496,6 +497,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      || child_lock (32B)
      || entry_hash (32B)
      || retain_until_quarter.to_le_bytes() (2B)
+     || manifest_revision.to_le_bytes() (8B)
      || write_seq.to_le_bytes() (8B)
      || bucket_head (32B)
      || recipient_nonce (32B)
@@ -532,7 +534,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
         - **Absent (neither `slots` nor `conflicts`):** Enforce per-bucket entry cap (`entry_count < max_entries_per_bound_bucket` [default `512`] if `bound_root_slot.is_some()` else `< max_entries_per_bucket` [default `1024`], else atomic `507 Insufficient Storage` `"bucket_entry_limit_reached"`). Persist `entry`, record `(parent_entry_hash, output_branch) -> entry.slot`, increment `entry_count` and `write_seq`, advance `bucket_head` via `HUMOCO_BUCKET_STEP_V1`, sign `FirstWrite` `LockReceipt`, append to `results`.
         - **Present in `slots` with identical `wire_bytes[0..693]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
         - **Present (in `slots` or `conflicts`) with differing `wire_bytes[0..693]`:**
-          - If `quorum_certificates` includes a valid `QuorumCertificate` across historical committees `1..=current_rev` specifically proving the incoming `entry` (`slot`, `child_lock`, every receipt `entry_hash == entry.entry_hash()`), promote `(stored, entry)` into `LOCK_CONFLICTS` and ALWAYS persist `(parent_entry_hash, output_branch) -> entry.slot` (leaving `write_seq`/`bucket_head` unchanged and **never** signing a second `FirstWrite`). If further entries remain (`idx + 1 < entries.len()`), append `ConflictSeen`, accept `entry` in batch memory as causal parent for subsequent hops, and continue processing `idx + 1..`.
+          - If `quorum_certificates` includes a valid `QuorumCertificate` for the **active committee revision** (`manifest_revision == current_rev`) specifically proving the incoming `entry` (`slot`, `child_lock`, every receipt `entry_hash == entry.entry_hash()`), promote `(stored, entry)` into `LOCK_CONFLICTS` and ALWAYS persist `(parent_entry_hash, output_branch) -> entry.slot` (leaving `write_seq`/`bucket_head` unchanged and **never** signing a second `FirstWrite`). If further entries remain (`idx + 1 < entries.len()`), append `ConflictSeen`, accept `entry` in batch memory as causal parent for subsequent hops, and continue processing `idx + 1..`.
           - Otherwise: **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
 
 5. **Batch Response JSON (`200 OK`):**
