@@ -242,7 +242,9 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
        "max_inodes": 50000,
        "used_inodes": 0,
        "inode_warning": false,
-       "pow_base_bits": 8,
+       "max_entries_per_bucket": 1024,
+       "max_entries_per_bound_bucket": 512,
+       "pow_base_bits": 0,
        "allow_pow_tickets": false,
        "ticket_pow_bits": 16,
        "selftest": { "...": "cached SelftestReport signed by lock_sk" }
@@ -318,7 +320,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 2. **Migration Seed & Anchor Manifest Identity:**
    - Migration key seed per anchor set:
      `mig_seed = HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_MIG_SEED_V1:" || anchor_nonce)`
-   - `NominatedBy` canonical bytes: `0x00` for `Creator`; `0x01 || idx: u8` for `Guarantor(idx)`.
+   - `NominatedBy` canonical bytes: `0x00` for `Creator`; `0x01 || idx: u8` for `Cosigner(idx)`.
    - `ServerEntry` fields & validation: `{ write_url, read_url, admin_pub, lock_pub, locator_issued_at, locator_sig, nominated_by }` where `write_url`/`read_url` satisfy the locator URL policy (`https://`, or `http://` strictly for loopback hosts, without credentials/whitespace/control chars), `locator_issued_at > 0`, and `locator_sig` is a valid Ed25519 signature by `admin_pub` over `HUMOCO-LOCK-DELEGATE-V1\n<admin_pub>\n<lock_pub>\n<write_url>\n<read_url>\n<locator_issued_at>`.
    - `ServerEntry` canonical bytes (`encode_server_entry`):
      `admin_pub (32B) || lock_pub (32B) || nominated_by_bytes` (`write_url`/`read_url`/`locator_issued_at`/`locator_sig` are excluded from the manifest hash and structural committee-identity equality in Rev>=2 so admin-signed server relocations preserve `anchor_id` and update endpoints cleanly).
@@ -333,8 +335,8 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
        || (successors.len() as u16).to_le_bytes() (2B)
        || concat(encode_server_entry(s) for s in successors)
        || creator_mig_pub (32B)
-       || [guarantor_mig_pubs.len() as u8] (1B)
-       || concat(g for g in guarantor_mig_pubs)
+       || [cosigner_mig_pubs.len() as u8] (1B)
+       || concat(g for g in cosigner_mig_pubs)
        || issued_at_ms.to_le_bytes() (8B)
        || retain_until_quarter.to_le_bytes() (2B)
      )
@@ -350,7 +352,8 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
    - `file_S` (per-server disk/read filename):
      `SHA-256(b"HUMOCO_SYNC_FILE_V1" || slot (32B) || lock_pub (32B))`
    - `GenesisTicket` signature preimage (Ed25519 by `S.lock_sk`):
-     `SHA-256(b"HUMOCO_GENESIS_TICKET_V1" || anchor_id (32B) || retain_until_quarter.to_le_bytes() (2B) || issued_at.to_le_bytes() (8B) || lock_pub (32B))`
+     `SHA-256(b"HUMOCO_GENESIS_TICKET_V1" || anchor_id (32B) || retain_until_quarter.to_le_bytes() (2B) || issued_at.to_le_bytes() (8B) || lock_pub (32B) || (0x00 if unbound else 0x01 || bound_root_slot (32B)))`
+     *(Cosigner-anchored buckets with non-empty `cosigner_mig_pubs` MUST bind `bound_root_slot` on creation and accept at most one `depth == 0` root slot matching it; `422` if omitted, `403` on a second root slot.)*
    - `depth = 0` root migration authorization (`root_mig_sig`, Ed25519 by `creator_mig_sk`, verified against `manifest.authority.creator_mig_pub`):
      `SHA-256(b"HUMOCO_ROOT_MIG_AUTH_V1" || anchor_id (32B) || root_slot (32B) || genesis_pubkey (32B))`
    - `CausalOutputProof` signature preimage (Ed25519 by `sender_pubkey`, verified against parent's `receiver_pubkey_hash` for `output_branch == 0` or `change_pubkey_hash` for `output_branch == 1`):
@@ -370,10 +373,10 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      )
      ```
      *(Preimage length: fixed 253 bytes. When `change_pubkey_hash` is `None`, `has_change = 0x00` and the trailing 32 bytes are `[0u8; 32]`.)*
-   - **Depth-Progressive Proof-of-Work (`HUMOCO_LOCK_POW_V1`):**
+   - **Flat Lock Proof-of-Work (`HUMOCO_LOCK_POW_V1`):**
      `pow_hash = SHA-256(b"HUMOCO_LOCK_POW_V1" || slot (32B) || child_lock (32B) || depth.to_le_bytes() (4B) || pow_nonce.to_le_bytes() (8B))`
      Required leading zero bits in `pow_hash`:
-     `required_bits = min(24, pow_base_bits + (depth / 16) * 2)` (default `pow_base_bits = 8`).
+     `required_bits = min(16, pow_base_bits)` (default `pow_base_bits = 0`, skipping PoW across all depths unless enabled by the server operator).
 
 ### 6.4 Pro-Hop AEAD Payload & Canonical `LockEntry` Wire Layout (Fixed `701` Bytes)
 
@@ -508,25 +511,29 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "entries": ["<1402-hex (701 bytes)>", "..."],
      "manifest": { "...": "AnchorManifest JSON, required if bucket does not yet exist" },
      "genesis_ticket": { "...": "GenesisTicket JSON, required if bucket does not yet exist" },
-     "known_head_receipt": { "...": "Optional LockReceipt JSON from this server" }
+     "known_head_receipt": { "...": "Optional LockReceipt JSON from this server" },
+     "quorum_certificates": [{ "...": "Optional QuorumCertificate JSON list for conflict healing" }]
    }
    ```
    Bounds: `1 <= entries.len() <= 64`, non-zero `recipient_nonce`, each entry hex decodes to exactly 701 bytes.
 
 4. **Server Validation & Execution Order (Single Atomic `redb` Write Tx / PHP Lock+Link):**
-   1. **Rollback Check (before writes):** If `known_head_receipt` is supplied, verify its `lock_pub == S.lock_pub`, `bucket == request.bucket`, `sig` valid over `HUMOCO_LOCK_RECEIPT_V1`. (Unsigned or forged receipts are rejected with `400`/`401` and **never** freeze a bucket.) If the bucket exists and either `known.write_seq > local.write_seq` or (`known.write_seq == local.write_seq && known.bucket_head != local.bucket_head`), OR if `known_head_receipt` carries a valid signature for this bucket when the bucket is missing altogether: **immediately mark the bucket self-frozen (`BUCKET_SELF_FROZEN`)** and return **`409 Conflict`** (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
+   1. **Retention & Rollback Check (before writes):** If `known_head_receipt` is supplied, verify its `lock_pub == S.lock_pub`, `bucket == request.bucket`, `sig` valid over `HUMOCO_LOCK_RECEIPT_V1`. (Unsigned or forged receipts are rejected with `400`/`401` and **never** freeze a bucket.) First check `now >= bucket_purge_after_secs(kr.retain_until_quarter)` (and for an existing bucket `now >= bucket_purge_after_secs(bucket.retain_until_quarter)`): if expired, return **`410 Gone`** (`{"error": "retention_expired"}`, without `"revocation"`) **before** any rollback tombstone creation. Otherwise, if the bucket exists and either `known.write_seq > local.write_seq` or (`known.write_seq == local.write_seq && known.bucket_head != local.bucket_head`), OR if `known_head_receipt` carries a valid signature for this bucket when the bucket is missing altogether: **immediately mark the bucket self-frozen (`BUCKET_SELF_FROZEN`)** and return **`409 Conflict`** (`{"error": "bucket_self_frozen", "bucket": "<64-hex>"}`).
    2. **Frozen Check:** If bucket is already frozen (rotation or self-frozen), return `409 Conflict` (`{"error": "bucket_self_frozen" | "epoch_frozen", ...}`).
-   3. **Bucket Creation (if absent):** Require valid `manifest` (`manifest.revision == 1`, `manifest.rev1_anchor_id() == anchor_id`, `manifest.servers` contains `S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `retain_until_quarter <= lock_max_retention_quarter`, `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_mig_pub, bucket_head_0, write_seq = 0)`.
+   3. **Bucket Creation (if absent):** Require valid `manifest` (`manifest.revision == 1`, `manifest.rev1_anchor_id() == anchor_id`, `manifest.servers` contains `S.lock_pub`, `bucket == derive_bucket(anchor_id, S.lock_pub)`), valid `genesis_ticket` (`ticket.anchor_id == anchor_id`, `ticket.bound_root_slot` committed in signature, valid `S.lock_sk` signature), `ticket.retain_until_quarter == manifest.retain_until_quarter`, `now < bucket_purge_after_secs(retain_until_quarter)` (else `410 retention_expired`), `retain_until_quarter <= lock_max_retention_quarter`, non-empty `cosigner_mig_pubs` MUST have `ticket.bound_root_slot.is_some()` (else `422`), `used_inodes < lock_max_inodes`, and total tracked buckets `< lock_max_buckets` (`50000` default cap, else `507 Insufficient Storage`). Persist immutable `(anchor_id, retain_until_quarter, creator_mig_pub, bound_root_slot, bucket_head_0, write_seq = 0)`.
    4. **Sequential Batch Entry Processing (`for idx, entry in entries`):**
       - Parse 701-byte `LockEntry` (`magic == "HMLK"`, `version == 1`, valid `output_branch <= 1`).
-      - Verify PoW (`HUMOCO_LOCK_POW_V1`).
+      - Verify PoW (`HUMOCO_LOCK_POW_V1`) when `pow_base_bits > 0`.
+      - If `depth == 0` and bucket has `bound_root_slot`, require `entry.slot == bound_root_slot` (else `403 Forbidden`).
       - Verify causal authorization:
         - If `depth == 0`: `parent_slot == [0u8; 32]`, `output_branch == 0`, `has_root_mig_sig == 1`, verify `root_mig_sig` against bucket's `creator_mig_pub` and `causal_sig` against `sender_pubkey`.
-        - If `depth >= 1`: `has_root_mig_sig == 0`; load `parent` at `parent_slot` (from persisted bucket OR earlier committed entry `< idx` in this batch); require `depth == parent.depth + 1`; check `SHA3-256(entry.sender_pubkey) == parent.receiver_pubkey_hash` (for `output_branch == 0`) or `Some(SHA3-256(entry.sender_pubkey)) == parent.change_pubkey_hash` (for `output_branch == 1`); verify `causal_sig` against `entry.sender_pubkey`; check 1-child-slot-per-output rule: if `(parent_slot, output_branch)` already maps to `existing_slot != entry.slot`, reject with `409 Conflict` (`output_branch_already_claimed`).
+        - If `depth >= 1`: `has_root_mig_sig == 0`; load causal `parent` candidates at `parent_slot` (from persisted bucket, `LOCK_CONFLICTS` group, OR earlier committed/promoted entry `< idx` in this batch); require `depth == parent.depth + 1`, matching `receiver_pubkey_hash` / `change_pubkey_hash` and `causal_sig`, capturing `parent_entry_hash = matched_parent.entry_hash()`; check 1-child-slot-per-output rule: if `(parent_entry_hash, output_branch)` already maps to `existing_slot != entry.slot`, reject with `409 Conflict` (`output_branch_already_claimed`).
       - Write-Once check on `entry.slot`:
-        - **Absent:** Persist `entry`, record `(parent_slot, output_branch) -> entry.slot`, increment `write_seq` and advance `bucket_head` via `HUMOCO_BUCKET_STEP_V1`, sign `FirstWrite` `LockReceipt` (using current `write_seq`, `bucket_head`, `retain_until_quarter`, `recipient_nonce`), append to `results`.
-        - **Present with identical `wire_bytes[0..693]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
-        - **Present with differing `wire_bytes[0..693]`:** **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
+        - **Absent (neither `slots` nor `conflicts`):** Enforce per-bucket entry cap (`entry_count < max_entries_per_bound_bucket` [default `512`] if `bound_root_slot.is_some()` else `< max_entries_per_bucket` [default `1024`], else atomic `507 Insufficient Storage` `"bucket_entry_limit_reached"`). Persist `entry`, record `(parent_entry_hash, output_branch) -> entry.slot`, increment `entry_count` and `write_seq`, advance `bucket_head` via `HUMOCO_BUCKET_STEP_V1`, sign `FirstWrite` `LockReceipt`, append to `results`.
+        - **Present in `slots` with identical `wire_bytes[0..693]`:** Idempotent retry — sign `FirstWrite` `LockReceipt` with current bucket `(write_seq, bucket_head)` and `recipient_nonce`, append to `results`.
+        - **Present (in `slots` or `conflicts`) with differing `wire_bytes[0..693]`:**
+          - If `quorum_certificates` includes a valid `QuorumCertificate` across historical committees `1..=current_rev` specifically proving the incoming `entry` (`slot`, `child_lock`, every receipt `entry_hash == entry.entry_hash()`), promote `(stored, entry)` into `LOCK_CONFLICTS` (leaving `write_seq`/`bucket_head` unchanged and **never** signing a second `FirstWrite`). If further entries remain (`idx + 1 < entries.len()`), append `ConflictSeen`, accept `entry` in batch memory as causal parent for subsequent hops, and continue processing `idx + 1..`.
+          - Otherwise: **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
 
 5. **Batch Response JSON (`200 OK`):**
    ```json
@@ -583,12 +590,12 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 2. **`POST /sync.php?lock_freeze` (`{"action": ...}`):**
    - `pre_freeze`: Freezes active bucket with TTL `lock.pre_freeze_ttl_secs` (`1800 s`) and returns non-permanent `SnapshotExport`.
    - `heartbeat`: Verifies `CreatorHeartbeat` (`HUMOCO_CREATOR_HB_V1`) against `creator_mig_pub` and updates `last_creator_activity_secs`.
-   - `propose`: Enforces `voted_proposal[from_rev]` uniqueness (re-returns idempotently if identical digest, `409 Conflict` on differing proposal), authority/standby authorization, `CREATOR_INACTIVITY_TAKEOVER_SECS` (`30 d`) for `ProposalInitiator::Guarantor`, nomination binding (`humoco_proto::verify_nomination_binding`, including monotone `new_threshold >= 2` floor whenever `guarantor_mig_pubs` is empty and `prev.threshold >= 2`), binds `frozen_at = now` for the effective timelock (`0 s` only when `initiator == Creator`, `guarantor_mig_pubs` is empty, AND `is_pure_committee_growth` holds without shrinking/replacing any existing server; otherwise `72 h` / `259200 s`), permanently freezes the bucket, and returns signed `SnapshotExport` (`HUMOCO_FREEZE_SNAP_V1` + `HUMOCO_FREEZE_STATE_V1`).
+   - `propose`: Enforces `voted_proposal[from_rev]` uniqueness (re-returns idempotently if identical digest, `409 Conflict` on differing proposal), authority/standby authorization, `CREATOR_INACTIVITY_TAKEOVER_SECS` (`30 d`) for `ProposalInitiator::Cosigner`, nomination binding (`humoco_proto::verify_nomination_binding`, including monotone `new_threshold >= 2` floor whenever `cosigner_mig_pubs` is empty and `prev.threshold >= 2`, and `new_threshold >= prev.threshold` when cosigners are present without full cosigner consent), binds `frozen_at = now` for the effective timelock (`0 s` only when `initiator == Creator`, `cosigner_mig_pubs` is empty, AND `is_pure_committee_growth` holds without shrinking/replacing any existing server; otherwise `72 h` / `259200 s`), permanently freezes the bucket, and returns signed `SnapshotExport` (`HUMOCO_FREEZE_SNAP_V1` + `HUMOCO_FREEZE_STATE_V1`, committing `bound_root_slot`).
    - `veto`: Before `timelock` expiry, verifies `MigrationVeto` (`HUMOCO_MIGRATION_VETO_V1`) from an authority distinct from the proposer, blacklists `proposal_hash`, clears `voted_proposal[from_rev]`, and unfreezes the bucket back to `Active`.
-3. **`POST /sync.php?lock_import`:** Target server in `proposal.new_servers` verifies `active_manifest.verify_anchor_id(&anchor_id)`, `retain_until_quarter` invariance, `lock_max_buckets` budget (`50000` default cap), effective timelock elapsed against both `proposal.proposed_at` and `>= Q_old` snapshot `frozen_at` timestamps, nomination binding, and executes `humoco_proto::resolve_import_union`:
-   - Preserves every single-entry slot and resolves conflicting slots with a verified `QuorumCertificate` across historical committees `1..=from_rev`.
-   - Conflicting entries lacking a QC stay `CONFLICT([A, B, ...])` (`LOCK_CONFLICTS` table; future `POST ?lock` returns `ConflictSeen` carrying the competing wire entry, while valid children of surviving branches remain unblocked).
-   - Signs and returns `ImportAck` (`HUMOCO_IMPORT_ACK_V1`) committing `imported_state_hash` (`HUMOCO_IMPORT_STATE_V1`).
+3. **`POST /sync.php?lock_import`:** Target server in `proposal.new_servers` verifies `active_manifest.verify_anchor_id(&anchor_id)`, `retain_until_quarter` invariance (and `410 retention_expired` if past `bucket_purge_after_secs`), `lock_max_buckets` budget (`50000` default cap), effective timelock elapsed against both `proposal.proposed_at` and `>= Q_old` snapshot `frozen_at` timestamps, nomination binding, and executes `humoco_proto::resolve_import_union`:
+   - Preserves every single-entry slot, reconciles `bound_root_slot` across snapshots, and resolves conflicting slots with a verified `QuorumCertificate` across historical committees `1..=from_rev`.
+   - Conflicting entries lacking a QC stay `CONFLICT([A, B, ...])` (`LOCK_CONFLICTS` table; future `POST ?lock` returns `ConflictSeen` carrying the competing wire entry, while valid children of surviving branches remain unblocked via `(parent_entry_hash, output_branch)` claim tracking).
+   - Signs and returns `ImportAck` (`HUMOCO_IMPORT_ACK_V1`) committing `imported_state_hash` (`HUMOCO_IMPORT_STATE_V1`, including `bound_root_slot`).
 4. **`POST /sync.php?lock_commit` (`{"action": ...}`):**
    - `sign_commit`: Verifies `import_acks` cover every member of `proposal.new_servers` with identical `imported_state_hash`, then returns this server's `CommitteeSignature` (`HUMOCO_MIGRATION_CERT_V1`).
    - `finalize`: Verifies completed `new_manifest.verify_anchor_id(&anchor_id)`, enforces `lock_max_buckets` when introducing a new bucket record, stores `new_manifest` for `/anchors/<anchor_id>.bin`, transitions active committee members back to `Active` (except `SelfFrozen`), and marks retired servers `EpochFrozen`.

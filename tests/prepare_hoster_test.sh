@@ -76,7 +76,7 @@ return [
         'enabled'               => true,
         'max_retention_quarter' => 8159,
         'max_inodes'            => 50000,
-        'pow_base_bits'         => 8,
+        'pow_base_bits'         => 0,
         'allow_pow_tickets'     => false,
         'ticket_pow_bits'       => 16,
     ],

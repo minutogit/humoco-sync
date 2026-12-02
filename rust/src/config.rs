@@ -86,6 +86,8 @@ pub struct LockConfig {
     pub ticket_pow_bits: u32,
     pub max_inodes: u64,
     pub max_buckets: u64,
+    pub max_entries_per_bucket: u64,
+    pub max_entries_per_bound_bucket: u64,
     pub pre_freeze_ttl_secs: u64,
     pub proposal_timelock_secs: u64,
     pub creator_inactivity_secs: u64,
@@ -101,6 +103,8 @@ impl Default for LockConfig {
             ticket_pow_bits: 16,
             max_inodes: 50_000,
             max_buckets: 50_000,
+            max_entries_per_bucket: 1_024,
+            max_entries_per_bound_bucket: 512,
             pre_freeze_ttl_secs: humoco_proto::PRE_PROPOSAL_FREEZE_TTL_SECS,
             proposal_timelock_secs: humoco_proto::PROPOSAL_TIMELOCK_SECS,
             creator_inactivity_secs: humoco_proto::CREATOR_INACTIVITY_TAKEOVER_SECS,
@@ -792,12 +796,12 @@ impl Config {
         }
         if self.lock.pow_base_bits > humoco_proto::MAX_LOCK_POW_BITS {
             return Err(ConfigError::Validation(
-                "lock.pow_base_bits must be <= 24".to_string(),
+                "lock.pow_base_bits must be <= 16".to_string(),
             ));
         }
         if self.lock.ticket_pow_bits > humoco_proto::MAX_LOCK_POW_BITS {
             return Err(ConfigError::Validation(
-                "lock.ticket_pow_bits must be <= 24".to_string(),
+                "lock.ticket_pow_bits must be <= 16".to_string(),
             ));
         }
         if self.lock.max_inodes == 0 {
@@ -808,6 +812,16 @@ impl Config {
         if self.lock.max_buckets == 0 {
             return Err(ConfigError::Validation(
                 "lock.max_buckets must be >= 1".to_string(),
+            ));
+        }
+        if self.lock.max_entries_per_bucket == 0 {
+            return Err(ConfigError::Validation(
+                "lock.max_entries_per_bucket must be >= 1".to_string(),
+            ));
+        }
+        if self.lock.max_entries_per_bound_bucket == 0 {
+            return Err(ConfigError::Validation(
+                "lock.max_entries_per_bound_bucket must be >= 1".to_string(),
             ));
         }
 
@@ -1145,14 +1159,24 @@ mod tests {
     fn free_profile_post_max_bytes_supports_multi_hop_proof_chains() {
         let profiles = default_profiles();
         let free = profiles.get("free").expect("free profile must exist");
-        assert_eq!(free.channels.get("post").expect("post channel").max_bytes, 262_144);
-        assert_eq!(free.channels.get("wot").expect("wot channel").max_bytes, 131_072);
+        assert_eq!(
+            free.channels.get("post").expect("post channel").max_bytes,
+            262_144
+        );
+        assert_eq!(
+            free.channels.get("wot").expect("wot channel").max_bytes,
+            131_072
+        );
 
         let example_raw = include_str!("../../config.example.toml");
         let ex: Config = toml::from_str(example_raw).expect("parse config.example.toml");
         let ex_free = ex.profiles.get("free").expect("example free profile");
         assert_eq!(
-            ex_free.channels.get("post").expect("example post channel").max_bytes,
+            ex_free
+                .channels
+                .get("post")
+                .expect("example post channel")
+                .max_bytes,
             262_144
         );
     }

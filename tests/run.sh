@@ -171,7 +171,7 @@ verify_lock_crypto_json() {
         if (!is_array($t) || ($t["lock_pub"] ?? "") !== $expLp || ($t["anchor_id"] ?? "") !== $expAnchor || ($t["retain_until_quarter"] ?? -1) !== $expQ) exit(1);
         $ia = $t["issued_at"] ?? null; $sig = $t["sig"] ?? "";
         if (!is_int($ia) || $ia <= 0 || !is_string($sig) || preg_match("/\\A[0-9a-f]{128}\\z/", $sig) !== 1) exit(1);
-        $dig = hash("sha256", "HUMOCO_GENESIS_TICKET_V1" . hex2bin($expAnchor) . pack("v", $expQ) . pack("P", $ia) . hex2bin($expLp), true);
+        $dig = hash("sha256", "HUMOCO_GENESIS_TICKET_V1" . hex2bin($expAnchor) . pack("v", $expQ) . pack("P", $ia) . hex2bin($expLp) . (isset($t["bound_root_slot"]) && is_string($t["bound_root_slot"]) ? ("\x01" . hex2bin($t["bound_root_slot"])) : "\x00"), true);
         if (!sodium_crypto_sign_verify_detached(hex2bin($sig), $dig, hex2bin($expLp))) exit(1);
       } elseif ($mode === "batch" || $mode === "batch_retry") {
         $resp = json_decode(file_get_contents($argv[2]), true);
@@ -1177,19 +1177,22 @@ run_blackbox_protocol_suite() {
     --s2-lock-pub "$s2_dum_pk" --s2-admin-pub "$s2_dum_pk" --s2-admin-sk "$s2_dum_sk" --s2-url "http://127.0.0.1:1" \
     --quarter "$bb_quarter" --anchor-tag "${label}-g11" > "$TMP_ROOT/g11_manifest_${label}.json"
   anchor_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant anchor_id)"
-  printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$anchor_g11" "$bb_quarter" > "$TMP_ROOT/g11_treq.json"
+  root_g11="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --variant root_slot_seq:0)"
+  printf '{"anchor_id":"%s","retain_until_quarter":%s,"bound_root_slot":"%s","pow_timestamp":null,"pow_nonce":null}' "$anchor_g11" "$bb_quarter" "$root_g11" > "$TMP_ROOT/g11_treq.json"
   ts="$(date +%s)"
   nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/g11_treq.json")"
   curl -sf -X POST -H "X-Drop-Pubkey: $friend_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_treq.json" "${endpoint}?lock_ticket" > "$TMP_ROOT/g11_tresp.json"
   "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant seq:0 > "$TMP_ROOT/g11_b0.json"
   assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b0.json" "${endpoint}?lock")" '"status":"ok"' "G11 commits initial root lock prior to rotation"
+  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant seq:1 > "$TMP_ROOT/g11_second_root.json"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_second_root.json" "${endpoint}?lock")" "403" "Second depth=0 root on cosigner-bound bucket returns 403"
 
   "$helper_bin" sign-test rotation make-pre-freeze --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" > "$TMP_ROOT/g11_pf_req.json"
   assert_eq "$(curl -s -o "$TMP_ROOT/g11_pf_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_pf_req.json" "${endpoint}?lock_freeze")" "200" "POST ?lock_freeze pre_freeze returns 200"
   assert_eq "$("$helper_bin" sign-test rotation verify-freeze --freeze-json "$TMP_ROOT/g11_pf_resp.json" --expected-lock-pub "$lock_pub_bb" --min-entries 1)" "verified_snapshot" "Pre-freeze SnapshotExport signature & state_hash verified"
 
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant seq:1 > "$TMP_ROOT/g11_b1.json"
+  "$helper_bin" sign-test make-lock-sample --lock-pub "$lock_pub_bb" --admin-pub "$admin_pk" --quarter "$bb_quarter" --ticket-json "$TMP_ROOT/g11_tresp.json" --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --anchor-tag "${label}-g11" --variant child_of_seq:0 > "$TMP_ROOT/g11_b1.json"
   assert_eq "$(curl -s -o "$TMP_ROOT/g11_pf_block.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b1.json" "${endpoint}?lock")" "409" "POST ?lock returns 409 during pre_freeze"
   assert_contains "$(cat "$TMP_ROOT/g11_pf_block.json")" '"pre_proposal_frozen"' "409 reports pre_proposal_frozen"
 
@@ -1200,8 +1203,8 @@ run_blackbox_protocol_suite() {
   assert_contains "$(cat "$TMP_ROOT/g11_pr_block.json")" '"proposal_frozen"' "409 reports proposal_frozen"
 
   "$helper_bin" sign-test rotation make-veto --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --propose-json "$TMP_ROOT/g11_prop_req.json" --ts "$(date +%s)" > "$TMP_ROOT/g11_veto_req.json"
-  assert_eq "$(curl -s -o "$TMP_ROOT/g11_veto_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_veto_req.json" "${endpoint}?lock_freeze")" "200" "Guarantor veto succeeds during 72h timelock"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b1.json" "${endpoint}?lock")" "200" "POST ?lock unfreezes and succeeds after Guarantor veto"
+  assert_eq "$(curl -s -o "$TMP_ROOT/g11_veto_resp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_veto_req.json" "${endpoint}?lock_freeze")" "200" "Cosigner veto succeeds during 72h timelock"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_b1.json" "${endpoint}?lock")" "200" "POST ?lock unfreezes and succeeds after Cosigner veto"
 
   "$helper_bin" sign-test rotation make-propose --manifest-json "$TMP_ROOT/g11_manifest_${label}.json" --ts "$(($(date +%s) + 1))" > "$TMP_ROOT/g11_prop2_req.json"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$TMP_ROOT/g11_prop2_req.json" "${endpoint}?lock_freeze")" "200" "Fresh proposal after veto locks bucket again"
@@ -1261,7 +1264,7 @@ return [
     'max_total_storage_mb' => 64,
     'disable_rate_limit' => true,
     'channels' => ['card' => ['max_bytes' => 524288, 'ttl_days' => 0]],
-    'lock' => ['enabled' => true, 'max_retention_quarter' => 8159, 'max_inodes' => 50000, 'pow_base_bits' => 8, 'allow_pow_tickets' => false, 'ticket_pow_bits' => 16, 'proposal_timelock_secs' => 0],
+    'lock' => ['enabled' => true, 'max_retention_quarter' => 8159, 'max_inodes' => 50000, 'pow_base_bits' => 0, 'allow_pow_tickets' => false, 'ticket_pow_bits' => 16, 'proposal_timelock_secs' => 0],
 ];
 EOF
     done
@@ -1294,8 +1297,10 @@ EOF
     --s2-lock-pub "$lp2" --s2-admin-pub "$r_pk2" --s2-admin-sk "$r_sk2" --s2-url "$u2" \
     --quarter "$qtr" --anchor-tag "${label}-e2e" > "$r_dir/manifest.json"
   anchor_e2e="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp1" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant anchor_id)"
+  local root_e2e
+  root_e2e="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp1" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant root_slot_seq:0)"
 
-  printf '{"anchor_id":"%s","retain_until_quarter":%s,"pow_timestamp":null,"pow_nonce":null}' "$anchor_e2e" "$qtr" > "$r_dir/treq.json"
+  printf '{"anchor_id":"%s","retain_until_quarter":%s,"bound_root_slot":"%s","pow_timestamp":null,"pow_nonce":null}' "$anchor_e2e" "$qtr" "$root_e2e" > "$r_dir/treq.json"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-member --sk "$r_sk1" --method POST --channel lock_ticket --ts "$ts" --nonce "$nonce" --body-file "$r_dir/treq.json")"
   curl -sf -X POST -H "X-Drop-Pubkey: $r_pk1" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" -H 'Content-Type: application/json' --data-binary "@$r_dir/treq.json" "${u1}/sync.php?lock_ticket" > "$r_dir/tresp.json"
@@ -1340,7 +1345,7 @@ EOF
   r2_rel="$("$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk1" --quarter "$qtr" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant read_path_seq:0)"
   assert_eq "$(curl -sf "${u2}/humoco_sync_data/${r2_rel}" | wc -c | tr -d ' ')" "701" "Imported slot migrated onto S2 static read URL (701B)"
 
-  "$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk2" --quarter "$qtr" --ticket-json "$r_dir/tresp.json" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant seq:1 > "$r_dir/b1_s2.json"
+  "$helper_bin" sign-test make-lock-sample --lock-pub "$lp2" --admin-pub "$r_pk2" --quarter "$qtr" --ticket-json "$r_dir/tresp.json" --manifest-json "$r_dir/manifest.json" --anchor-tag "${label}-e2e" --variant child_of_seq:0 > "$r_dir/b1_s2.json"
 
   # 410 Gone across all lock & rotation endpoints while static reads stay 200 (SPEC.md §7.1)
   local rev_ts
@@ -1366,7 +1371,7 @@ EOF
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $r_pk2" -H "X-Drop-Timestamp: $((rev_ts + 1))" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$r_dir/s2_clear.json" "${u2}/sync.php?revoke")" "200" "PUT ?revoke clear restores S2 lock & rotation endpoints"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${u2}/sync.php?lock_freeze&anchor_id=${anchor_e2e}")" "200" "GET ?lock_freeze restored to 200 after clearing revocation"
 
-  assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/b1_s2.json" "${u2}/sync.php?lock")" '"status":"ok"' "Post-rotation spend seq:1 succeeds on new committee S2"
+  assert_contains "$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/b1_s2.json" "${u2}/sync.php?lock")" '"status":"ok"' "Post-rotation spend child_of_seq:0 succeeds on new committee S2"
 
   kill "$p1" "$p2" 2>/dev/null || true
   wait "$p1" "$p2" 2>/dev/null || true
@@ -2027,7 +2032,7 @@ return [
         'enabled' => true,
         'max_retention_quarter' => 8159,
         'max_inodes' => 50000,
-        'pow_base_bits' => 8,
+        'pow_base_bits' => 0,
         'allow_pow_tickets' => false,
         'ticket_pow_bits' => 16,
     ],

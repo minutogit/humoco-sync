@@ -17,9 +17,9 @@ use crate::db::{
     LOCK_OUTPUT_CLAIMS, LOCK_QUARTER_INDEX, LOCK_ROTATIONS, SERVER_META,
 };
 use crate::locks::{
-    bucket_entry_prefix, bucket_slot_key, file_index_key, load_lock_signing_key_read,
-    output_claim_key, quarter_index_key, read_used_inodes, remove_keys_with_prefix,
-    BucketFreezeState, LockBucketRecord, LOCK_USED_INODES_META,
+    bucket_entry_prefix, bucket_slot_key, file_index_key, is_quarter_retention_expired,
+    load_lock_signing_key_read, output_claim_key, quarter_index_key, read_used_inodes,
+    remove_keys_with_prefix, BucketFreezeState, LockBucketRecord, LOCK_USED_INODES_META,
 };
 
 pub(crate) fn effective_proposal_timelock_secs(
@@ -28,7 +28,7 @@ pub(crate) fn effective_proposal_timelock_secs(
     proposal: &MigrationProposal,
 ) -> u64 {
     if matches!(proposal.initiator, ProposalInitiator::Creator)
-        && active_manifest.authority.guarantor_mig_pubs.is_empty()
+        && active_manifest.authority.cosigner_mig_pubs.is_empty()
         && humoco_proto::is_pure_committee_growth(active_manifest, proposal)
     {
         0
@@ -257,6 +257,7 @@ fn build_signed_snapshot_export(
         write_seq: bucket.write_seq,
         bucket_head: bucket.bucket_head,
         state_hash,
+        bound_root_slot: bucket.bound_root_slot,
         permanent: params.permanent,
         proposal_hash: params.proposal_hash,
         frozen_at: params.frozen_at,
@@ -321,6 +322,9 @@ fn bootstrap_bucket_and_rotation_if_supplied(
     };
 
     if let (Some(mut b), Some(rot)) = (existing_bucket.clone(), existing_rot) {
+        if is_quarter_retention_expired(b.retain_until_quarter, now_secs) {
+            return Err(DbError::http(410, "retention_expired"));
+        }
         if let BucketFreezeState::PreProposal { expires_at, .. } = b.freeze_state {
             if now_secs >= expires_at {
                 b.freeze_state = BucketFreezeState::Active;
@@ -350,6 +354,9 @@ fn bootstrap_bucket_and_rotation_if_supplied(
             "Server lock_pub is not a member of active manifest",
         ));
     }
+    if is_quarter_retention_expired(manifest.retain_until_quarter, now_secs) {
+        return Err(DbError::http(410, "retention_expired"));
+    }
     if manifest.retain_until_quarter > cfg.lock.max_retention_quarter {
         return Err(DbError::http(
             422,
@@ -358,7 +365,12 @@ fn bootstrap_bucket_and_rotation_if_supplied(
     }
 
     let b = match existing_bucket {
-        Some(b) => b,
+        Some(b) => {
+            if is_quarter_retention_expired(b.retain_until_quarter, now_secs) {
+                return Err(DbError::http(410, "retention_expired"));
+            }
+            b
+        }
         None => {
             if buckets.len()? >= cfg.lock.max_buckets {
                 return Err(DbError::http(507, "Lock bucket budget exhausted"));
@@ -373,6 +385,8 @@ fn bootstrap_bucket_and_rotation_if_supplied(
                 creator_mig_pub: manifest.authority.creator_mig_pub,
                 write_seq: 0,
                 bucket_head: compute_bucket_init_head(&bucket, manifest.retain_until_quarter),
+                bound_root_slot: None,
+                entry_count: 0,
                 freeze_state: BucketFreezeState::Active,
             };
             let b_bytes = serde_json::to_vec(&nb)?;
@@ -447,6 +461,9 @@ impl SyncDb {
         let Some(ref b) = bucket_opt else {
             return Err(DbError::http(404, "Lock bucket not found on this server"));
         };
+        if is_quarter_retention_expired(b.retain_until_quarter, now_secs) {
+            return Err(DbError::http(410, "retention_expired"));
+        }
         let rev = rot_opt
             .as_ref()
             .map(|r| r.active_manifest.revision)
@@ -670,6 +687,9 @@ impl SyncDb {
                 current_manifest,
             } => {
                 let anchor_id = proposal.anchor_id;
+                if is_quarter_retention_expired(proposal.retain_until_quarter, now_secs) {
+                    return Err(DbError::http(410, "retention_expired"));
+                }
                 let anchor_hex = hex::encode(anchor_id);
                 let bucket_hex = hex::encode(derive_bucket(&anchor_id, &lock_pub));
                 let prop_hash = proposal.core_digest().map_err(|e| DbError::http(400, e))?;
@@ -748,7 +768,7 @@ impl SyncDb {
                     .verify_against_manifest(&anchor_id, &rot.active_manifest)
                     .map_err(|e| DbError::http(400, format!("Proposal validation failed: {e}")))?;
 
-                if let ProposalInitiator::Guarantor { .. } = proposal.initiator {
+                if let ProposalInitiator::Cosigner { .. } = proposal.initiator {
                     let threshold = rot
                         .last_creator_activity_secs
                         .saturating_add(cfg.lock.creator_inactivity_secs);
@@ -852,6 +872,9 @@ impl SyncDb {
                         Some(g) => serde_json::from_slice(g.value())?,
                         None => return Err(DbError::http(404, "Lock bucket not found")),
                     };
+                    if is_quarter_retention_expired(bucket.retain_until_quarter, now_secs) {
+                        return Err(DbError::http(410, "retention_expired"));
+                    }
 
                     if matches!(bucket.freeze_state, BucketFreezeState::EpochFrozen { .. }) {
                         return Err(DbError::http(409, "epoch_frozen"));
@@ -938,6 +961,9 @@ impl SyncDb {
                 400,
                 "Target server lock_pub is not in proposal.new_servers",
             ));
+        }
+        if is_quarter_retention_expired(req.proposal.retain_until_quarter, now_secs) {
+            return Err(DbError::http(410, "retention_expired"));
         }
         if req.proposal.retain_until_quarter > cfg.lock.max_retention_quarter {
             return Err(DbError::http(
@@ -1134,12 +1160,26 @@ impl SyncDb {
                 }
             }
 
-            for ((parent_slot, branch), child_slot) in &union.output_claims {
-                let claim_k = output_claim_key(&bucket_hex, &hex::encode(parent_slot), *branch);
+            for ((parent_entry_hash, branch), child_slot) in &union.output_claims {
+                let claim_k =
+                    output_claim_key(&bucket_hex, &hex::encode(parent_entry_hash), *branch);
                 claims_tbl.insert(claim_k.as_str(), child_slot.as_slice())?;
             }
 
             used_inodes = used_inodes.saturating_add(new_inodes);
+
+            let resolved_bound_root = match (
+                prev_bucket.as_ref().and_then(|b| b.bound_root_slot),
+                union.bound_root_slot,
+            ) {
+                (Some(prev_brs), Some(union_brs)) if prev_brs != union_brs => {
+                    return Err(DbError::http(
+                        409,
+                        "Imported bound_root_slot conflicts with existing bucket",
+                    ));
+                }
+                (prev_brs, union_brs) => union_brs.or(prev_brs),
+            };
 
             // Preserve PermanentProposal/SelfFrozen freeze state if this server is ALSO in OldCommittee
             // until Phase 3 (?lock_commit Finalize) switches epoch; pure new target starts Active.
@@ -1164,6 +1204,8 @@ impl SyncDb {
                 creator_mig_pub: req.active_manifest.authority.creator_mig_pub,
                 write_seq,
                 bucket_head,
+                bound_root_slot: resolved_bound_root,
+                entry_count: union.slots.len() as u64,
                 freeze_state,
             };
             buckets.insert(
@@ -1240,6 +1282,9 @@ impl SyncDb {
             } => {
                 if proposal.anchor_id != anchor_id {
                     return Err(DbError::http(400, "proposal.anchor_id mismatch"));
+                }
+                if is_quarter_retention_expired(proposal.retain_until_quarter, now_secs) {
+                    return Err(DbError::http(410, "retention_expired"));
                 }
                 let anchor_hex = hex::encode(anchor_id);
                 let prop_hash = proposal.core_digest().map_err(|e| DbError::http(400, e))?;
@@ -1351,6 +1396,9 @@ impl SyncDb {
                         "Finalize requires migrated manifest revision >= 2",
                     ));
                 }
+                if is_quarter_retention_expired(new_manifest.retain_until_quarter, now_secs) {
+                    return Err(DbError::http(410, "retention_expired"));
+                }
                 if new_manifest.retain_until_quarter > cfg.lock.max_retention_quarter {
                     return Err(DbError::http(
                         422,
@@ -1370,6 +1418,9 @@ impl SyncDb {
                     .core_digest()
                     .map_err(|e| DbError::http(400, e))?;
 
+                if is_quarter_retention_expired(new_manifest.retain_until_quarter, now_secs) {
+                    return Err(DbError::http(410, "retention_expired"));
+                }
                 let anchor_hex = hex::encode(anchor_id);
                 let bucket = derive_bucket(&anchor_id, &lock_pub);
                 let bucket_hex = hex::encode(bucket);
@@ -1479,6 +1530,8 @@ impl SyncDb {
                                 &bucket,
                                 new_manifest.retain_until_quarter,
                             ),
+                            bound_root_slot: None,
+                            entry_count: 0,
                             freeze_state: if in_new_committee {
                                 BucketFreezeState::Active
                             } else {

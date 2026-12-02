@@ -790,10 +790,10 @@ fn derive_sample_creator_sk(anchor_tag: Option<&str>) -> SigningKey {
     }
 }
 
-fn derive_sample_guarantor_sk(anchor_tag: Option<&str>) -> SigningKey {
+fn derive_sample_cosigner_sk(anchor_tag: Option<&str>) -> SigningKey {
     match anchor_tag {
         Some(tag) if !tag.is_empty() => {
-            let dig: [u8; 32] = Sha256::digest(format!("HUMOCO_TEST_GUARANTOR_V1:{tag}")).into();
+            let dig: [u8; 32] = Sha256::digest(format!("HUMOCO_TEST_COSIGNER_V1:{tag}")).into();
             SigningKey::from_bytes(&dig)
         }
         _ => SigningKey::from_bytes(&[94u8; 32]),
@@ -877,7 +877,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
             successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub,
-                guarantor_mig_pubs: Vec::new(),
+                cosigner_mig_pubs: Vec::new(),
             },
             migration_chain: Vec::new(),
             issued_at_ms: 1_794_916_800_000,
@@ -907,6 +907,14 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
     let seq_ds_tag =
         |idx: u32| -> [u8; 32] { Sha256::digest(format!("HUMOCO_SEQ_SLOT:{idx}")).into() };
     let slot0 = derive_slot(&anchor_id, &[0x11; 32]);
+    if let Some(idx_s) = variant.strip_prefix("root_slot_seq:") {
+        let Ok(idx) = idx_s.parse::<u32>() else {
+            eprintln!("Invalid root_slot_seq index");
+            return 1;
+        };
+        println!("{}", hex::encode(derive_slot(&anchor_id, &seq_ds_tag(idx))));
+        return 0;
+    }
     let chosen_slot = if let Some(idx_s) = variant.strip_prefix("read_path_seq:") {
         let Ok(idx) = idx_s.parse::<u32>() else {
             eprintln!("Invalid read_path_seq index");
@@ -979,28 +987,38 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
     let recv1_pub = recv1_sk.verifying_key().to_bytes();
     let recv1_hash = hash_pubkey_sha3(&recv1_pub);
 
-    let (target_slot, child0, single_only) = if let Some(idx_s) = variant.strip_prefix("race:") {
-        let Ok(idx) = idx_s.parse::<u32>() else {
-            eprintln!("Invalid race index");
-            return 1;
+    let (target_slot, child0, single_only, child_only) =
+        if let Some(idx_s) = variant.strip_prefix("race:") {
+            let Ok(idx) = idx_s.parse::<u32>() else {
+                eprintln!("Invalid race index");
+                return 1;
+            };
+            let mut c = [0xA0; 32];
+            c[..4].copy_from_slice(&idx.to_le_bytes());
+            (slot0, c, true, false)
+        } else if let Some(idx_s) = variant.strip_prefix("child_of_seq:") {
+            let Ok(idx) = idx_s.parse::<u32>() else {
+                eprintln!("Invalid child_of_seq index");
+                return 1;
+            };
+            let s = derive_slot(&anchor_id, &seq_ds_tag(idx));
+            let mut c = [0xB0; 32];
+            c[..4].copy_from_slice(&idx.to_le_bytes());
+            (s, c, false, true)
+        } else if let Some(idx_s) = variant.strip_prefix("seq:") {
+            let Ok(idx) = idx_s.parse::<u32>() else {
+                eprintln!("Invalid seq index");
+                return 1;
+            };
+            let s = derive_slot(&anchor_id, &seq_ds_tag(idx));
+            let mut c = [0xB0; 32];
+            c[..4].copy_from_slice(&idx.to_le_bytes());
+            (s, c, true, false)
+        } else if variant == "conflict" {
+            (slot0, [0x99; 32], true, false)
+        } else {
+            (slot0, [0x11; 32], false, false)
         };
-        let mut c = [0xA0; 32];
-        c[..4].copy_from_slice(&idx.to_le_bytes());
-        (slot0, c, true)
-    } else if let Some(idx_s) = variant.strip_prefix("seq:") {
-        let Ok(idx) = idx_s.parse::<u32>() else {
-            eprintln!("Invalid seq index");
-            return 1;
-        };
-        let s = derive_slot(&anchor_id, &seq_ds_tag(idx));
-        let mut c = [0xB0; 32];
-        c[..4].copy_from_slice(&idx.to_le_bytes());
-        (s, c, true)
-    } else if variant == "conflict" {
-        (slot0, [0x99; 32], true)
-    } else {
-        (slot0, [0x11; 32], false)
-    };
 
     let mut causal0 = CausalOutputProof {
         anchor_id,
@@ -1100,7 +1118,11 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
                 return 1;
             }
         };
-        vec![h0, h1]
+        if child_only {
+            vec![h1]
+        } else {
+            vec![h0, h1]
+        }
     };
 
     let req = serde_json::json!({
@@ -1150,7 +1172,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
             }
             let tag = anchor_tag.as_deref();
             let c_sk = derive_sample_creator_sk(tag);
-            let g_sk = derive_sample_guarantor_sk(tag);
+            let g_sk = derive_sample_cosigner_sk(tag);
             let locator_issued_at = 1_794_916_800u64;
             let s1_wu = format!("{}/sync.php", s1_url.trim_end_matches('/'));
             let s1_ru = format!("{}/humoco_sync_data", s1_url.trim_end_matches('/'));
@@ -1203,7 +1225,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 }],
                 authority: AnchorAuthority {
                     creator_mig_pub: c_sk.verifying_key().to_bytes(),
-                    guarantor_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
+                    cosigner_mig_pubs: vec![g_sk.verifying_key().to_bytes()],
                 },
                 migration_chain: Vec::new(),
                 issued_at_ms: 1_794_916_800_000,
@@ -1259,7 +1281,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 proposed_at: ts,
                 initiator: ProposalInitiator::Creator,
                 proposer_sig: None,
-                guarantor_cosigs: Vec::new(),
+                cosigner_cosigs: Vec::new(),
             };
             let dig = prop.core_digest().map_err(|e| e.to_string())?;
             prop.proposer_sig = Some(c_sk.sign(&dig).to_bytes());
@@ -1280,7 +1302,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 .get("anchor_tag")
                 .and_then(|t| t.as_str())
                 .filter(|s| !s.is_empty());
-            let g_sk = derive_sample_guarantor_sk(tag);
+            let g_sk = derive_sample_cosigner_sk(tag);
             let pv = read_json_value(&propose_json)?;
             let prop: MigrationProposal =
                 serde_json::from_value(pv["proposal"].clone()).map_err(|e| e.to_string())?;

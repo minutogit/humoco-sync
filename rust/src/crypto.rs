@@ -207,7 +207,9 @@ pub fn format_lock_delegate_signature_message(
     read_url: &str,
     issued_at: u64,
 ) -> String {
-    humoco_proto::format_lock_delegate_hex_message(admin_pub, lock_pub, write_url, read_url, issued_at)
+    humoco_proto::format_lock_delegate_hex_message(
+        admin_pub, lock_pub, write_url, read_url, issued_at,
+    )
 }
 
 pub fn format_lock_probe_signature_message(

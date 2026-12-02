@@ -4,8 +4,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use humoco_proto::{
     bucket_purge_after_secs, compute_bucket_init_head, compute_bucket_step_head, decode_hex_fixed,
     decode_quarter, derive_bucket, derive_slot_file_id, format_quarter, parse_quarter,
-    required_lock_pow_bits, AnchorManifest, GenesisTicket, LockEntry, LockPubKey, LockReceipt,
-    LockReceiptKind, LOCK_ENTRY_IDENTITY_LEN, LOCK_ENTRY_WIRE_LEN,
+    required_lock_pow_bits, AnchorManifest, GenesisTicket, LockCommittee, LockEntry, LockPubKey,
+    LockReceipt, LockReceiptKind, QuorumCertificate, LOCK_ENTRY_IDENTITY_LEN, LOCK_ENTRY_WIRE_LEN,
 };
 use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,8 @@ pub struct LockTicketRequest {
     pub retain_until_quarter: u16,
     pub pow_timestamp: Option<u64>,
     pub pow_nonce: Option<u64>,
+    #[serde(default, with = "humoco_proto::types::serde_hex_opt_32")]
+    pub bound_root_slot: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +100,8 @@ pub struct LockBatchRequest {
     pub manifest: Option<AnchorManifest>,
     pub genesis_ticket: Option<GenesisTicket>,
     pub known_head_receipt: Option<LockReceipt>,
+    #[serde(default)]
+    pub quorum_certificates: Vec<QuorumCertificate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +153,10 @@ pub struct LockBucketRecord {
     pub creator_mig_pub: [u8; 32],
     pub write_seq: u64,
     pub bucket_head: [u8; 32],
+    #[serde(default, with = "humoco_proto::types::serde_hex_opt_32")]
+    pub bound_root_slot: Option<[u8; 32]>,
+    #[serde(default)]
+    pub entry_count: u64,
     pub freeze_state: BucketFreezeState,
 }
 
@@ -181,11 +189,37 @@ enum LockBatchTxOutcome {
         parent_slot: String,
         output_branch: u8,
     },
+    BucketEntryLimitReached,
     Committed {
         retain_until_quarter: u16,
         pending_receipts: Vec<PendingReceipt>,
         conflict: Option<(usize, [u8; 32], PendingReceipt, String)>,
     },
+}
+
+pub(crate) fn is_quarter_retention_expired(retain_until_quarter: u16, now_secs: u64) -> bool {
+    bucket_purge_after_secs(retain_until_quarter)
+        .map(|purge_at| now_secs >= purge_at)
+        .unwrap_or(true)
+}
+
+fn has_valid_qc_for_entry(
+    entry: &LockEntry,
+    entry_hash: [u8; 32],
+    qcs: &[QuorumCertificate],
+    historical_committees: &[LockCommittee],
+    anchor_id: &[u8; 32],
+    retain_until_quarter: u16,
+) -> bool {
+    qcs.iter().any(|qc| {
+        qc.slot == entry.slot
+            && qc.child_lock == entry.child_lock
+            && qc.receipts.iter().all(|r| r.entry_hash == entry_hash)
+            && historical_committees.iter().any(|comm| {
+                qc.verify_with_anchor(comm, anchor_id, retain_until_quarter)
+                    .is_ok()
+            })
+    })
 }
 
 pub(crate) fn load_lock_signing_key_read(
@@ -562,6 +596,8 @@ impl SyncDb {
             "max_inodes": cfg.lock.max_inodes,
             "used_inodes": used_inodes,
             "inode_warning": inode_warning,
+            "max_entries_per_bucket": cfg.lock.max_entries_per_bucket,
+            "max_entries_per_bound_bucket": cfg.lock.max_entries_per_bound_bucket,
             "pow_base_bits": cfg.lock.pow_base_bits,
             "allow_pow_tickets": cfg.lock.allow_pow_tickets,
             "ticket_pow_bits": cfg.lock.ticket_pow_bits,
@@ -581,6 +617,12 @@ impl SyncDb {
         }
         if decode_quarter(req.retain_until_quarter).is_err() {
             return Err(DbError::http(400, "Invalid retain_until_quarter"));
+        }
+        if req.bound_root_slot == Some([0u8; 32]) {
+            return Err(DbError::http(400, "bound_root_slot must be non-zero"));
+        }
+        if is_quarter_retention_expired(req.retain_until_quarter, now_secs) {
+            return Err(DbError::http(410, "retention_expired"));
         }
         if req.retain_until_quarter > cfg.lock.max_retention_quarter {
             return Err(DbError::http(
@@ -716,6 +758,15 @@ impl SyncDb {
             let bucket_hex = hex::encode(bucket);
             let bucket_exists = if let Some(g) = buckets.get(bucket_hex.as_str())? {
                 let b: LockBucketRecord = serde_json::from_slice(g.value())?;
+                if is_quarter_retention_expired(b.retain_until_quarter, now_secs) {
+                    return Err(DbError::http(410, "retention_expired"));
+                }
+                if b.bound_root_slot != req.bound_root_slot {
+                    return Err(DbError::http(
+                        409,
+                        "bound_root_slot mismatch with existing bucket",
+                    ));
+                }
                 match b.freeze_state {
                     BucketFreezeState::SelfFrozen { .. } => {
                         return Err(DbError::http(409, "bucket_self_frozen"));
@@ -749,6 +800,7 @@ impl SyncDb {
                 retain_until_quarter: req.retain_until_quarter,
                 issued_at: now_secs,
                 lock_pub,
+                bound_root_slot: req.bound_root_slot,
                 sig: [0u8; 64],
             };
             ticket.sig = lock_sk.sign(&ticket.digest()).to_bytes();
@@ -840,6 +892,15 @@ impl SyncDb {
                     }),
                 ))
             }
+            LockBatchTxOutcome::BucketEntryLimitReached => {
+                drop(write_txn);
+                Ok((
+                    507,
+                    serde_json::json!({
+                        "error": "bucket_entry_limit_reached",
+                    }),
+                ))
+            }
             LockBatchTxOutcome::Committed {
                 retain_until_quarter,
                 pending_receipts,
@@ -911,7 +972,7 @@ impl SyncDb {
         let mut meta = write_txn.open_table(SERVER_META)?;
         let mut buckets = write_txn.open_table(LOCK_BUCKETS)?;
         let mut entries_tbl = write_txn.open_table(LOCK_ENTRIES)?;
-        let conflicts_tbl = write_txn.open_table(LOCK_CONFLICTS)?;
+        let mut conflicts_tbl = write_txn.open_table(LOCK_CONFLICTS)?;
         let mut claims_tbl = write_txn.open_table(LOCK_OUTPUT_CLAIMS)?;
         let mut file_idx = write_txn.open_table(LOCK_FILE_INDEX)?;
         let mut quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
@@ -923,8 +984,16 @@ impl SyncDb {
             None => None,
         };
 
-        // Step 1: Rollback Self-Freeze Check (SPEC §6.6.4 step 1)
+        // Step 1: Retention check BEFORE rollback tombstone + Rollback Self-Freeze Check (SPEC §6.6.4 step 1)
         if let Some(ref kr) = req.known_head_receipt {
+            if is_quarter_retention_expired(kr.retain_until_quarter, now_secs) {
+                return Ok(LockBatchTxOutcome::Frozen {
+                    status_code: 410,
+                    body: serde_json::json!({
+                        "error": "retention_expired",
+                    }),
+                });
+            }
             match existing_bucket {
                 None => {
                     let tomb = LockBucketRecord {
@@ -933,6 +1002,8 @@ impl SyncDb {
                         creator_mig_pub: [0u8; 32],
                         write_seq: kr.write_seq,
                         bucket_head: kr.bucket_head,
+                        bound_root_slot: None,
+                        entry_count: 0,
                         freeze_state: BucketFreezeState::SelfFrozen {
                             frozen_at: now_secs,
                             reason: "Rollback detected: client presented valid signed receipt for missing bucket".to_string(),
@@ -977,9 +1048,17 @@ impl SyncDb {
 
         let anchor_hex = hex::encode(req.anchor_id);
 
-        // Step 2: Frozen check (incl. pre-proposal TTL expiration & 409 epoch_frozen chain)
+        // Step 2: Retention expiry & Frozen check (incl. pre-proposal TTL expiration & 409 epoch_frozen chain)
         let mut bucket = match existing_bucket {
             Some(mut b) => {
+                if is_quarter_retention_expired(b.retain_until_quarter, now_secs) {
+                    return Ok(LockBatchTxOutcome::Frozen {
+                        status_code: 410,
+                        body: serde_json::json!({
+                            "error": "retention_expired",
+                        }),
+                    });
+                }
                 if let BucketFreezeState::PreProposal { expires_at, .. } = b.freeze_state {
                     if now_secs >= expires_at {
                         b.freeze_state = BucketFreezeState::Active;
@@ -1083,10 +1162,26 @@ impl SyncDb {
                 {
                     return Err(DbError::http(401, "Invalid or mismatched GenesisTicket"));
                 }
+                if is_quarter_retention_expired(manifest.retain_until_quarter, now_secs) {
+                    return Ok(LockBatchTxOutcome::Frozen {
+                        status_code: 410,
+                        body: serde_json::json!({
+                            "error": "retention_expired",
+                        }),
+                    });
+                }
                 if manifest.retain_until_quarter > cfg.lock.max_retention_quarter {
                     return Err(DbError::http(
                         422,
                         "Manifest retain_until_quarter exceeds server limit",
+                    ));
+                }
+                if !manifest.authority.cosigner_mig_pubs.is_empty()
+                    && ticket.bound_root_slot.is_none()
+                {
+                    return Err(DbError::http(
+                        422,
+                        "Cosigner-anchored bucket requires bound_root_slot GenesisTicket",
                     ));
                 }
 
@@ -1116,6 +1211,8 @@ impl SyncDb {
                         &req.bucket,
                         manifest.retain_until_quarter,
                     ),
+                    bound_root_slot: ticket.bound_root_slot,
+                    entry_count: 0,
                     freeze_state: BucketFreezeState::Active,
                 };
                 let b_bytes = serde_json::to_vec(&b)?;
@@ -1130,6 +1227,25 @@ impl SyncDb {
 
         let quarter_str = format_quarter(bucket.retain_until_quarter)
             .map_err(|e| DbError::Backend(e.to_string()))?;
+        let max_bucket_entries = if bucket.bound_root_slot.is_some() {
+            cfg.lock.max_entries_per_bound_bucket
+        } else {
+            cfg.lock.max_entries_per_bucket
+        };
+        let historical_committees: Vec<LockCommittee> = if req.quorum_certificates.is_empty() {
+            Vec::new()
+        } else if let Some(rot_g) = rotations_tbl.get(anchor_hex.as_str())? {
+            let rot: AnchorRotationRecord = serde_json::from_slice(rot_g.value())?;
+            rot.active_manifest
+                .verified_committees()
+                .map_err(|e| DbError::Backend(e.to_string()))?
+        } else if let Some(ref m) = req.manifest {
+            m.verify_anchor_id(&bucket.anchor_id)
+                .map_err(|e| DbError::http(400, e))?
+                .historical_committees
+        } else {
+            Vec::new()
+        };
         let mut used_inodes = read_used_inodes(&meta)?;
         let mut batch_accepted: HashMap<[u8; 32], LockEntry> =
             HashMap::with_capacity(parsed_entries.len());
@@ -1142,7 +1258,7 @@ impl SyncDb {
         for (idx, entry) in parsed_entries.iter().enumerate() {
             let slot_hex = hex::encode(entry.slot);
 
-            // Check PoW against configured baseline + entry depth
+            // Check PoW against configured flat baseline
             let req_bits = required_lock_pow_bits(cfg.lock.pow_base_bits, entry.depth);
             if !humoco_proto::verify_lock_pow(
                 &entry.slot,
@@ -1152,6 +1268,14 @@ impl SyncDb {
                 req_bits,
             ) {
                 return Err(DbError::http(422, "Insufficient lock entry proof-of-work"));
+            }
+
+            if entry.depth == 0 {
+                if let Some(allowed_root) = bucket.bound_root_slot {
+                    if entry.slot != allowed_root {
+                        return Err(DbError::http(403, "Bucket restricted to bound_root_slot"));
+                    }
+                }
             }
 
             // Load parent if depth >= 1 (batch prefix, LOCK_ENTRIES, or surviving LOCK_CONFLICTS)
@@ -1175,7 +1299,7 @@ impl SyncDb {
                 }
             };
 
-            if entry.depth == 0 {
+            let matched_parent_hash: Option<[u8; 32]> = if entry.depth == 0 {
                 entry
                     .verify_entry(
                         &bucket.anchor_id,
@@ -1184,8 +1308,9 @@ impl SyncDb {
                         None,
                     )
                     .map_err(|e| DbError::http(422, format!("Causal validation failed: {}", e)))?;
+                None
             } else {
-                let matched_ok = parent_candidates.iter().any(|p| {
+                let Some(matched_parent) = parent_candidates.iter().find(|p| {
                     entry
                         .verify_entry(
                             &bucket.anchor_id,
@@ -1194,20 +1319,24 @@ impl SyncDb {
                             Some(p),
                         )
                         .is_ok()
-                });
-                if !matched_ok {
+                }) else {
                     return Err(DbError::http(
                         422,
                         "Causal validation failed against parent",
                     ));
-                }
-            }
+                };
+                Some(
+                    matched_parent
+                        .entry_hash()
+                        .map_err(|e| DbError::Backend(e.to_string()))?,
+                )
+            };
 
-            // Check max-1-child-slot per (parent_slot, output_branch) for depth >= 1
+            // Check max-1-child-slot per (parent_entry_hash, output_branch) for depth >= 1
             let parent_slot_hex = hex::encode(entry.parent_slot);
-            if entry.depth >= 1 {
+            if let Some(parent_entry_hash) = matched_parent_hash {
                 if let Some(existing_slot) =
-                    batch_claims.get(&(entry.parent_slot, entry.output_branch))
+                    batch_claims.get(&(parent_entry_hash, entry.output_branch))
                 {
                     if *existing_slot != entry.slot {
                         return Ok(LockBatchTxOutcome::OutputBranchClaimed {
@@ -1216,8 +1345,11 @@ impl SyncDb {
                         });
                     }
                 } else {
-                    let claim_k =
-                        output_claim_key(bucket_hex, &parent_slot_hex, entry.output_branch);
+                    let claim_k = output_claim_key(
+                        bucket_hex,
+                        &hex::encode(parent_entry_hash),
+                        entry.output_branch,
+                    );
                     if let Some(g) = claims_tbl.get(claim_k.as_str())? {
                         if g.value().len() != 32 {
                             return Err(DbError::Backend(
@@ -1239,8 +1371,11 @@ impl SyncDb {
             let incoming_wire = entry.to_wire_bytes().map_err(|e| DbError::http(400, e))?;
             let incoming_entry_hash = entry.entry_hash().map_err(|e| DbError::http(400, e))?;
 
-            if let Some(cg) = conflicts_tbl.get(e_key.as_str())? {
-                let group = LockEntryStorageExt::decode_conflict_group(cg.value())?;
+            let existing_conflict = conflicts_tbl
+                .get(e_key.as_str())?
+                .map(|cg| cg.value().to_vec());
+            if let Some(cg_bytes) = existing_conflict {
+                let mut group = LockEntryStorageExt::decode_conflict_group(&cg_bytes)?;
                 let competing = group
                     .iter()
                     .find(|stored| {
@@ -1253,7 +1388,8 @@ impl SyncDb {
                             .unwrap_or(false)
                     })
                     .or_else(|| group.first())
-                    .ok_or_else(|| DbError::Backend("Empty LOCK_CONFLICTS entry".to_string()))?;
+                    .ok_or_else(|| DbError::Backend("Empty LOCK_CONFLICTS entry".to_string()))?
+                    .clone();
                 let stored_wire = competing
                     .to_wire_bytes()
                     .map_err(|e| DbError::Backend(e.to_string()))?;
@@ -1268,6 +1404,40 @@ impl SyncDb {
                     write_seq: bucket.write_seq,
                     bucket_head: bucket.bucket_head,
                 };
+                let incoming_has_qc = has_valid_qc_for_entry(
+                    entry,
+                    incoming_entry_hash,
+                    &req.quorum_certificates,
+                    &historical_committees,
+                    &bucket.anchor_id,
+                    bucket.retain_until_quarter,
+                );
+                if incoming_has_qc {
+                    let already_present = group.iter().any(|stored| {
+                        stored
+                            .to_wire_bytes()
+                            .map(|w| {
+                                w[..LOCK_ENTRY_IDENTITY_LEN]
+                                    == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !already_present {
+                        group.push(entry.clone());
+                        group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
+                        let encoded = LockEntryStorageExt::encode_conflict_group(&group)?;
+                        conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
+                    }
+                    if idx + 1 < parsed_entries.len() {
+                        pending_receipts.push(c_pending);
+                        if let Some(parent_entry_hash) = matched_parent_hash {
+                            batch_claims
+                                .insert((parent_entry_hash, entry.output_branch), entry.slot);
+                        }
+                        batch_accepted.insert(entry.slot, entry.clone());
+                        continue;
+                    }
+                }
                 conflict = Some((idx, entry.slot, c_pending, hex::encode(stored_wire)));
                 break;
             }
@@ -1275,10 +1445,16 @@ impl SyncDb {
             let existing_raw = entries_tbl.get(e_key.as_str())?.map(|g| g.value().to_vec());
             match existing_raw {
                 None => {
+                    if bucket.entry_count >= max_bucket_entries {
+                        return Ok(LockBatchTxOutcome::BucketEntryLimitReached);
+                    }
                     entries_tbl.insert(e_key.as_str(), incoming_wire.as_slice())?;
-                    if entry.depth >= 1 {
-                        let claim_k =
-                            output_claim_key(bucket_hex, &parent_slot_hex, entry.output_branch);
+                    if let Some(parent_entry_hash) = matched_parent_hash {
+                        let claim_k = output_claim_key(
+                            bucket_hex,
+                            &hex::encode(parent_entry_hash),
+                            entry.output_branch,
+                        );
                         claims_tbl.insert(claim_k.as_str(), entry.slot.as_slice())?;
                     }
                     let file_hex = hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
@@ -1286,6 +1462,7 @@ impl SyncDb {
                     file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
 
                     used_inodes = used_inodes.saturating_add(1);
+                    bucket.entry_count = bucket.entry_count.saturating_add(1);
                     bucket.write_seq = bucket.write_seq.saturating_add(1);
                     bucket.bucket_head = compute_bucket_step_head(
                         &bucket.bucket_head,
@@ -1302,8 +1479,8 @@ impl SyncDb {
                         write_seq: bucket.write_seq,
                         bucket_head: bucket.bucket_head,
                     });
-                    if entry.depth >= 1 {
-                        batch_claims.insert((entry.parent_slot, entry.output_branch), entry.slot);
+                    if let Some(parent_entry_hash) = matched_parent_hash {
+                        batch_claims.insert((parent_entry_hash, entry.output_branch), entry.slot);
                     }
                     batch_accepted.insert(entry.slot, entry.clone());
                 }
@@ -1327,15 +1504,14 @@ impl SyncDb {
                             write_seq: bucket.write_seq,
                             bucket_head: bucket.bucket_head,
                         });
-                        if stored_entry.depth >= 1 {
+                        if let Some(parent_entry_hash) = matched_parent_hash {
                             batch_claims.insert(
-                                (stored_entry.parent_slot, stored_entry.output_branch),
+                                (parent_entry_hash, stored_entry.output_branch),
                                 stored_entry.slot,
                             );
                         }
                         batch_accepted.insert(stored_entry.slot, stored_entry);
                     } else {
-                        // ConflictSeen! Keep prefix 0..idx, do NOT write idx or > idx.
                         let stored_entry = LockEntry::from_wire_bytes(&stored_bytes)
                             .map_err(|e| DbError::Backend(e.to_string()))?;
                         let stored_hash = stored_entry
@@ -1350,6 +1526,39 @@ impl SyncDb {
                             write_seq: bucket.write_seq,
                             bucket_head: bucket.bucket_head,
                         };
+                        let incoming_has_qc = has_valid_qc_for_entry(
+                            entry,
+                            incoming_entry_hash,
+                            &req.quorum_certificates,
+                            &historical_committees,
+                            &bucket.anchor_id,
+                            bucket.retain_until_quarter,
+                        );
+                        if incoming_has_qc {
+                            // Promote to LOCK_CONFLICTS preserving A and B without altering
+                            // write_seq/bucket_head and NEVER signing FirstWrite for B.
+                            entries_tbl.remove(e_key.as_str())?;
+                            let file_hex = hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
+                            let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                            file_idx.remove(f_key.as_str())?;
+
+                            let mut group = vec![stored_entry, entry.clone()];
+                            group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
+                            let encoded = LockEntryStorageExt::encode_conflict_group(&group)?;
+                            conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
+
+                            if idx + 1 < parsed_entries.len() {
+                                pending_receipts.push(c_pending);
+                                if let Some(parent_entry_hash) = matched_parent_hash {
+                                    batch_claims.insert(
+                                        (parent_entry_hash, entry.output_branch),
+                                        entry.slot,
+                                    );
+                                }
+                                batch_accepted.insert(entry.slot, entry.clone());
+                                continue;
+                            }
+                        }
                         conflict = Some((idx, entry.slot, c_pending, stored_hex));
                         break;
                     }
@@ -1551,6 +1760,7 @@ mod tests {
                         retain_until_quarter: quarter,
                         pow_timestamp: Some(extreme_ts),
                         pow_nonce: Some(0),
+                        bound_root_slot: None,
                     },
                     now,
                 )
@@ -1580,6 +1790,8 @@ mod tests {
                     creator_mig_pub: [0x22; 32],
                     write_seq: 1,
                     bucket_head: [0x33; 32],
+                    bound_root_slot: None,
+                    entry_count: 0,
                     freeze_state: BucketFreezeState::Active,
                 };
                 buckets
@@ -1645,6 +1857,7 @@ mod tests {
                     manifest: None,
                     genesis_ticket: None,
                     known_head_receipt: Some(kr),
+                    quorum_certificates: Vec::new(),
                 },
                 now,
             )
@@ -1727,6 +1940,7 @@ mod tests {
                     manifest: None,
                     genesis_ticket: None,
                     known_head_receipt: Some(kr),
+                    quorum_certificates: Vec::new(),
                 },
                 now,
             )

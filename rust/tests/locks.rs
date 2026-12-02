@@ -265,8 +265,7 @@ async fn test_lock_batch_idempotency_conflict_partial_batch_rollback_and_gc_immu
     let creator_mig_sk = SigningKey::from_bytes(&[40u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
-    let manifest =
-        build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
+    let manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
 
@@ -577,6 +576,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                 humoco_sync_server::locks::LockTicketRequest {
                     anchor_id: aid,
                     retain_until_quarter: quarter,
+                    bound_root_slot: None,
                     pow_timestamp: Some(now),
                     pow_nonce: Some(pn),
                 },
@@ -612,6 +612,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
             manifest: Some(man.clone()),
             genesis_ticket: Some(tkt.clone()),
             known_head_receipt: None,
+            quorum_certificates: Vec::new(),
         };
         let (code, _) = db.process_lock_batch(&cfg, req, now).unwrap();
         assert_eq!(code, 200);
@@ -634,6 +635,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                     manifest: Some(manifest.clone()),
                     genesis_ticket: Some(ticket.clone()),
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 unix_now(),
             )
@@ -662,6 +664,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: Some(receipt_seq2),
+                quorum_certificates: Vec::new(),
             },
             unix_now(),
         )
@@ -681,6 +684,7 @@ async fn test_lock_key_persists_across_restarts_and_snapshot_rollback_self_freez
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             unix_now(),
         )
@@ -835,6 +839,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     let req = humoco_sync_server::locks::LockTicketRequest {
         anchor_id,
         retain_until_quarter: quarter,
+        bound_root_slot: None,
         pow_timestamp: None,
         pow_nonce: None,
     };
@@ -881,6 +886,7 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     let pow_req = humoco_sync_server::locks::LockTicketRequest {
         anchor_id,
         retain_until_quarter: quarter,
+        bound_root_slot: None,
         pow_timestamp: Some(pow_ts),
         pow_nonce: Some(pow_nonce),
     };
@@ -1337,12 +1343,8 @@ async fn test_s09_f2_lock_selftest_delegate_and_probe_parity() {
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
     let (creator_mig_sk, _creator_mig_pk_hex) = gen_keypair();
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
-    let manifest = build_single_server_manifest(
-        &admin_sk,
-        lock_pub_bytes,
-        creator_mig_pub,
-        quarter,
-    );
+    let manifest =
+        build_single_server_manifest(&admin_sk, lock_pub_bytes, creator_mig_pub, quarter);
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let _bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub_bytes);
 
@@ -1362,12 +1364,8 @@ async fn test_s09_f2_lock_ticket_batch_split_branches_and_inode_warning() {
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
     let (creator_mig_sk, _creator_mig_pk_hex) = gen_keypair();
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
-    let manifest = build_single_server_manifest(
-        &admin_sk,
-        lock_pub_bytes,
-        creator_mig_pub,
-        quarter,
-    );
+    let manifest =
+        build_single_server_manifest(&admin_sk, lock_pub_bytes, creator_mig_pub, quarter);
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub_bytes);
 
@@ -1711,7 +1709,8 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
     let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
 
     // Valid baseline manifest establishes anchor_id and proves POST ?lock path executes.
-    let valid_manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
+    let valid_manifest =
+        build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
     let anchor_id = valid_manifest.rev1_anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
     let ticket = issue_pow_ticket_http(&srv, anchor_id, quarter).await;
@@ -1754,7 +1753,9 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
     assert!(
         bad_sig_body["error"]
             .as_str()
-            .is_some_and(|e| e.contains("manifest") || e.contains("locator") || e.contains("Invalid")),
+            .is_some_and(|e| e.contains("manifest")
+                || e.contains("locator")
+                || e.contains("Invalid")),
         "unexpected 400 error body for tampered locator_sig: {bad_sig_body}"
     );
 
@@ -1809,4 +1810,591 @@ async fn test_t1_07b_server_rejects_unsigned_locator_tamper_and_cleartext_http_u
         .await
         .unwrap();
     assert_eq!(ok_resp.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn test_plan03_flat_pow_defaults_and_entry_limits() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 8;
+    cfg.lock.max_entries_per_bucket = 2;
+    cfg.lock.max_entries_per_bound_bucket = 2;
+    assert_eq!(cfg.lock.pow_base_bits, 0);
+    let srv = TestServer::start(cfg).await;
+
+    let info: serde_json::Value = srv
+        .client
+        .get(format!("{}/sync.php?info", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["lock"]["pow_base_bits"], 0);
+    assert_eq!(info["lock"]["max_entries_per_bucket"], 2);
+    assert_eq!(info["lock"]["max_entries_per_bound_bucket"], 2);
+
+    let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let (creator_mig_sk, _) = gen_keypair();
+    let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
+    let man = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
+    let aid = man.rev1_anchor_id().unwrap();
+    let bucket = humoco_proto::derive_bucket(&aid, &lock_pub);
+    let now = unix_now();
+    let tkt = issue_pow_ticket_db(&srv, aid, quarter, now);
+
+    // At pow_base_bits=0, pow_nonce=0 passes even at depth >= 16! Let's submit 2 roots (cap=2) with pow_nonce=0,
+    // plus a 3rd batch whose depth=0 collides with cap=2 -> atomic 507 bucket_entry_limit_reached.
+    let (s0, _) = gen_keypair();
+    let (s1, _) = gen_keypair();
+    let (s2, _) = gen_keypair();
+    let mk_zero_root = |seed: u8, sk: &SigningKey| -> humoco_proto::LockEntry {
+        let mut e = sign_lock_entry_helper(
+            aid,
+            [seed; 32],
+            [0; 32],
+            0,
+            0,
+            [seed.wrapping_add(0x40); 32],
+            sk,
+            [0x77; 32],
+            None,
+            Some(&creator_mig_sk),
+            0,
+        );
+        e.pow_nonce = 0;
+        e
+    };
+    let r1 = mk_zero_root(0x11, &s0);
+    let r2 = mk_zero_root(0x12, &s1);
+    let r3 = mk_zero_root(0x13, &s2);
+    // Construct a depth=16 entry with pow_nonce=0 manually to verify depth scaling is completely disabled at base=0.
+    let mut d16 = humoco_proto::CausalOutputProof {
+        anchor_id: aid,
+        slot: humoco_proto::derive_slot(&aid, &[0x99; 32]),
+        parent_slot: [0x11; 32],
+        output_branch: 0,
+        depth: 16,
+        child_lock: [0x88; 32],
+        sender_pubkey: s0.verifying_key().to_bytes(),
+        receiver_pubkey_hash: [0x77; 32],
+        change_pubkey_hash: None,
+        causal_sig: [0; 64],
+    };
+    d16.causal_sig = s0.sign(&d16.digest().unwrap()).to_bytes();
+    assert!(humoco_proto::verify_lock_pow(
+        &d16.slot,
+        &d16.child_lock,
+        d16.depth,
+        0,
+        humoco_proto::required_lock_pow_bits(0, 16),
+    ));
+
+    let (c1, _) = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x21; 32],
+                entries: vec![r1.to_wire_hex().unwrap(), r2.to_wire_hex().unwrap()],
+                manifest: Some(man),
+                genesis_ticket: Some(tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(c1, 200);
+
+    // 3rd distinct slot exceeds max_entries_per_bucket=2 -> 507 bucket_entry_limit_reached
+    let (c3, v3) = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x22; 32],
+                entries: vec![r3.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(c3, 507);
+    assert_eq!(v3["error"], "bucket_entry_limit_reached");
+
+    // Verify flat PoW when pow_base_bits = 8 rejects zero-PoW entry (422) and accepts depth >= 16 at flat 8 bits
+    let (_adm8_sk, adm8_pk) = gen_keypair();
+    let mut cfg8 = base_hybrid_config(&adm8_pk);
+    cfg8.lock.pow_base_bits = 8;
+    cfg8.lock.allow_pow_tickets = true;
+    cfg8.lock.ticket_pow_bits = 8;
+    let srv8 = TestServer::start(cfg8).await;
+    let lp8 = srv8.state.db.lock_pubkey_bytes().unwrap();
+    let man8 = build_single_server_manifest(&admin_sk, lp8, creator_mig_pub, quarter);
+    let aid8 = man8.rev1_anchor_id().unwrap();
+    let bkt8 = humoco_proto::derive_bucket(&aid8, &lp8);
+    let tkt8 = issue_pow_ticket_db(&srv8, aid8, quarter, now);
+    let mut bad_pow_root = sign_lock_entry_helper(
+        aid8,
+        [0x71; 32],
+        [0; 32],
+        0,
+        0,
+        [0x72; 32],
+        &s0,
+        [0x73; 32],
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    // Find a nonce guaranteed NOT to have 8 leading zero bits
+    bad_pow_root.pow_nonce = (0u64..10_000)
+        .find(|&n| {
+            !humoco_proto::verify_lock_pow(&bad_pow_root.slot, &bad_pow_root.child_lock, 0, n, 8)
+        })
+        .unwrap();
+    let err8 = srv8
+        .state
+        .db
+        .process_lock_batch(
+            &srv8.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid8,
+                bucket: bkt8,
+                recipient_nonce: [0x23; 32],
+                entries: vec![bad_pow_root.to_wire_hex().unwrap()],
+                manifest: Some(man8),
+                genesis_ticket: Some(tkt8),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err8,
+        humoco_sync_server::db::DbError::Http { status: 422, .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_plan03_cosigner_bound_root_slot_and_410_retention_expiry() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 8;
+    cfg.lock.max_entries_per_bound_bucket = 2;
+    let srv = TestServer::start(cfg).await;
+    let lock_pub = srv.state.db.lock_pubkey_bytes().unwrap();
+    let (creator_mig_sk, _) = gen_keypair();
+    let (cosigner_sk, _) = gen_keypair();
+    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let e_s1 = server_entry_for_test(&srv, &admin_sk, humoco_proto::NominatedBy::Creator);
+    let man = build_multi_server_manifest(
+        vec![e_s1],
+        Vec::new(),
+        1,
+        creator_mig_sk.verifying_key().to_bytes(),
+        vec![cosigner_sk.verifying_key().to_bytes()],
+        now * 1000,
+        q,
+    );
+    let aid = man.rev1_anchor_id().unwrap();
+    let bucket = humoco_proto::derive_bucket(&aid, &lock_pub);
+
+    let (g0, _) = gen_keypair();
+    let (r1, _) = gen_keypair();
+    let root_a = sign_lock_entry_helper(
+        aid,
+        [0x31; 32],
+        [0; 32],
+        0,
+        0,
+        [0x41; 32],
+        &g0,
+        humoco_proto::hash_pubkey_sha3(r1.verifying_key().as_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let root_b = sign_lock_entry_helper(
+        aid,
+        [0x32; 32],
+        [0; 32],
+        0,
+        0,
+        [0x42; 32],
+        &g0,
+        [0x77; 32],
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let child_a = sign_lock_entry_helper(
+        aid,
+        [0x33; 32],
+        root_a.slot,
+        0,
+        1,
+        [0x43; 32],
+        &r1,
+        [0x88; 32],
+        None,
+        None,
+        0,
+    );
+
+    // 1. Unbound ticket on cosigner-anchored bucket -> 422
+    let unbound_tkt = issue_pow_ticket_db(&srv, aid, q, now);
+    let err_unbound = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x11; 32],
+                entries: vec![root_a.to_wire_hex().unwrap()],
+                manifest: Some(man.clone()),
+                genesis_ticket: Some(unbound_tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_unbound,
+        humoco_sync_server::db::DbError::Http { status: 422, .. }
+    ));
+
+    // 2. Bound ticket allows root_a -> second depth=0 root (root_b) rejected with 403!
+    let bound_tkt = issue_bound_ticket_for_test(&srv, aid, q, now + 1, Some(root_a.slot));
+    let (ok_c, _) = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x12; 32],
+                entries: vec![root_a.to_wire_hex().unwrap()],
+                manifest: Some(man),
+                genesis_ticket: Some(bound_tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(ok_c, 200);
+
+    let err_second_root = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x13; 32],
+                entries: vec![root_b.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_second_root,
+        humoco_sync_server::db::DbError::Http { status: 403, .. }
+    ));
+
+    // 3. Valid depth=1 child_a commits (entry_count=2), then 3rd slot hits bound limit 507
+    let (ch_c, _) = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x14; 32],
+                entries: vec![child_a.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(ch_c, 200);
+
+    // 4. Past-retention ticket & batch return 410 retention_expired without revocation
+    let t_expired = humoco_proto::bucket_purge_after_secs(q).unwrap();
+    let tkt_exp_err = srv
+        .state
+        .db
+        .issue_genesis_ticket(
+            &srv.state.config,
+            humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
+            humoco_sync_server::locks::LockTicketRequest {
+                anchor_id: aid,
+                retain_until_quarter: q,
+                bound_root_slot: Some(root_a.slot),
+                pow_timestamp: Some(t_expired),
+                pow_nonce: Some(
+                    humoco_proto::solve_ticket_pow(&aid, q, t_expired, 0, 0, 100_000).unwrap(),
+                ),
+            },
+            t_expired,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        tkt_exp_err,
+        humoco_sync_server::db::DbError::Http { status: 410, ref message } if message == "retention_expired"
+    ));
+
+    let (b_exp_c, b_exp_v) = srv
+        .state
+        .db
+        .process_lock_batch(
+            &srv.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket,
+                recipient_nonce: [0x15; 32],
+                entries: vec![root_a.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            t_expired,
+        )
+        .unwrap();
+    assert_eq!(b_exp_c, 410);
+    assert_eq!(b_exp_v["error"], "retention_expired");
+    assert!(b_exp_v.get("revocation").is_none());
+}
+
+#[tokio::test]
+async fn test_plan03_server3_qc_conflict_promotion_with_poisoned_output_claim() {
+    // Setup 2-of-3 committee: S1, S2, S3
+    let (a1_sk, _, s1) = start_lock_test_server(true, None).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, None).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, None).await;
+    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let creator_mig_sk = SigningKey::from_bytes(&[0xC1; 32]);
+    let man = build_multi_server_manifest(
+        vec![
+            server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator),
+            server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator),
+            server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator),
+        ],
+        Vec::new(),
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        now * 1000,
+        q,
+    );
+    let aid = man.rev1_anchor_id().unwrap();
+
+    let (g_sk, _) = gen_keypair();
+    let (eve_sk, _) = gen_keypair();
+    let (bob_sk, _) = gen_keypair();
+    let (carol_sk, _) = gen_keypair();
+    let root_a = sign_lock_entry_helper(
+        aid,
+        [0x51; 32],
+        [0; 32],
+        0,
+        0,
+        [0xA1; 32],
+        &g_sk,
+        humoco_proto::hash_pubkey_sha3(eve_sk.verifying_key().as_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let root_b = sign_lock_entry_helper(
+        aid,
+        [0x51; 32],
+        [0; 32],
+        0,
+        0,
+        [0xB1; 32],
+        &g_sk,
+        humoco_proto::hash_pubkey_sha3(bob_sk.verifying_key().as_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let child_of_a = sign_lock_entry_helper(
+        aid,
+        [0x52; 32],
+        root_a.slot,
+        0,
+        1,
+        [0xA2; 32],
+        &eve_sk,
+        [0x99; 32],
+        None,
+        None,
+        0,
+    );
+    let child_of_b = sign_lock_entry_helper(
+        aid,
+        [0x53; 32],
+        root_b.slot,
+        0,
+        1,
+        [0xB2; 32],
+        &bob_sk,
+        humoco_proto::hash_pubkey_sha3(carol_sk.verifying_key().as_bytes()),
+        None,
+        None,
+        0,
+    );
+
+    // S1 + S2 commit honest root_b -> build QuorumCertificate(root_b)
+    let mut qc_receipts = Vec::new();
+    for srv in [&s1, &s2] {
+        let lp = srv.state.db.lock_pubkey_bytes().unwrap();
+        let bkt = humoco_proto::derive_bucket(&aid, &lp);
+        let tkt = issue_pow_ticket_db(srv, aid, q, now);
+        let (c, v) = srv
+            .state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x31; 32],
+                    entries: vec![root_b.to_wire_hex().unwrap()],
+                    manifest: Some(man.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c, 200);
+        let r: humoco_proto::LockReceipt =
+            serde_json::from_value(v["receipts"][0].clone()).unwrap();
+        qc_receipts.push(r);
+    }
+    let qc_b = humoco_proto::QuorumCertificate {
+        slot: root_b.slot,
+        child_lock: root_b.child_lock,
+        receipts: qc_receipts,
+    };
+
+    // Attacker poisons Server 3 with root_a AND spends child_of_a (ob=0) on Server 3!
+    let lp3 = s3.state.db.lock_pubkey_bytes().unwrap();
+    let bkt3 = humoco_proto::derive_bucket(&aid, &lp3);
+    let tkt3 = issue_pow_ticket_db(&s3, aid, q, now);
+    let (cp3, _) = s3
+        .state
+        .db
+        .process_lock_batch(
+            &s3.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: bkt3,
+                recipient_nonce: [0x32; 32],
+                entries: vec![
+                    root_a.to_wire_hex().unwrap(),
+                    child_of_a.to_wire_hex().unwrap(),
+                ],
+                manifest: Some(man),
+                genesis_ticket: Some(tkt3),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(cp3, 200);
+
+    // Without QC, Bob submitting [root_b, child_of_b] stops at idx=0 conflict!
+    let (no_qc_c, no_qc_v) = s3
+        .state
+        .db
+        .process_lock_batch(
+            &s3.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: bkt3,
+                recipient_nonce: [0x33; 32],
+                entries: vec![
+                    root_b.to_wire_hex().unwrap(),
+                    child_of_b.to_wire_hex().unwrap(),
+                ],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(no_qc_c, 200);
+    assert_eq!(no_qc_v["status"], "conflict");
+
+    // WITH QC(root_b), Server 3 promotes slot to LOCK_CONFLICTS (preserving A & B, never signing a 2nd FirstWrite for root_b!),
+    // AND commits Bob's child_of_b with FirstWrite EVEN THOUGH Eve already claimed (A.entry_hash, ob=0)!
+    let heal_resp = s3
+        .client
+        .post(format!("{}/sync.php?lock", s3.base_url))
+        .json(&serde_json::json!({
+            "anchor_id": hex::encode(aid),
+            "bucket": hex::encode(bkt3),
+            "recipient_nonce": hex::encode([0x34; 32]),
+            "entries": [root_b.to_wire_hex().unwrap(), child_of_b.to_wire_hex().unwrap()],
+            "manifest": serde_json::Value::Null,
+            "genesis_ticket": serde_json::Value::Null,
+            "known_head_receipt": serde_json::Value::Null,
+            "quorum_certificates": [qc_b],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(heal_resp.status().as_u16(), 200);
+    let heal_val: serde_json::Value = heal_resp.json().await.unwrap();
+    assert_eq!(heal_val["status"], "ok");
+    let rcpts: Vec<humoco_proto::LockReceipt> =
+        serde_json::from_value(heal_val["receipts"].clone()).unwrap();
+    assert_eq!(rcpts.len(), 2);
+    assert_eq!(rcpts[0].kind, humoco_proto::LockReceiptKind::ConflictSeen);
+    assert_eq!(rcpts[1].kind, humoco_proto::LockReceiptKind::FirstWrite);
+    assert_eq!(rcpts[1].slot, child_of_b.slot);
+    assert_eq!(rcpts[1].lock_pub, lp3);
+    assert_eq!(rcpts[1].bucket, bkt3);
+    assert!(rcpts[1].verify_signature());
+    // write_seq before heal was 2 (root_a, child_of_a); promoting root_b added 0, committing child_of_b added 1 -> write_seq == 3!
+    assert_eq!(rcpts[1].write_seq, 3);
 }

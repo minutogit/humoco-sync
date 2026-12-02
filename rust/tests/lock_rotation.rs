@@ -376,7 +376,13 @@ async fn test_sync007_pre_freeze_ttl_1800_and_voted_proposal_uniqueness() {
     );
     let aid = man.rev1_anchor_id().unwrap();
     let bkt = humoco_proto::derive_bucket(&aid, &s1.state.db.lock_pubkey_bytes().unwrap());
-    let tkt = issue_pow_ticket_db(&s1, aid, quarter, t0);
+    let tkt = issue_bound_ticket_for_test(
+        &s1,
+        aid,
+        quarter,
+        t0,
+        Some(humoco_proto::derive_slot(&aid, &[0x21; 32])),
+    );
 
     let g_sk = SigningKey::from_bytes(&[82u8; 32]);
     let r1_sk = SigningKey::from_bytes(&[83u8; 32]);
@@ -410,6 +416,7 @@ async fn test_sync007_pre_freeze_ttl_1800_and_voted_proposal_uniqueness() {
                 manifest: Some(man.clone()),
                 genesis_ticket: Some(tkt),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0,
         )
@@ -445,6 +452,7 @@ async fn test_sync007_pre_freeze_ttl_1800_and_voted_proposal_uniqueness() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 1809,
         )
@@ -466,6 +474,7 @@ async fn test_sync007_pre_freeze_ttl_1800_and_voted_proposal_uniqueness() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 1810,
         )
@@ -590,8 +599,8 @@ async fn test_sync007_authority_veto_during_timelock_and_blacklisting() {
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
     let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
-    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Guarantor(0));
-    let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Guarantor(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Cosigner(0));
 
     let man = build_multi_server_manifest(
         vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
@@ -604,7 +613,13 @@ async fn test_sync007_authority_veto_during_timelock_and_blacklisting() {
     );
     let aid = man.rev1_anchor_id().unwrap();
     let bkt1 = humoco_proto::derive_bucket(&aid, &s1.state.db.lock_pubkey_bytes().unwrap());
-    let tkt1 = issue_pow_ticket_db(&s1, aid, quarter, t0);
+    let tkt1 = issue_bound_ticket_for_test(
+        &s1,
+        aid,
+        quarter,
+        t0,
+        Some(humoco_proto::derive_slot(&aid, &[0x31; 32])),
+    );
 
     let g_sk = SigningKey::from_bytes(&[93u8; 32]);
     let r_sk = SigningKey::from_bytes(&[94u8; 32]);
@@ -637,6 +652,7 @@ async fn test_sync007_authority_veto_during_timelock_and_blacklisting() {
                 manifest: Some(man.clone()),
                 genesis_ticket: Some(tkt1),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0,
         )
@@ -731,6 +747,7 @@ async fn test_sync007_authority_veto_during_timelock_and_blacklisting() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 210,
         )
@@ -775,7 +792,7 @@ async fn test_sync007_nomination_binding_rejects_malicious_guarantor_replacement
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
     let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
-    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Guarantor(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
     let mut e_s5_hijack = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Creator);
 
     let man = build_multi_server_manifest(
@@ -842,7 +859,7 @@ async fn test_sync007_nomination_binding_rejects_malicious_guarantor_replacement
     ));
 
     // When Guarantor(0) co-signs OR S5 is designated Guarantor(0) WITH guarantor cosig, Propose succeeds!
-    e_s5_hijack.nominated_by = humoco_proto::NominatedBy::Guarantor(0);
+    e_s5_hijack.nominated_by = humoco_proto::NominatedBy::Cosigner(0);
     let ok_prop = build_signed_proposal(
         aid,
         1,
@@ -884,7 +901,7 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     let t0 = 1_795_000_000u64;
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
-    let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Guarantor(0));
+    let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Cosigner(0));
     let man = build_multi_server_manifest(
         vec![e_s1.clone()],
         Vec::new(),
@@ -896,7 +913,13 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     );
     let aid = man.rev1_anchor_id().unwrap();
     let bkt1 = humoco_proto::derive_bucket(&aid, &s1.state.db.lock_pubkey_bytes().unwrap());
-    let tkt1 = issue_pow_ticket_db(&s1, aid, quarter, t0);
+    let tkt1 = issue_bound_ticket_for_test(
+        &s1,
+        aid,
+        quarter,
+        t0,
+        Some(humoco_proto::derive_slot(&aid, &[0x41; 32])),
+    );
 
     // Offline depth=0 spend at t0 + 1_000_000 MUST NOT bump last_creator_activity_secs!
     let g_sk = SigningKey::from_bytes(&[113u8; 32]);
@@ -925,6 +948,7 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
                 manifest: Some(man),
                 genesis_ticket: Some(tkt1),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 1_000_000,
         )
@@ -946,7 +970,7 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
         Vec::new(),
         quarter,
         t0 + 2_591_999,
-        humoco_proto::ProposalInitiator::Guarantor { guarantor_index: 0 },
+        humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
         Some(&g_mig_sk),
         Vec::new(),
     );
@@ -999,7 +1023,7 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
         Vec::new(),
         quarter,
         t0 + 2_592_000,
-        humoco_proto::ProposalInitiator::Guarantor { guarantor_index: 0 },
+        humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
         Some(&g_mig_sk),
         Vec::new(),
     );
@@ -1030,7 +1054,7 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
         Vec::new(),
         quarter,
         t_ok,
-        humoco_proto::ProposalInitiator::Guarantor { guarantor_index: 0 },
+        humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
         Some(&g_mig_sk),
         Vec::new(),
     );
@@ -1066,8 +1090,8 @@ async fn test_sync007_holder_standby_successor_rotation_without_authority_sig() 
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
     let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
-    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Guarantor(0));
-    let e_s5_g_succ = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Guarantor(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s5_g_succ = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Cosigner(0));
     let e_s6_c_succ = server_entry_for_test(&s6, &a6_sk, humoco_proto::NominatedBy::Creator);
 
     let man = build_multi_server_manifest(
@@ -1298,6 +1322,7 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
                         manifest: Some(man.clone()),
                         genesis_ticket: Some(tkt),
                         known_head_receipt: None,
+                        quorum_certificates: Vec::new(),
                     },
                     t0,
                 )
@@ -1322,6 +1347,7 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
                     manifest: Some(man.clone()),
                     genesis_ticket: Some(tkt3),
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t0,
             )
@@ -1500,6 +1526,7 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
                 manifest: Some(man.clone()),
                 genesis_ticket: Some(tkt1),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0,
         )
@@ -1519,6 +1546,7 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
                 manifest: Some(man.clone()),
                 genesis_ticket: Some(tkt3),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0,
         )
@@ -1656,6 +1684,7 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t_mature + 10,
         )
@@ -1857,6 +1886,7 @@ async fn test_sync007_creator_zero_timelock_when_no_guarantors() {
                 manifest: Some(man.clone()),
                 genesis_ticket: Some(tkt),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0,
         )
@@ -1992,6 +2022,7 @@ async fn test_k4_creator_non_growth_keeps_timelock_and_rejects_collapse_to_singl
                     manifest: Some(man.clone()),
                     genesis_ticket: Some(tkt),
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t0,
             )
@@ -2095,8 +2126,8 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
             humoco_proto::NominatedBy::Creator,
         );
         let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
-        let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Guarantor(0));
-        let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Guarantor(0));
+        let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+        let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Cosigner(0));
         let manifest = build_multi_server_manifest(
             vec![e_s1, e_s2, e_s3],
             vec![e_s4],
@@ -2117,6 +2148,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                 humoco_sync_server::locks::LockTicketRequest {
                     anchor_id,
                     retain_until_quarter: quarter,
+                    bound_root_slot: Some(humoco_proto::derive_slot(&anchor_id, &[0x61; 32])),
                     pow_timestamp: Some(t0),
                     pow_nonce: Some(pow_nonce),
                 },
@@ -2168,6 +2200,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                     manifest: Some(manifest.clone()),
                     genesis_ticket: Some(ticket1.clone()),
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t0,
             )
@@ -2188,6 +2221,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                     manifest: None,
                     genesis_ticket: None,
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t0 + 5,
             )
@@ -2226,6 +2260,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: Some(receipt_seq2),
+                quorum_certificates: Vec::new(),
             },
             t0 + 10,
         )
@@ -2299,6 +2334,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 35,
         )
@@ -2307,7 +2343,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
     assert_eq!(write_val["error"], "bucket_self_frozen");
 
     // 2. Propose + Import + SignCommit + Finalize keeping S1 in new_committee MUST keep S1 SelfFrozen!
-    let tkt2 = issue_pow_ticket_db(&s2, anchor_id, quarter, t0);
+    let tkt2 = issue_bound_ticket_for_test(&s2, anchor_id, quarter, t0, Some(e0.slot));
     let bkt2 = humoco_proto::derive_bucket(&anchor_id, &s2.state.db.lock_pubkey_bytes().unwrap());
     s2.state
         .db
@@ -2321,6 +2357,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                 manifest: Some(manifest.clone()),
                 genesis_ticket: Some(tkt2),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 10,
         )
@@ -2486,6 +2523,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t_mature + 5,
         )
@@ -2560,7 +2598,7 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
     );
 
     for srv in [&s1, &s2, &s3] {
-        let tkt = issue_pow_ticket_db(srv, aid, quarter, t0);
+        let tkt = issue_bound_ticket_for_test(srv, aid, quarter, t0, Some(e0.slot));
         let bkt = humoco_proto::derive_bucket(&aid, &srv.state.db.lock_pubkey_bytes().unwrap());
         srv.state
             .db
@@ -2574,6 +2612,7 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                     manifest: Some(man_rev1.clone()),
                     genesis_ticket: Some(tkt),
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t0,
             )
@@ -2705,6 +2744,7 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                     manifest: None,
                     genesis_ticket: None,
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t_fin12 + 5,
             )
@@ -2867,6 +2907,7 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t_fin23 + 1,
         )
@@ -2983,6 +3024,7 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t_fin23 + 6,
         )
@@ -3280,6 +3322,7 @@ async fn test_s02_import_and_finalize_enforce_max_buckets() {
                     manifest: Some(man1.clone()),
                     genesis_ticket: Some(tkt),
                     known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
                 },
                 t0,
             )
@@ -3674,6 +3717,7 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 manifest: Some(man_rev1.clone()),
                 genesis_ticket: Some(tkt1),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0,
         )
@@ -3692,6 +3736,7 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 1,
         )
@@ -3719,6 +3764,7 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 manifest: Some(man_rev1.clone()),
                 genesis_ticket: Some(tkt2),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t0 + 1,
         )
@@ -3854,6 +3900,7 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: Some(rev1_head_receipt),
+                quorum_certificates: Vec::new(),
             },
             t_mat + 5,
         )
@@ -3895,6 +3942,7 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             t_mat + 6,
         )
@@ -4016,6 +4064,7 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: Some(rev2_head_receipt),
+                quorum_certificates: Vec::new(),
             },
             t_mat23 + 5,
         )
@@ -4631,6 +4680,7 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
                 manifest: Some(cold2_man.clone()),
                 genesis_ticket: Some(cold2_tkt),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -4638,11 +4688,11 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
     let _cold2_rcpt: humoco_proto::LockReceipt =
         serde_json::from_value(cold2_ok["receipts"][0].clone()).unwrap();
     let past_q = humoco_proto::encode_quarter(2025, 1).unwrap();
+    let t_past_active = 1_740_000_000u64;
     let past_man = build_single_server_manifest(&admin_sk, cold2_pub, creator_mig_pub, past_q);
     let past_aid = past_man.rev1_anchor_id().unwrap();
-    let past_ahex = hex::encode(past_aid);
     let past_bkt = humoco_proto::derive_bucket(&past_aid, &cold2_pub);
-    let past_tkt = issue_pow_ticket_db(&cold2, past_aid, past_q, now);
+    let past_tkt = issue_pow_ticket_db(&cold2, past_aid, past_q, t_past_active);
     let past_e0 = sign_lock_entry_helper(
         past_aid,
         [0xA1; 32],
@@ -4669,8 +4719,9 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
                 manifest: Some(past_man.clone()),
                 genesis_ticket: Some(past_tkt),
                 known_head_receipt: None,
+                quorum_certificates: Vec::new(),
             },
-            now,
+            t_past_active,
         )
         .unwrap();
     let past_rcpt: humoco_proto::LockReceipt =
@@ -4678,15 +4729,9 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
     // GC removes past_aid (2025-Q1 purged at `now`), wiping bucket + rotation + anchor!
     let (purged_b, _) = cold2.state.db.run_lock_gc(now).unwrap();
     assert_eq!(purged_b, 1);
-    assert!(cold2
-        .state
-        .db
-        .get_static_anchor_manifest(&past_ahex)
-        .unwrap()
-        .is_none());
 
-    // Replay past_rcpt -> creates SelfFrozen tombstone without rotation/anchor metadata
-    let (rb_code, rb_val) = cold2
+    // PLAN-03: Replaying past_rcpt past retention returns 410 retention_expired (without revocation) and NO tombstone!
+    let (exp_code, exp_val) = cold2
         .state
         .db
         .process_lock_batch(
@@ -4699,6 +4744,82 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: Some(past_rcpt),
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(exp_code, 410);
+    assert_eq!(exp_val["error"], "retention_expired");
+    assert!(exp_val.get("revocation").is_none());
+
+    // Now test unexpired bucket wiped via future GC: replay known_head_receipt at `now` -> SelfFrozen tombstone!
+    let wipe_q = humoco_proto::encode_quarter(2027, 1).unwrap();
+    let wipe_man = build_single_server_manifest(&admin_sk, cold2_pub, creator_mig_pub, wipe_q);
+    let wipe_aid = wipe_man.rev1_anchor_id().unwrap();
+    let wipe_ahex = hex::encode(wipe_aid);
+    let wipe_bkt = humoco_proto::derive_bucket(&wipe_aid, &cold2_pub);
+    let wipe_tkt = issue_pow_ticket_db(&cold2, wipe_aid, wipe_q, now);
+    let wipe_e0 = sign_lock_entry_helper(
+        wipe_aid,
+        [0xB1; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0xB2; 32],
+        &g_sk,
+        [0xB3; 32],
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    let (_, wipe_ok) = cold2
+        .state
+        .db
+        .process_lock_batch(
+            &cold2.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: wipe_aid,
+                bucket: wipe_bkt,
+                recipient_nonce: [0xB4; 32],
+                entries: vec![wipe_e0.to_wire_hex().unwrap()],
+                manifest: Some(wipe_man.clone()),
+                genesis_ticket: Some(wipe_tkt),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    let wipe_rcpt: humoco_proto::LockReceipt =
+        serde_json::from_value(wipe_ok["receipts"][0].clone()).unwrap();
+    let (purged_w, _) = cold2
+        .state
+        .db
+        .run_lock_gc(humoco_proto::bucket_purge_after_secs(wipe_q).unwrap() + 1)
+        .unwrap();
+    assert_eq!(purged_w, 1);
+    assert!(cold2
+        .state
+        .db
+        .get_static_anchor_manifest(&wipe_ahex)
+        .unwrap()
+        .is_none());
+
+    let (rb_code, rb_val) = cold2
+        .state
+        .db
+        .process_lock_batch(
+            &cold2.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: wipe_aid,
+                bucket: wipe_bkt,
+                recipient_nonce: [0xB5; 32],
+                entries: vec![wipe_e0.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: Some(wipe_rcpt),
+                quorum_certificates: Vec::new(),
             },
             now,
         )
@@ -4712,8 +4833,8 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
         .post(format!("{}/sync.php?lock_freeze", cold2.base_url))
         .json(&serde_json::json!({
             "action": "pre_freeze",
-            "anchor_id": past_ahex,
-            "current_manifest": past_man,
+            "anchor_id": wipe_ahex,
+            "current_manifest": wipe_man,
         }))
         .send()
         .await
@@ -4722,12 +4843,12 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
     assert!(cold2
         .state
         .db
-        .get_static_anchor_manifest(&past_ahex)
+        .get_static_anchor_manifest(&wipe_ahex)
         .unwrap()
         .is_none());
     let static_404 = cold2
         .client
-        .get(format!("{}/anchors/{}.bin", cold2.base_url, past_ahex))
+        .get(format!("{}/anchors/{}.bin", cold2.base_url, wipe_ahex))
         .send()
         .await
         .unwrap();
@@ -4878,4 +4999,246 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
         .await
         .unwrap();
     assert_eq!(r_fin_map.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn test_plan03_rotation_rejects_threshold_drop_without_cosigner_and_preserves_bound_root() {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
+
+    let creator_mig_sk = SigningKey::from_bytes(&[0xE1; 32]);
+    let cosigner_sk = SigningKey::from_bytes(&[0xE2; 32]);
+    let q = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let t0 = unix_now();
+
+    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
+
+    let man = build_multi_server_manifest(
+        vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
+        Vec::new(),
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        vec![cosigner_sk.verifying_key().to_bytes()],
+        t0 * 1000,
+        q,
+    );
+    let aid = man.rev1_anchor_id().unwrap();
+    let (g_sk, _) = gen_keypair();
+    let root_e0 = sign_lock_entry_helper(
+        aid,
+        [0xE5; 32],
+        [0; 32],
+        0,
+        0,
+        [0xE6; 32],
+        &g_sk,
+        [0x77; 32],
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let second_root = sign_lock_entry_helper(
+        aid,
+        [0xE7; 32],
+        [0; 32],
+        0,
+        0,
+        [0xE8; 32],
+        &g_sk,
+        [0x77; 32],
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+
+    for srv in [&s1, &s2, &s3] {
+        let lp = srv.state.db.lock_pubkey_bytes().unwrap();
+        let bkt = humoco_proto::derive_bucket(&aid, &lp);
+        let tkt = issue_bound_ticket_for_test(srv, aid, q, t0, Some(root_e0.slot));
+        let (c, _) = srv
+            .state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x11; 32],
+                    entries: vec![root_e0.to_wire_hex().unwrap()],
+                    manifest: Some(man.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(c, 200);
+    }
+
+    // 1. Threshold drop (2 -> 1) without cosigner consent MUST be rejected with 400
+    let drop_prop = build_signed_proposal(
+        aid,
+        1,
+        1,
+        vec![e_s3.clone()],
+        Vec::new(),
+        q,
+        t0 + 5,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let drop_err = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: drop_prop,
+                current_manifest: None,
+            },
+            t0 + 5,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        drop_err,
+        humoco_sync_server::db::DbError::Http { status: 400, .. }
+    ));
+
+    // 2. Valid rotation adding S4 preserves bound_root_slot on S4 after ?lock_import + ?lock_commit
+    let good_prop = build_signed_proposal(
+        aid,
+        1,
+        3,
+        vec![e_s1.clone(), e_s2.clone(), e_s3.clone(), e_s4.clone()],
+        Vec::new(),
+        q,
+        t0 + 10,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner_sk, 0)],
+    );
+    let mut snaps = Vec::new();
+    for srv in [&s1, &s2, &s3] {
+        let (_, fv) = srv
+            .state
+            .db
+            .process_lock_freeze(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: good_prop.clone(),
+                    current_manifest: None,
+                },
+                t0 + 10,
+            )
+            .unwrap();
+        let snap: humoco_proto::SnapshotExport =
+            serde_json::from_value(fv["snapshot_export"].clone()).unwrap();
+        assert_eq!(snap.snapshot.bound_root_slot, Some(root_e0.slot));
+        snaps.push(snap);
+    }
+
+    let mut acks = Vec::new();
+    let mut ish = [0u8; 32];
+    for srv in [&s1, &s2, &s3, &s4] {
+        let (_, iv) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: man.clone(),
+                    proposal: good_prop.clone(),
+                    snapshots: snaps.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                t0 + 10,
+            )
+            .unwrap();
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(iv["import_ack"].clone()).unwrap();
+        ish = ack.imported_state_hash;
+        acks.push(ack);
+    }
+
+    let mut cs = Vec::new();
+    for srv in [&s1, &s2] {
+        let (_, sv) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: good_prop.clone(),
+                    imported_state_hash: ish,
+                    import_acks: acks.clone(),
+                },
+                t0 + 10,
+            )
+            .unwrap();
+        cs.push(
+            serde_json::from_value::<humoco_proto::CommitteeSignature>(
+                sv["committee_signature"].clone(),
+            )
+            .unwrap(),
+        );
+    }
+    let cert = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: Some(Box::new(man.clone())),
+        proposal: good_prop,
+        imported_state_hash: ish,
+        import_acks: acks,
+        commit_sigs: cs,
+    };
+    let (man2, _) = cert.verify_step(&aid, &man).unwrap();
+    for srv in [&s1, &s2, &s3, &s4] {
+        let (fc, _) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                    anchor_id: aid,
+                    new_manifest: man2.clone(),
+                },
+                t0 + 10,
+            )
+            .unwrap();
+        assert_eq!(fc, 200);
+    }
+
+    // S4 (brand new server!) MUST reject a 2nd depth=0 root with 403 because bound_root_slot migrated!
+    let lp4 = s4.state.db.lock_pubkey_bytes().unwrap();
+    let bkt4 = humoco_proto::derive_bucket(&aid, &lp4);
+    let err4 = s4
+        .state
+        .db
+        .process_lock_batch(
+            &s4.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: bkt4,
+                recipient_nonce: [0x19; 32],
+                entries: vec![second_root.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            t0 + 15,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err4,
+        humoco_sync_server::db::DbError::Http { status: 403, .. }
+    ));
 }

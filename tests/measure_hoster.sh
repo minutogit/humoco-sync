@@ -175,7 +175,7 @@ return [
         'enabled' => true,
         'max_retention_quarter' => 8159,
         'max_inodes' => 50000,
-        'pow_base_bits' => 8,
+        'pow_base_bits' => 0,
         'allow_pow_tickets' => false,
         'ticket_pow_bits' => 16,
     ],
@@ -235,7 +235,7 @@ COLD_MS="$(awk -v t="${COLD_LINE#*$'\t'}" 'BEGIN { printf "%.1f", t * 1000.0 }')
 
 INFO_JSON="$(cat "$TMP_ROOT/info.json")"
 READ_URL="$(json_str "$INFO_JSON" "read_url")"
-POW_BITS="$(json_num "$INFO_JSON" "pow_base_bits")"; POW_BITS="${POW_BITS:-8}"
+POW_BITS="$(json_num "$INFO_JSON" "pow_base_bits")"; POW_BITS="${POW_BITS:-0}"
 MAX_INODES="$(json_num "$INFO_JSON" "max_inodes")"; MAX_INODES="${MAX_INODES:-0}"
 USED_INODES_BEFORE="$(json_num "$INFO_JSON" "used_inodes")"; USED_INODES_BEFORE="${USED_INODES_BEFORE:-0}"
 DROP_PUB="$(json_str "$INFO_JSON" "drop_pub")"

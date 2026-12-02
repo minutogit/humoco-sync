@@ -1058,8 +1058,7 @@ async fn test_s04_static_lock_304_etag_members_capacity_and_fast_fail() {
     let creator_mig_sk = SigningKey::from_bytes(&[55u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 2).unwrap();
-    let manifest =
-        build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
+    let manifest = build_single_server_manifest(&admin_sk, lock_pub, creator_mig_pub, quarter);
     let anchor_id = manifest.rev1_anchor_id().unwrap();
     let bucket = humoco_proto::derive_bucket(&anchor_id, &lock_pub);
 

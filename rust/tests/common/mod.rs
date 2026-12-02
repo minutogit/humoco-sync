@@ -214,7 +214,7 @@ pub fn build_single_server_manifest(
         successors: Vec::new(),
         authority: humoco_proto::AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs: Vec::new(),
+            cosigner_mig_pubs: Vec::new(),
         },
         migration_chain: Vec::new(),
         issued_at_ms: 1_794_916_800_000,
@@ -228,9 +228,20 @@ pub async fn fetch_ticket_signed(
     anchor_id: [u8; 32],
     retain_until_quarter: u16,
 ) -> (u16, serde_json::Value) {
+    fetch_bound_ticket_signed(srv, caller_sk, anchor_id, retain_until_quarter, None).await
+}
+
+pub async fn fetch_bound_ticket_signed(
+    srv: &TestServer,
+    caller_sk: &SigningKey,
+    anchor_id: [u8; 32],
+    retain_until_quarter: u16,
+    bound_root_slot: Option<[u8; 32]>,
+) -> (u16, serde_json::Value) {
     let body = serde_json::to_vec(&serde_json::json!({
         "anchor_id": hex::encode(anchor_id),
         "retain_until_quarter": retain_until_quarter,
+        "bound_root_slot": bound_root_slot.map(hex::encode),
         "pow_timestamp": serde_json::Value::Null,
         "pow_nonce": serde_json::Value::Null,
     }))
@@ -276,7 +287,7 @@ pub fn build_multi_server_manifest(
     successors: Vec<humoco_proto::ServerEntry>,
     threshold: u8,
     creator_mig_pub: [u8; 32],
-    guarantor_mig_pubs: Vec<[u8; 32]>,
+    cosigner_mig_pubs: Vec<[u8; 32]>,
     issued_at_ms: u64,
     retain_until_quarter: u16,
 ) -> humoco_proto::AnchorManifest {
@@ -287,7 +298,7 @@ pub fn build_multi_server_manifest(
         successors,
         authority: humoco_proto::AnchorAuthority {
             creator_mig_pub,
-            guarantor_mig_pubs,
+            cosigner_mig_pubs,
         },
         migration_chain: Vec::new(),
         issued_at_ms,
@@ -319,15 +330,15 @@ pub fn build_signed_proposal(
         proposed_at,
         initiator,
         proposer_sig: None,
-        guarantor_cosigs: Vec::new(),
+        cosigner_cosigs: Vec::new(),
     };
     let digest = prop.core_digest().unwrap();
     if let Some(sk) = signer_sk {
         prop.proposer_sig = Some(sk.sign(&digest).to_bytes());
     }
     for (g_sk, g_idx) in cosigs {
-        prop.guarantor_cosigs.push(humoco_proto::GuarantorCosig {
-            guarantor_index: g_idx,
+        prop.cosigner_cosigs.push(humoco_proto::CosignerCosig {
+            cosigner_index: g_idx,
             sig: g_sk.sign(&digest).to_bytes(),
         });
     }
@@ -379,6 +390,16 @@ pub fn issue_pow_ticket_db(
     quarter: u16,
     now: u64,
 ) -> humoco_proto::GenesisTicket {
+    issue_bound_ticket_for_test(srv, anchor_id, quarter, now, None)
+}
+
+pub fn issue_bound_ticket_for_test(
+    srv: &TestServer,
+    anchor_id: [u8; 32],
+    quarter: u16,
+    now: u64,
+    bound_root_slot: Option<[u8; 32]>,
+) -> humoco_proto::GenesisTicket {
     let nonce = humoco_proto::solve_ticket_pow(&anchor_id, quarter, now, 8, 0, 200_000).unwrap();
     srv.state
         .db
@@ -388,6 +409,7 @@ pub fn issue_pow_ticket_db(
             humoco_sync_server::locks::LockTicketRequest {
                 anchor_id,
                 retain_until_quarter: quarter,
+                bound_root_slot,
                 pow_timestamp: Some(now),
                 pow_nonce: Some(nonce),
             },
