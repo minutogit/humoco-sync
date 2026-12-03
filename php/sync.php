@@ -21,7 +21,7 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.1.5');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.1.6');
 
 // Load configuration
 $configFile = __DIR__ . '/config.php';

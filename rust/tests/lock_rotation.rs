@@ -2345,6 +2345,376 @@ async fn test_option_x_unanimous_cosigner_zero_timelock_commits_immediately() {
 }
 
 #[tokio::test]
+async fn test_sign_commit_rejects_forged_cosigner_cosigs_when_voted_proposal_has_72h_timelock() {
+    let (_man, aid, quarter, t0, creator_mig_sk, cosigner_mig_sk, _e_s1, e_s2, e_s3, s1, _s2, _s3) =
+        setup_option_x_fixture().await;
+    let t1 = t0 + 100;
+    let partial_prop = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e_s3.clone(), e_s2.clone()],
+        Vec::new(),
+        quarter,
+        t1,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let (pc, pv) = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: partial_prop,
+                current_manifest: None,
+            },
+            t1,
+        )
+        .unwrap();
+    assert_eq!(pc, 200);
+    assert!(pv["effective_at"].as_u64().unwrap() >= t1 + 259_100);
+
+    // Even if a SignCommit request attaches cosigner_cosigs (valid or forged) to bypass the stored
+    // 72h timelock, SignCommit MUST evaluate effective_proposal_timelock_secs against `vp.proposal`.
+    let mut forged_full_prop = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e_s3, e_s2],
+        Vec::new(),
+        quarter,
+        t1,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner_mig_sk, 0)],
+    );
+    forged_full_prop.cosigner_cosigs[0].sig = [0xAA; 64];
+
+    let err = s1
+        .state
+        .db
+        .process_lock_commit(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                anchor_id: aid,
+                proposal: forged_full_prop,
+                imported_state_hash: [0u8; 32],
+                import_acks: Vec::new(),
+            },
+            t1 + 10,
+        )
+        .unwrap_err();
+    match err {
+        humoco_sync_server::db::DbError::Http { status, message } => {
+            assert_eq!(status, 409);
+            assert!(
+                message.contains("72h timelock"),
+                "unexpected 409 message: {message}"
+            );
+        }
+        other => panic!("expected 409 timelock error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_lock_import_rejects_invalid_proposal_with_400_during_72h_window() {
+    let (man, aid, quarter, t0, creator_mig_sk, cosigner_mig_sk, _e_s1, e_s2, e_s3, _s1, _s2, s3) =
+        setup_option_x_fixture().await;
+    let t1 = t0 + 100;
+    let mut bad_prop = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e_s3, e_s2],
+        Vec::new(),
+        quarter,
+        t1,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner_mig_sk, 0)],
+    );
+    bad_prop.proposer_sig = Some([0xEE; 64]);
+
+    let err = s3
+        .state
+        .db
+        .process_lock_import(
+            &s3.state.config,
+            humoco_sync_server::lock_rotation::LockImportRequest {
+                anchor_id: aid,
+                active_manifest: man,
+                proposal: bad_prop,
+                snapshots: Vec::new(),
+                quorum_certificates: Vec::new(),
+            },
+            t1 + 5,
+        )
+        .unwrap_err();
+    match err {
+        humoco_sync_server::db::DbError::Http { status, message } => {
+            assert_eq!(status, 400);
+            assert!(
+                message.contains("Proposal verification failed"),
+                "unexpected 400 message: {message}"
+            );
+        }
+        other => panic!("expected 400 proposal verification failure, got {other:?}"),
+    }
+}
+
+async fn setup_two_cosigner_option_x_fixture() -> (
+    humoco_proto::AnchorManifest,
+    [u8; 32],
+    u16,
+    u64,
+    SigningKey,
+    SigningKey,
+    SigningKey,
+    humoco_proto::ServerEntry,
+    humoco_proto::ServerEntry,
+    TestServer,
+    TestServer,
+    TestServer,
+) {
+    let (a1_sk, _, s1) = start_lock_test_server(true, None).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, None).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, None).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[121u8; 32]);
+    let cosigner0_sk = SigningKey::from_bytes(&[122u8; 32]);
+    let cosigner1_sk = SigningKey::from_bytes(&[123u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let t0 = 1_795_000_000u64;
+    let _e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
+    let man = build_multi_server_manifest(
+        vec![_e_s1, e_s2.clone()],
+        vec![e_s3.clone()],
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        vec![
+            cosigner0_sk.verifying_key().to_bytes(),
+            cosigner1_sk.verifying_key().to_bytes(),
+        ],
+        t0 * 1_000,
+        quarter,
+    );
+    let aid = man.rev1_anchor_id().unwrap();
+    let root_slot = humoco_proto::derive_slot(&aid, &[0x56; 32]);
+    let g_sk = SigningKey::from_bytes(&[124u8; 32]);
+    let r1_sk = SigningKey::from_bytes(&[125u8; 32]);
+    let e0 = sign_lock_entry_helper(
+        aid,
+        [0x56; 32],
+        [0u8; 32],
+        0,
+        0,
+        [0x66; 32],
+        &g_sk,
+        humoco_proto::hash_pubkey_sha3(&r1_sk.verifying_key().to_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    for srv in [&s1, &s2] {
+        let tkt = issue_bound_ticket_for_test(srv, aid, quarter, t0, Some(root_slot));
+        let bkt = humoco_proto::derive_bucket(&aid, &srv.state.db.lock_pubkey_bytes().unwrap());
+        assert_eq!(
+            srv.state
+                .db
+                .process_lock_batch(
+                    &srv.state.config,
+                    humoco_sync_server::locks::LockBatchRequest {
+                        anchor_id: aid,
+                        bucket: bkt,
+                        recipient_nonce: [0x16; 32],
+                        entries: vec![e0.to_wire_hex().unwrap()],
+                        manifest: Some(man.clone()),
+                        genesis_ticket: Some(tkt),
+                        known_head_receipt: None,
+                        quorum_certificates: Vec::new(),
+                    },
+                    t0,
+                )
+                .unwrap()
+                .0,
+            200
+        );
+    }
+    (
+        man,
+        aid,
+        quarter,
+        t0,
+        creator_mig_sk,
+        cosigner0_sk,
+        cosigner1_sk,
+        e_s2,
+        e_s3,
+        s1,
+        s2,
+        s3,
+    )
+}
+
+#[tokio::test]
+async fn test_option_x_two_cosigners_requires_unanimous_both_cosigners() {
+    let (man, aid, quarter, t0, creator_mig_sk, cosigner0_sk, cosigner1_sk, e_s2, e_s3, s1, s2, s3) =
+        setup_two_cosigner_option_x_fixture().await;
+
+    // 1-of-2 cosigners -> MUST keep full 72h timelock
+    let t1 = t0 + 100;
+    let one_of_two = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e_s3.clone(), e_s2.clone()],
+        Vec::new(),
+        quarter,
+        t1,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner0_sk, 0)],
+    );
+    let (pc1, pv1) = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: one_of_two.clone(),
+                current_manifest: None,
+            },
+            t1,
+        )
+        .unwrap();
+    assert_eq!(pc1, 200);
+    assert!(pv1["effective_at"].as_u64().unwrap() >= t1 + 259_100);
+    let snap1: humoco_proto::SnapshotExport =
+        serde_json::from_value(pv1["snapshot_export"].clone()).unwrap();
+    let imp_err = s3
+        .state
+        .db
+        .process_lock_import(
+            &s3.state.config,
+            humoco_sync_server::lock_rotation::LockImportRequest {
+                anchor_id: aid,
+                active_manifest: man.clone(),
+                proposal: one_of_two.clone(),
+                snapshots: vec![snap1],
+                quorum_certificates: Vec::new(),
+            },
+            t1 + 1,
+        )
+        .unwrap_err();
+    match imp_err {
+        humoco_sync_server::db::DbError::Http { status, .. } => assert_eq!(status, 409),
+        other => panic!("expected 409 for 1-of-2 cosigner import, got {other:?}"),
+    }
+
+    // Veto the partial proposal so a unanimous 2-of-2 replacement can be proposed cleanly
+    let prop_hash1 = one_of_two.core_digest().unwrap();
+    let mut veto = humoco_proto::MigrationVeto {
+        anchor_id: aid,
+        from_rev: 1,
+        proposal_hash: prop_hash1,
+        vetoer_pub: cosigner1_sk.verifying_key().to_bytes(),
+        vetoed_at: t1 + 2,
+        sig: [0; 64],
+    };
+    veto.sig = cosigner1_sk.sign(&veto.digest()).to_bytes();
+    assert_eq!(
+        s1.state
+            .db
+            .process_lock_freeze(
+                &s1.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Veto { veto },
+                t1 + 2,
+            )
+            .unwrap()
+            .0,
+        200
+    );
+
+    // 2-of-2 unanimous cosigners -> 0s timelock, imports and commits immediately
+    let t2 = t0 + 110;
+    let two_of_two = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e_s3, e_s2],
+        Vec::new(),
+        quarter,
+        t2,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner0_sk, 0), (&cosigner1_sk, 1)],
+    );
+    let mut snaps2 = Vec::new();
+    for srv in [&s1, &s2] {
+        let (pc2, pv2) = srv
+            .state
+            .db
+            .process_lock_freeze(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: two_of_two.clone(),
+                    current_manifest: None,
+                },
+                t2,
+            )
+            .unwrap();
+        assert_eq!(pc2, 200);
+        assert_eq!(pv2["effective_at"].as_u64().unwrap(), t2);
+        snaps2.push(
+            serde_json::from_value::<humoco_proto::SnapshotExport>(pv2["snapshot_export"].clone())
+                .unwrap(),
+        );
+    }
+    let mut acks2 = Vec::new();
+    let mut imp_hash2 = [0u8; 32];
+    for srv in [&s3, &s2] {
+        let (ic2, iv2) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: man.clone(),
+                    proposal: two_of_two.clone(),
+                    snapshots: snaps2.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                t2,
+            )
+            .unwrap();
+        assert_eq!(ic2, 200);
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(iv2["import_ack"].clone()).unwrap();
+        imp_hash2 = ack.imported_state_hash;
+        acks2.push(ack);
+    }
+    let (sc2, _) = s1
+        .state
+        .db
+        .process_lock_commit(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                anchor_id: aid,
+                proposal: two_of_two,
+                imported_state_hash: imp_hash2,
+                import_acks: acks2,
+            },
+            t2,
+        )
+        .unwrap();
+    assert_eq!(sc2, 200);
+}
+
+#[tokio::test]
 async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
     let dir = TempDir::new().unwrap();
     let db1_path = dir.path().join("s1.redb");

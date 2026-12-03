@@ -986,6 +986,9 @@ impl SyncDb {
                 "Proposal retain_until_quarter exceeds server max_retention_quarter",
             ));
         }
+        req.proposal
+            .verify_against_manifest(&req.anchor_id, &req.active_manifest)
+            .map_err(|e| DbError::http(400, format!("Proposal verification failed: {e}")))?;
         let timelock_secs =
             effective_proposal_timelock_secs(cfg, &req.active_manifest, &req.proposal);
         if now_secs < req.proposal.proposed_at.saturating_add(timelock_secs) {
@@ -1345,7 +1348,7 @@ impl SyncDb {
                     ));
                 }
                 let timelock_secs =
-                    effective_proposal_timelock_secs(cfg, &rot.active_manifest, &proposal);
+                    effective_proposal_timelock_secs(cfg, &rot.active_manifest, &vp.proposal);
                 if timelock_secs > 0 && now_secs < vp.effective_at {
                     return Err(DbError::http(
                         409,

@@ -2581,7 +2581,9 @@ W1_OUT="$(php -r '
     [$c, ] = $req("PUT", "$u1/sync.php?$q", $body, ["Content-Type: application/json", "X-Drop-Pubkey: $pk1", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $s"]);
     return $c;
   };
-  // WS-5 checks across all 9 HTTP JSON endpoints + positive baseline null revoke
+  // WS-5 checks across all 9 HTTP JSON endpoints + non-400 baselines
+  [, $st1] = $req("GET", "$u1/sync.php?lock_selftest");
+  $lp1 = $st1["lock_pub"];
   $dupTicket = $req("POST", "$u1/sync.php?lock_ticket", "{\"anchor_id\":\"aa\",\"\\u0061nchor_id\":\"bb\"}", ["Content-Type: application/json"])[0];
   $dupLock = $req("POST", "$u1/sync.php?lock", "{\"probe\":true,\"probe\":false}", ["Content-Type: application/json"])[0];
   $dupFreeze = $req("POST", "$u1/sync.php?lock_freeze", "{\"action\":\"fetch_snapshot\",\"action\":\"pre_freeze\"}", ["Content-Type: application/json"])[0];
@@ -2591,6 +2593,12 @@ W1_OUT="$(php -r '
   $dupMem = $adminPut("members&channel=post", "PUT_MEMBERS\npost", "{\"pubkeys\":[],\"pubkeys\":[]}");
   $dupAdmCfg = $adminPut("admin_config", "PUT_ADMIN_CONFIG\n", "{\"max_total_storage_mb\":10,\"max_members\":1,\"max_members\":2,\"max_user_storage_mb\":10}");
   $dupRevoke = $adminPut("revoke", "PUT_REVOKE", "{\"notice\":{\"drop_pub\":\"aa\",\"drop_pub\":\"bb\"}}");
+  $baseTicket = $req("POST", "$u1/sync.php?lock_ticket", json_encode(["anchor_id" => str_repeat("11", 32), "retain_until_quarter" => 8143, "bound_root_slot" => null, "pow_timestamp" => 1, "pow_nonce" => 0]), ["Content-Type: application/json"])[0];
+  $baseLock = $req("POST", "$u1/sync.php?lock", json_encode(["probe" => true, "client_nonce" => str_repeat("11", 32)]), ["Content-Type: application/json"])[0];
+  $baseFreeze = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "fetch_snapshot", "anchor_id" => str_repeat("11", 32)]), ["Content-Type: application/json"])[0];
+  $baseDel = $adminPut("lock_delegate", "PUT_LOCK_DELEGATE", json_encode(["admin_pub" => $pk1, "lock_pub" => $lp1, "write_url" => "https://a/s", "read_url" => "https://a/r", "issued_at" => 1, "sig" => str_repeat("00", 64)]));
+  $baseMem = $adminPut("members&channel=post", "PUT_MEMBERS\npost", "{\"pubkeys\":[]}");
+  $baseAdmCfg = $adminPut("admin_config", "PUT_ADMIN_CONFIG\n", "{\"max_total_storage_mb\":10,\"max_members\":1,\"max_user_storage_mb\":10}");
   $okNullRevoke = $adminPut("revoke", "PUT_REVOKE", "null");
 
   // WS-2b (Option X): Co-signer manifest unanimous 0s replacement vs partial 72h 409
@@ -2622,7 +2630,17 @@ W1_OUT="$(php -r '
     return ["anchor_id" => $aid, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 2, "new_servers" => [$s1, $s2], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $ts, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($dig, $cSk)), "cosigner_cosigs" => $unanimous ? [["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $gSk))]] : []];
   };
   $pPartial = $mkProp($now - 10, false);
+  $expM = ["revision" => 1, "threshold" => 1, "servers" => [$s1], "successors" => [], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => $now * 1000, "retain_until_quarter" => 8080];
+  $expAid = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x01\x01" . $encSrv($s1) . pack("v", 0) . hex2bin($cHex) . "\x00" . pack("P", $now * 1000) . pack("v", 8080), true));
+  $expDig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($expAid) . pack("P", 1) . pack("P", 2) . "\x01\x01" . $encSrv($s1) . pack("v", 0) . pack("v", 8080) . pack("P", $now - 10) . "\x00", true);
+  $expProp = ["anchor_id" => $expAid, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 1, "new_servers" => [$s1], "new_successors" => [], "retain_until_quarter" => 8080, "proposed_at" => $now - 10, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($expDig, $cSk)), "cosigner_cosigs" => []];
+  $baseImport = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $expAid, "active_manifest" => $expM, "proposal" => $expProp, "snapshots" => [], "quorum_certificates" => []]), ["Content-Type: application/json"])[0];
+  $baseCommit = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $expAid, "proposal" => $expProp, "imported_state_hash" => str_repeat("22", 32), "import_acks" => []]), ["Content-Type: application/json"])[0];
+
   [, $fp1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pPartial]), ["Content-Type: application/json"]);
+  $forgedFull = $pPartial;
+  $forgedFull["cosigner_cosigs"] = [["cosigner_index" => 0, "sig" => str_repeat("aa", 64)]];
+  [$forgedCommit409, ] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid, "proposal" => $forgedFull, "imported_state_hash" => str_repeat("22", 32), "import_acks" => []]), ["Content-Type: application/json"]);
   [$partImp409, ] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid, "active_manifest" => $m, "proposal" => $pPartial, "snapshots" => [$fp1["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
   $vDig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aid) . pack("P", 1) . hex2bin($fp1["proposal_hash"]) . hex2bin($gHex) . pack("P", $now + 1), true);
   $veto = ["anchor_id" => $aid, "from_rev" => 1, "proposal_hash" => $fp1["proposal_hash"], "vetoer_pub" => $gHex, "vetoed_at" => $now + 1, "sig" => bin2hex(sodium_crypto_sign_detached($vDig, $gSk))];
@@ -2632,24 +2650,67 @@ W1_OUT="$(php -r '
   [, $fu1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pUnan]), ["Content-Type: application/json"]);
   [, $fu2] = $req("POST", "$u2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pUnan]), ["Content-Type: application/json"]);
   [$unanImp1C, ] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid, "active_manifest" => $m, "proposal" => $pUnan, "snapshots" => [$fu1["snapshot_export"], $fu2["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+
+  // 2-cosigner Option X parity: 1-of-2 keeps 72h (409), 2-of-2 commits immediately (0s / 200)
+  [$g2Sk, , $g2Hex] = $kp("W1OPT_G2");
+  $aid2 = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x02\x02" . $encSrv($s1) . $encSrv($s2) . pack("v", 0) . hex2bin($cHex) . "\x02" . hex2bin($gHex) . hex2bin($g2Hex) . pack("P", $now * 1000) . pack("v", $q), true));
+  $m2 = ["revision" => 1, "threshold" => 2, "servers" => [$s1, $s2], "successors" => [], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => [$gHex, $g2Hex]], "migration_chain" => [], "issued_at_ms" => $now * 1000, "retain_until_quarter" => $q];
+  $sl2 = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . hex2bin($aid2) . str_repeat("\x32", 32), true);
+  $cd2 = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . hex2bin($aid2) . $sl2 . str_repeat("\0", 32) . "\x00" . pack("V", 0) . str_repeat("\x42", 32) . $r0Pk . str_repeat("\x52", 32) . "\x00" . str_repeat("\0", 32), true);
+  $rs2 = sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . hex2bin($aid2) . $sl2 . $r0Pk, true), $cSk);
+  $e20Hex = bin2hex("HMLK\x01" . $sl2 . str_repeat("\0", 32) . "\x00" . pack("V", 0) . str_repeat("\x42", 32) . $r0Pk . str_repeat("\x52", 32) . "\x00" . str_repeat("\0", 32) . sodium_crypto_sign_detached($cd2, $r0Sk) . "\x01" . $rs2 . str_repeat("\x55", 361) . pack("P", 0));
+  foreach ([[$u1, $sk1, $pk1, $s1], [$u2, $sk2, $pk2, $s2]] as [$u, $sk, $pk, $se]) {
+    $tb = json_encode(["anchor_id" => $aid2, "retain_until_quarter" => $q, "bound_root_slot" => bin2hex($sl2), "pow_timestamp" => null, "pow_nonce" => null]);
+    $ts = time(); $n = bin2hex(random_bytes(16));
+    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($sk) . hex2bin($pk)));
+    [, $tkt] = $req("POST", "$u/sync.php?lock_ticket", $tb, ["Content-Type: application/json", "X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $tsig"]);
+    $b = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid2) . hex2bin($se["lock_pub"]));
+    $req("POST", "$u/sync.php?lock", json_encode(["anchor_id" => $aid2, "bucket" => $b, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e20Hex], "manifest" => $m2, "genesis_ticket" => $tkt["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  }
+  $mkProp2 = static function (int $ts, int $cosigs) use ($aid2, $s1, $s2, $q, $cSk, $gSk, $g2Sk, $encSrv): array {
+    $dig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aid2) . pack("P", 1) . pack("P", 2) . chr(2) . chr(2) . $encSrv($s1) . $encSrv($s2) . pack("v", 0) . pack("v", $q) . pack("P", $ts) . "\x00", true);
+    $cs = [];
+    if ($cosigs >= 1) $cs[] = ["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $gSk))];
+    if ($cosigs >= 2) $cs[] = ["cosigner_index" => 1, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $g2Sk))];
+    return ["anchor_id" => $aid2, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 2, "new_servers" => [$s1, $s2], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $ts, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($dig, $cSk)), "cosigner_cosigs" => $cs];
+  };
+  $p1of2 = $mkProp2($now - 6, 1);
+  [, $f1of2] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $p1of2]), ["Content-Type: application/json"]);
+  [$imp1of2, ] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid2, "active_manifest" => $m2, "proposal" => $p1of2, "snapshots" => [$f1of2["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $v2Dig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aid2) . pack("P", 1) . hex2bin($f1of2["proposal_hash"]) . hex2bin($g2Hex) . pack("P", $now + 1), true);
+  $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aid2, "from_rev" => 1, "proposal_hash" => $f1of2["proposal_hash"], "vetoer_pub" => $g2Hex, "vetoed_at" => $now + 1, "sig" => bin2hex(sodium_crypto_sign_detached($v2Dig, $g2Sk))]]), ["Content-Type: application/json"]);
+  $p2of2 = $mkProp2($now - 3, 2);
+  [, $f2of2_1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $p2of2]), ["Content-Type: application/json"]);
+  [, $f2of2_2] = $req("POST", "$u2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $p2of2]), ["Content-Type: application/json"]);
+  [$imp2of2, ] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid2, "active_manifest" => $m2, "proposal" => $p2of2, "snapshots" => [$f2of2_1["snapshot_export"], $f2of2_2["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
   echo json_encode([
     "dup" => [$dupTicket, $dupLock, $dupFreeze, $dupImport, $dupCommit, $dupDel, $dupMem, $dupAdmCfg, $dupRevoke],
-    "ok_null" => $okNullRevoke,
+    "base" => [$baseTicket, $baseLock, $baseFreeze, $baseImport, $baseCommit, $baseDel, $baseMem, $baseAdmCfg, $okNullRevoke],
+    "forged_commit_409" => $forgedCommit409,
     "part_409" => $partImp409,
     "part_72h" => (($fp1["effective_at"] ?? 0) - $now) >= 259100,
     "veto_200" => $vetoCode,
     "unan_eff" => abs(($fu1["effective_at"] ?? 0) - $now) <= 30,
     "unan_200" => $unanImp1C,
+    "one_of_two_409" => $imp1of2,
+    "one_of_two_72h" => (($f1of2["effective_at"] ?? 0) - $now) >= 259100,
+    "two_of_two_eff" => abs(($f2of2_1["effective_at"] ?? 0) - $now) <= 30,
+    "two_of_two_200" => $imp2of2,
   ]);
 ' "$W1_PORT1" "$W1_S1_SK" "$W1_S1_PK" "$W1_PORT2" "$W1_S2_SK" "$W1_S2_PK")"
 kill "$W1_PID1" "$W1_PID2" 2>/dev/null || true
 assert_contains "$W1_OUT" '"dup":[400,400,400,400,400,400,400,400,400]' "WS-5 PHP: all 9 JSON endpoints reject duplicate keys (400)"
-assert_contains "$W1_OUT" '"ok_null":200' "WS-5 PHP: PUT ?revoke with null clears cleanly (200)"
+assert_contains "$W1_OUT" '"base":[401,200,404,410,410,401,200,200,200]' "WS-5 PHP: all 9 JSON endpoints pass non-400 post-parse baselines"
+assert_contains "$W1_OUT" '"forged_commit_409":409' "WS-2b PHP: sign_commit rejects forged cosigner_cosigs against 72h voted proposal (409)"
 assert_contains "$W1_OUT" '"part_409":409' "WS-2b PHP: partial cosig keeps 72h timelock (409)"
 assert_contains "$W1_OUT" '"part_72h":true' "WS-2b PHP: partial cosig sets >=72h effective_at"
 assert_contains "$W1_OUT" '"veto_200":200' "WS-2b PHP: cosigner veto succeeds during 72h timelock (200)"
 assert_contains "$W1_OUT" '"unan_eff":true' "WS-2b PHP: unanimous cosigs set 0s effective_at"
 assert_contains "$W1_OUT" '"unan_200":200' "WS-2b PHP: unanimous cosigs import immediately at 0s (200)"
+assert_contains "$W1_OUT" '"one_of_two_409":409' "WS-2b PHP: 1-of-2 cosigners keeps 72h timelock (409)"
+assert_contains "$W1_OUT" '"one_of_two_72h":true' "WS-2b PHP: 1-of-2 cosigners sets >=72h effective_at"
+assert_contains "$W1_OUT" '"two_of_two_eff":true' "WS-2b PHP: 2-of-2 cosigners sets 0s effective_at"
+assert_contains "$W1_OUT" '"two_of_two_200":200' "WS-2b PHP: 2-of-2 cosigners imports immediately at 0s (200)"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

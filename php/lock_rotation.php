@@ -808,7 +808,7 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
         if (!in_array($keys['pkHex'], $oldC['members'], true)) lock_fail(400, 'Server is not in previous committee');
         $vp = $r['voted_proposals_by_rev'][(string)$prop['from_rev']] ?? null;
         if ($vp === null || $vp['proposal_hash'] !== $pHashHex) lock_fail(409, 'Proposal does not match voted_proposal[rev]');
-        $timelockSecs = lock_effective_timelock_secs($cfg, $am, $prop);
+        $timelockSecs = lock_effective_timelock_secs($cfg, $am, $vp['proposal']);
         if ($timelockSecs > 0 && $now < (int)$vp['effective_at']) lock_fail(409, 'Proposal 72h timelock has not elapsed yet');
         $newC = lock_validate_committee($prop['new_servers'], (int)$prop['new_threshold']);
         if ($newC === null || !lock_verify_import_acks($acks, $newC, $a32, $pHash32, (int)$prop['to_rev'], $ish32, (int)$prop['retain_until_quarter'])) lock_fail(401, 'Invalid ImportAck');

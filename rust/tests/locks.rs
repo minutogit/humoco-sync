@@ -2962,14 +2962,14 @@ async fn test_parse_json_strict_rejects_duplicate_keys_and_trailing_garbage() {
     let cfg = base_hybrid_config(&admin_pk);
     let srv = TestServer::start(cfg).await;
 
-    let send_admin_put = |query: &'static str, body: &'static [u8]| {
+    let send_admin_put = |query: &'static str, body: Vec<u8>| {
         let srv = &srv;
         let admin_sk = &admin_sk;
         let admin_pk = &admin_pk;
         async move {
             let ts = unix_now() as i64;
             let nonce = random_hex(16);
-            let body_hash = sha256_hex(body);
+            let body_hash = sha256_hex(&body);
             let msg = match query {
                 "members&channel=post" => {
                     format_admin_put_members_message("post", ts, &nonce, &body_hash)
@@ -2994,104 +2994,191 @@ async fn test_parse_json_strict_rejects_duplicate_keys_and_trailing_garbage() {
                 .header("X-Drop-Timestamp", ts.to_string())
                 .header("X-Drop-Nonce", &nonce)
                 .header("X-Drop-Signature", sig)
-                .body(body.to_vec())
+                .body(body)
                 .send()
                 .await
                 .unwrap()
         }
     };
 
-    // 1. Positive baseline: PUT ?revoke with `null` still clears cleanly (200)
-    let ok_revoke = send_admin_put("revoke", b"null").await;
-    assert_eq!(ok_revoke.status(), 200);
-
-    // 2. Duplicate keys (including unicode escape `\u0061` and nested duplicates) MUST return 400
-    let dup_revoke = send_admin_put(
-        "revoke",
-        br#"{"notice":{"drop_pub":"aa","drop_pub":"bb"},"clear":false}"#,
-    )
-    .await;
-    assert_eq!(dup_revoke.status(), 400);
-
-    let trailing_revoke = send_admin_put("revoke", br#"{"clear":true}{"extra":1}"#).await;
-    assert_eq!(trailing_revoke.status(), 400);
-
-    let dup_members = send_admin_put(
-        "members&channel=post",
-        br#"{"pubkeys":[],"\u0070ubkeys":[]}"#,
-    )
-    .await;
-    assert_eq!(dup_members.status(), 400);
-
-    let dup_admin_cfg = send_admin_put(
-        "admin_config",
-        br#"{"max_total_storage_mb":10,"max_members":1,"max_user_storage_mb":10,"max_members":2}"#,
-    )
-    .await;
-    assert_eq!(dup_admin_cfg.status(), 400);
-
-    let dup_del = send_admin_put(
-        "lock_delegate",
-        br#"{"admin_pub":"aa","write_url":"https://a/s","read_url":"https://a/r","lock_pub":"bb","issued_at":1,"sig":"cc","sig":"dd"}"#,
-    )
-    .await;
-    assert_eq!(dup_del.status(), 400);
-
-    // 3. Unauthenticated/POST lock endpoints: ?lock_ticket, ?lock (both probe & batch), ?lock_freeze, ?lock_import, ?lock_commit
-    let dup_ticket = srv
+    // 1. Non-400 post-parse baselines across admin endpoints
+    let selftest: serde_json::Value = srv
         .client
-        .post(format!("{}/sync.php?lock_ticket", srv.base_url))
-        .body(br#"{"anchor_id":"aa","anchor_id":"bb","retain_until_quarter":8143}"#.to_vec())
+        .get(format!("{}/sync.php?lock_selftest", srv.base_url))
         .send()
         .await
-        .unwrap();
-    assert_eq!(dup_ticket.status(), 400);
-
-    let dup_lock = srv
-        .client
-        .post(format!("{}/sync.php?lock", srv.base_url))
-        .body(br#"{"probe":true,"probe":false,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}"#.to_vec())
-        .send()
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    assert_eq!(dup_lock.status(), 400);
+    let lock_pub_hex = selftest["lock_pub"].as_str().unwrap();
 
-    let dup_freeze = srv
-        .client
-        .post(format!("{}/sync.php?lock_freeze", srv.base_url))
-        .body(
-            br#"{"action":"fetch_snapshot","\u0061ction":"pre_freeze","anchor_id":"aa"}"#.to_vec(),
+    assert_eq!(
+        send_admin_put("revoke", b"null".to_vec()).await.status(),
+        200
+    );
+    assert_eq!(
+        send_admin_put("members&channel=post", br#"{"pubkeys":[]}"#.to_vec())
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        send_admin_put(
+            "admin_config",
+            br#"{"max_total_storage_mb":10,"max_members":1,"max_user_storage_mb":10}"#.to_vec(),
         )
-        .send()
         .await
-        .unwrap();
-    assert_eq!(dup_freeze.status(), 400);
+        .status(),
+        200
+    );
+    assert_eq!(
+        send_admin_put(
+            "lock_delegate",
+            format!(
+                r#"{{"admin_pub":"{admin_pk}","write_url":"https://a/s","read_url":"https://a/r","lock_pub":"{lock_pub_hex}","issued_at":1,"sig":"{}"}}"#,
+                "00".repeat(64)
+            )
+            .into_bytes(),
+        )
+        .await
+        .status(),
+        401
+    );
 
-    let dup_import = srv
-        .client
-        .post(format!("{}/sync.php?lock_import", srv.base_url))
-        .body(br#"{"anchor_id":"aa","anchor_id":"bb"}"#.to_vec())
-        .send()
+    // 2. Duplicate keys (including `\u0061` escapes & trailing garbage) MUST return 400 on all 4 admin endpoints
+    assert_eq!(
+        send_admin_put(
+            "revoke",
+            br#"{"notice":{"drop_pub":"aa","drop_pub":"bb"},"clear":false}"#.to_vec(),
+        )
         .await
-        .unwrap();
-    assert_eq!(dup_import.status(), 400);
+        .status(),
+        400
+    );
+    assert_eq!(
+        send_admin_put("revoke", br#"{"clear":true}{"extra":1}"#.to_vec())
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        send_admin_put(
+            "members&channel=post",
+            br#"{"pubkeys":[],"\u0070ubkeys":[]}"#.to_vec(),
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        send_admin_put(
+            "admin_config",
+            br#"{"max_total_storage_mb":10,"max_members":1,"max_user_storage_mb":10,"max_members":2}"#
+                .to_vec(),
+        )
+        .await
+        .status(),
+        400
+    );
+    assert_eq!(
+        send_admin_put(
+            "lock_delegate",
+            br#"{"admin_pub":"aa","write_url":"https://a/s","read_url":"https://a/r","lock_pub":"bb","issued_at":1,"sig":"cc","sig":"dd"}"#.to_vec(),
+        )
+        .await
+        .status(),
+        400
+    );
+}
 
-    let dup_commit = srv
-        .client
-        .post(format!("{}/sync.php?lock_commit", srv.base_url))
-        .body(br#"{"action":"sign_commit","action":"finalize","anchor_id":"aa"}"#.to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(dup_commit.status(), 400);
+#[tokio::test]
+async fn test_parse_json_strict_rejects_duplicate_keys_on_post_lock_routes() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let expired_q = humoco_proto::encode_quarter(2020, 1).unwrap();
+    let exp_creator_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let exp_srv_entry = server_entry_for_test(&srv, &admin_sk, humoco_proto::NominatedBy::Creator);
+    let exp_manifest = build_multi_server_manifest(
+        vec![exp_srv_entry.clone()],
+        Vec::new(),
+        1,
+        exp_creator_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        1_700_000_000_000,
+        expired_q,
+    );
+    let exp_aid = exp_manifest.rev1_anchor_id().unwrap();
+    let exp_proposal = build_signed_proposal(
+        exp_aid,
+        1,
+        1,
+        vec![exp_srv_entry],
+        Vec::new(),
+        expired_q,
+        unix_now(),
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&exp_creator_sk),
+        Vec::new(),
+    );
 
-    // 4. Positive baseline for nested distinct keys + same key in separate sibling objects
-    let valid_probe = srv
-        .client
-        .post(format!("{}/sync.php?lock", srv.base_url))
-        .body(br#"{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}"#.to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(valid_probe.status(), 200);
+    // 1. Non-400 post-parse baselines across all 5 POST lock endpoints
+    for (query, body, expected_status) in [
+        (
+            "lock_ticket",
+            serde_json::json!({"anchor_id": "11".repeat(32), "retain_until_quarter": 8143, "bound_root_slot": null, "pow_timestamp": 1, "pow_nonce": 0}),
+            401u16,
+        ),
+        (
+            "lock",
+            serde_json::json!({"probe": true, "client_nonce": "11".repeat(32)}),
+            200,
+        ),
+        (
+            "lock_freeze",
+            serde_json::json!({"action": "fetch_snapshot", "anchor_id": "11".repeat(32)}),
+            404,
+        ),
+        (
+            "lock_import",
+            serde_json::json!({"anchor_id": hex::encode(exp_aid), "active_manifest": exp_manifest, "proposal": exp_proposal, "snapshots": [], "quorum_certificates": []}),
+            410,
+        ),
+        (
+            "lock_commit",
+            serde_json::json!({"action": "sign_commit", "anchor_id": hex::encode(exp_aid), "proposal": exp_proposal, "imported_state_hash": "22".repeat(32), "import_acks": []}),
+            410,
+        ),
+    ] {
+        let resp = srv
+            .client
+            .post(format!("{}/sync.php?{query}", srv.base_url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            expected_status,
+            "baseline status mismatch for ?{query}"
+        );
+    }
+
+    // 2. Duplicate keys MUST return 400 across all 5 POST lock endpoints
+    for (query, raw_body) in [
+        ("lock_ticket", br#"{"anchor_id":"aa","anchor_id":"bb","retain_until_quarter":8143}"#.as_slice()),
+        ("lock", br#"{"probe":true,"probe":false,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}"#.as_slice()),
+        ("lock_freeze", br#"{"action":"fetch_snapshot","\u0061ction":"pre_freeze","anchor_id":"aa"}"#.as_slice()),
+        ("lock_import", br#"{"anchor_id":"aa","anchor_id":"bb"}"#.as_slice()),
+        ("lock_commit", br#"{"action":"sign_commit","action":"finalize","anchor_id":"aa"}"#.as_slice()),
+    ] {
+        let resp = srv
+            .client
+            .post(format!("{}/sync.php?{query}", srv.base_url))
+            .body(raw_body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "duplicate key not rejected for ?{query}");
+    }
 }
