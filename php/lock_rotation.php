@@ -29,11 +29,25 @@ function lock_is_pure_committee_growth(array $prev, array $prop): bool {
 
 function lock_effective_timelock_secs(array $cfg, array $activeManifest, array $prop): int {
     $isCreator = (($prop['initiator']['kind'] ?? '') === 'creator');
-    $hasGuarantors = !empty($activeManifest['authority']['cosigner_mig_pubs'] ?? []);
-    if ($isCreator && !$hasGuarantors && lock_is_pure_committee_growth($activeManifest, $prop)) {
-        return 0;
+    if (!$isCreator) {
+        return (int)$cfg['proposal_timelock_secs'];
     }
-    return (int)$cfg['proposal_timelock_secs'];
+    $cosignerCount = count($activeManifest['authority']['cosigner_mig_pubs'] ?? []);
+    if ($cosignerCount === 0) {
+        return lock_is_pure_committee_growth($activeManifest, $prop) ? 0 : (int)$cfg['proposal_timelock_secs'];
+    }
+    $signedIndices = [];
+    foreach ($prop['cosigner_cosigs'] ?? [] as $cs) {
+        if (is_array($cs) && is_int($cs['cosigner_index'] ?? null)) {
+            $signedIndices[$cs['cosigner_index']] = true;
+        }
+    }
+    for ($idx = 0; $idx < $cosignerCount; $idx++) {
+        if (!isset($signedIndices[$idx])) {
+            return (int)$cfg['proposal_timelock_secs'];
+        }
+    }
+    return 0;
 }
 
 function lock_encode_server_list(array $list, int $gCount): ?string {
@@ -402,8 +416,8 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
         lock_ok(200, lock_freeze_status($keys, $p, $aHex, $now));
     }
     $rawBody = lock_read_bounded_body(262144, 'Lock freeze payload too large');
-    $req = json_decode($rawBody, true);
-    if (!is_array($req)) lock_fail(400, 'Invalid lock_freeze JSON');
+    $req = lock_json_decode_strict($rawBody, $reqOk);
+    if (!$reqOk || !is_array($req)) lock_fail(400, 'Invalid lock_freeze JSON');
     $act = $req['action'] ?? null;
     if (!is_string($act)) lock_fail(400, 'Invalid lock_freeze JSON');
     if ($act === 'fetch_snapshot') {
@@ -555,7 +569,8 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     lock_check_revoked($dataDir);
     $p = lock_paths($dataDir);
     $rawBody = lock_read_bounded_body(8388608, 'Lock import payload too large');
-    $req = json_decode($rawBody, true);
+    $req = lock_json_decode_strict($rawBody, $reqOk);
+    if (!$reqOk) lock_fail(400, 'Invalid lock_import JSON');
     $a32 = is_array($req) ? lock_hex_bytes($req['anchor_id'] ?? null, 32) : null;
     $m = is_array($req) ? ($req['active_manifest'] ?? null) : null;
     $prop = is_array($req) ? ($req['proposal'] ?? null) : null;
@@ -770,8 +785,8 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
     lock_check_revoked($dataDir);
     $p = lock_paths($dataDir);
     $rawBody = lock_read_bounded_body(2097152, 'Lock commit payload too large');
-    $req = json_decode($rawBody, true);
-    if (!is_array($req)) lock_fail(400, 'Invalid lock_commit JSON');
+    $req = lock_json_decode_strict($rawBody, $reqOk);
+    if (!$reqOk || !is_array($req)) lock_fail(400, 'Invalid lock_commit JSON');
     $act = $req['action'] ?? null;
     if (!is_string($act)) lock_fail(400, 'Invalid lock_commit JSON');
     $a32 = lock_hex_bytes($req['anchor_id'] ?? null, 32) ?? lock_fail(400, 'Invalid anchor_id');

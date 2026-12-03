@@ -8,12 +8,20 @@ const LOCK_KEY_HEADER = "<?php http_response_code(403); __halt_compiler(); ?>\n"
 const LOCK_ENTRY_WIRE_LEN = 701;
 const LOCK_ENTRY_ID_LEN = 693;
 const LOCK_MAX_CHAIN_LEN = 64;
+const LOCK_MAX_POW_BITS = 16;
 const LOCK_SHA3_ABC_KAT = '3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532';
 
 final class LockAbort extends \RuntimeException {
     public function __construct(public readonly int $status, string $msg, public readonly array $extra = []) { parent::__construct($msg); }
 }
 function lock_fail(int $code, string $msg, array $extra = []): never { throw new LockAbort($code, $msg, $extra); }
+function lock_config_fail(string $msg): never {
+    http_response_code(503);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode(['error' => $msg], JSON_UNESCAPED_SLASHES) . "\n";
+    exit;
+}
 function lock_ok(int $code, mixed $data, bool $noStore = false): never {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
@@ -21,8 +29,87 @@ function lock_ok(int $code, mixed $data, bool $noStore = false): never {
     echo json_encode($data, JSON_UNESCAPED_SLASHES) . "\n";
     exit;
 }
+function lock_json_decode_strict(string $raw, mixed &$ok = false): mixed {
+    $ok = false;
+    $val = json_decode($raw, true, 128);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        return null;
+    }
+    $len = strlen($raw);
+    $stack = [];
+    $i = 0;
+    while ($i < $len) {
+        $i += strcspn($raw, "\"{}[]:,", $i);
+        if ($i >= $len) {
+            break;
+        }
+        $ch = $raw[$i];
+        if ($ch === '"') {
+            $j = $i + 1;
+            while ($j < $len) {
+                $j += strcspn($raw, '"\\', $j);
+                if ($j >= $len) {
+                    return null;
+                }
+                if ($raw[$j] === '\\') {
+                    $j += 2;
+                    continue;
+                }
+                break;
+            }
+            if ($j >= $len) {
+                return null;
+            }
+            $topIdx = count($stack) - 1;
+            if ($topIdx >= 0 && $stack[$topIdx]['type'] === 'obj' && $stack[$topIdx]['expectKey']) {
+                try {
+                    $key = json_decode(substr($raw, $i, $j - $i + 1), false, 2, JSON_THROW_ON_ERROR);
+                } catch (\Throwable) {
+                    return null;
+                }
+                if (!is_string($key) || isset($stack[$topIdx]['seen']["\0" . $key])) {
+                    return null;
+                }
+                $stack[$topIdx]['seen']["\0" . $key] = true;
+                $stack[$topIdx]['expectKey'] = false;
+            }
+            $i = $j + 1;
+            continue;
+        }
+        $topIdx = count($stack) - 1;
+        if ($ch === '{') {
+            if (count($stack) >= 128) {
+                return null;
+            }
+            $stack[] = ['type' => 'obj', 'expectKey' => true, 'seen' => []];
+        } elseif ($ch === '[') {
+            if (count($stack) >= 128) {
+                return null;
+            }
+            $stack[] = ['type' => 'arr'];
+        } elseif ($ch === '}' || $ch === ']') {
+            array_pop($stack);
+        } elseif ($ch === ',' && $topIdx >= 0 && $stack[$topIdx]['type'] === 'obj') {
+            $stack[$topIdx]['expectKey'] = true;
+        }
+        $i++;
+    }
+    $ok = true;
+    return $val;
+}
 function lock_cfg(array $config): array {
-    $l = isset($config['lock']) && is_array($config['lock']) ? $config['lock'] : [];
+    if (array_key_exists('lock', $config) && !is_array($config['lock'])) {
+        lock_config_fail('Configuration error: invalid configuration: lock must be an array');
+    }
+    $l = $config['lock'] ?? [];
+    $powBaseBits = array_key_exists('pow_base_bits', $l) ? $l['pow_base_bits'] : 0;
+    if (!is_int($powBaseBits) || $powBaseBits < 0 || $powBaseBits > LOCK_MAX_POW_BITS) {
+        lock_config_fail('Configuration error: invalid configuration: lock.pow_base_bits must be integer 0..=' . LOCK_MAX_POW_BITS);
+    }
+    $ticketPowBits = array_key_exists('ticket_pow_bits', $l) ? $l['ticket_pow_bits'] : LOCK_MAX_POW_BITS;
+    if (!is_int($ticketPowBits) || $ticketPowBits < 0 || $ticketPowBits > LOCK_MAX_POW_BITS) {
+        lock_config_fail('Configuration error: invalid configuration: lock.ticket_pow_bits must be integer 0..=' . LOCK_MAX_POW_BITS);
+    }
     return [
         'enabled' => array_key_exists('enabled', $l) ? (bool)$l['enabled'] : true,
         'max_retention_quarter' => (int)($l['max_retention_quarter'] ?? 8159),
@@ -30,9 +117,9 @@ function lock_cfg(array $config): array {
         'max_buckets' => max(1, (int)($l['max_buckets'] ?? 50000)),
         'max_entries_per_bucket' => max(1, (int)($l['max_entries_per_bucket'] ?? 1024)),
         'max_entries_per_bound_bucket' => max(1, (int)($l['max_entries_per_bound_bucket'] ?? 512)),
-        'pow_base_bits' => min(16, max(0, (int)($l['pow_base_bits'] ?? 0))),
+        'pow_base_bits' => $powBaseBits,
         'allow_pow_tickets' => !empty($l['allow_pow_tickets']),
-        'ticket_pow_bits' => min(16, max(0, (int)($l['ticket_pow_bits'] ?? 16))),
+        'ticket_pow_bits' => $ticketPowBits,
         'pre_freeze_ttl_secs' => max(1, (int)($l['pre_freeze_ttl_secs'] ?? 1800)),
         'proposal_timelock_secs' => max(0, (int)($l['proposal_timelock_secs'] ?? 259200)),
         'creator_inactivity_secs' => max(0, (int)($l['creator_inactivity_secs'] ?? 2592000)),
@@ -527,7 +614,8 @@ function lock_has_valid_qc(array $e, array $qcs, ?array $activeComm, string $a32
 function lock_handle_ticket(array $cfg, array $keys, string $configFile, string $dataDir, string $adminPubHex, int $now): never {
     lock_check_revoked($dataDir);
     $p = lock_paths($dataDir); $rawBody = lock_read_bounded_body(16384, 'Lock ticket payload too large');
-    $req = json_decode($rawBody, true);
+    $req = lock_json_decode_strict($rawBody, $reqOk);
+    if (!$reqOk) lock_fail(400, 'Invalid lock_ticket JSON');
     $a32 = is_array($req) ? lock_hex_bytes($req['anchor_id'] ?? null, 32) : null; $q = is_array($req) ? ($req['retain_until_quarter'] ?? null) : null;
     if ($a32 === null || !is_int($q) || lock_decode_quarter($q) === null) lock_fail(400, 'Invalid lock_ticket JSON');
     $brsRaw = $req['bound_root_slot'] ?? null; $brs32 = null; $brsHex = null;
@@ -606,8 +694,8 @@ function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $r
 function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): never {
     lock_check_revoked($dataDir);
     $p = lock_paths($dataDir); $raw = lock_read_bounded_body(262144, 'Lock payload too large');
-    $req = json_decode($raw, true);
-    if (!is_array($req)) lock_fail(400, 'Invalid lock JSON');
+    $req = lock_json_decode_strict($raw, $reqOk);
+    if (!$reqOk || !is_array($req)) lock_fail(400, 'Invalid lock JSON');
 
     if (($req['probe'] ?? false) === true) {
         $cnRaw = $req['client_nonce'] ?? null;
@@ -1008,8 +1096,8 @@ function lock_maybe_handle_request(array $config, string $configFile, string $da
         if ($method === 'PUT' && isset($_GET['lock_delegate']) && $qCount === 1) {
             $raw = lock_read_bounded_body(16384, 'Lock delegate payload too large');
             lock_auth_admin($adminPub, $p, 'PUT_LOCK_DELEGATE', $raw, $now);
-            $del = json_decode($raw, true);
-            if (!is_array($del)) lock_fail(400, 'Invalid lock delegation payload');
+            $del = lock_json_decode_strict($raw, $delOk);
+            if (!$delOk || !is_array($del)) lock_fail(400, 'Invalid lock delegation payload');
             $wu = $del['write_url'] ?? null;
             $ru = $del['read_url'] ?? null;
             $ap = $del['admin_pub'] ?? null;

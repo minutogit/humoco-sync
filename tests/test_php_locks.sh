@@ -1899,10 +1899,10 @@ B16_OUT="$(php -r '
   $hbFakeDig = hash("sha256", "HUMOCO_CREATOR_HB_V1" . hex2bin($aidG) . pack("P", $t0), true);
   [$hbBadSigCode, ] = $post("$uA/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => ["anchor_id" => $aidG, "timestamp_secs" => $t0, "sig" => bin2hex(sodium_crypto_sign_detached($hbFakeDig, $gSk))], "current_manifest" => $mG]));
   [$hbGoodCode, $hbGoodRes] = $post("$uA/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => ["anchor_id" => $aidG, "timestamp_secs" => $t0, "sig" => bin2hex(sodium_crypto_sign_detached($hbFakeDig, $cSk))], "current_manifest" => $mG]));
-  // 4b) Creator replacing Guarantor(0) slot WITHOUT cosig -> 400; WITH cosig -> 200; Guarantor veto -> 200 & replay -> 409
+  // 4b) Creator replacing Guarantor(0) slot without standby -> 400; non-unanimous standby swap -> 200 (72h); Guarantor veto -> 200 & replay -> 409
   [$pHijack, ] = $mkProp($aidG, 1, 2, 2, [$sA, $sC], [$syn1["srv"], $syn3["srv"]], $t0, ["kind" => "creator"], $cSk);
   [$hijackCode, ] = $post("$uA/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pHijack]));
-  [$pCosig, $pCosigDig] = $mkProp($aidG, 1, 2, 2, [$sA, $syn1["srv"]], [$syn3["srv"]], $t0, ["kind" => "creator"], $cSk, [[0, $gSk]]);
+  [$pCosig, $pCosigDig] = $mkProp($aidG, 1, 2, 2, [$sA, $syn1["srv"]], [$syn3["srv"]], $t0, ["kind" => "creator"], $cSk, []);
   [$cosigCode, $cosigRes] = $post("$uA/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pCosig]));
   $cosigTlOk = ($cosigCode === 200) && (((int)$cosigRes["effective_at"] - (int)$cosigRes["snapshot_export"]["snapshot"]["frozen_at"]) === 259200);
   $gVetoDig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aidG) . pack("P", 1) . $pCosigDig . hex2bin($gHex) . pack("P", $t0 + 1), true);
@@ -2035,7 +2035,7 @@ assert_contains "$B16_OUT" '"g_early":403' "SYNC-S09-12: guarantor takeover bloc
 assert_contains "$B16_OUT" '"hb_bad_sig":401' "SYNC-S09-12: forged CreatorHeartbeat rejected (401)"
 assert_contains "$B16_OUT" '"hb_good":200' "SYNC-S09-12: valid CreatorHeartbeat recorded (200)"
 assert_contains "$B16_OUT" '"hijack":400' "SYNC-S09-12: creator replacing Guarantor(0) slot without cosig rejected (400)"
-assert_contains "$B16_OUT" '"cosig_tl_ok":true' "SYNC-S09-12: guarantor-present proposal with cosig enforces 259200s timelock"
+assert_contains "$B16_OUT" '"cosig_tl_ok":true' "SYNC-S09-12: non-unanimous standby proposal without cosig enforces 259200s timelock"
 assert_contains "$B16_OUT" '"g_veto":200' "SYNC-S09-12: guarantor valid veto succeeds (200)"
 assert_contains "$B16_OUT" '"g_replay":409' "SYNC-S09-12: vetoed proposal replay rejected (409)"
 assert_contains "$B16_OUT" '"st_bad_sig":400' "SYNC-S09-12: HolderStandby with authority signature rejected (400)"
@@ -2523,6 +2523,133 @@ assert_contains "$B19_QC" '"r1_seq":3' "PLAN-03 PHP: Server-3 increments write_s
 assert_contains "$B19_QC" '"conf_count":2' "PLAN-03 PHP: Server-3 preserves [A, B] conflict pair in bucket metadata"
 assert_contains "$B19_QC" '"unlinked":true' "PLAN-03 PHP: Server-3 unlinks promoted slot .lock file cleanly"
 
+# ---------------------------------------------------------------------------
+# Wave 1 Chaos Hardening Regressions (WS-4 fail-closed config, WS-5 strict JSON, WS-2b Option X)
+# ---------------------------------------------------------------------------
+
+# WS-4 (BUG-A2): Fail-closed HTTP 503 on invalid PHP lock pow config (17, 'high', -1)
+for bad_cfg_pair in "'ticket_pow_bits' => 17" "'ticket_pow_bits' => 'high'" "'pow_base_bits' => -1"; do
+  BAD_PORT="$(pick_free_port)"
+  BAD_DOC="$TMP_DIR/bad_pow_${BAD_PORT}"
+  mkdir -p "$BAD_DOC"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "$BAD_DOC/"
+  read -r _BAD_SK BAD_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+  cat > "$BAD_DOC/config.php" <<EOF
+<?php
+return [
+    'admin_pubkey' => '${BAD_PK}',
+    'data_dir' => 'humoco_sync_data',
+    'lock' => ['enabled' => true, ${bad_cfg_pair}],
+];
+EOF
+  php -S "127.0.0.1:${BAD_PORT}" -t "$BAD_DOC" "$BAD_DOC/sync.php" > "$TMP_DIR/bad_${BAD_PORT}.log" 2>&1 &
+  BAD_PID=$!
+  BAD_CODE=""
+  for _ in $(seq 1 30); do
+    BAD_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${BAD_PORT}/sync.php?info" || true)"
+    [[ "$BAD_CODE" != "000" && -n "$BAD_CODE" ]] && break
+    sleep 0.1
+  done
+  kill "$BAD_PID" 2>/dev/null || true
+  wait "$BAD_PID" 2>/dev/null || true
+  assert_eq "$BAD_CODE" "503" "WS-4 PHP: fail-closed 503 on invalid config (${bad_cfg_pair})"
+done
+
+# WS-5 (BUG-A3) & WS-2b (Option X): Strict JSON duplicate-key 400 + unanimous 0s timelock
+W1_PORT1="$(pick_free_port)"
+read -r W1_S1_SK W1_S1_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r W1_S2_SK W1_S2_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+start_php_server "$TMP_DIR/w1_doc1" "$W1_S1_PK" 50000 2 "$W1_PORT1" "$TMP_DIR/w1_1.log"
+W1_PID1="$PHP_PID"; PHP_PID=""
+W1_PORT2="$(pick_free_port)"
+start_php_server "$TMP_DIR/w1_doc2" "$W1_S2_PK" 50000 2 "$W1_PORT2" "$TMP_DIR/w1_2.log"
+W1_PID2="$PHP_PID"; PHP_PID=""
+
+W1_OUT="$(php -r '
+  $u1 = "http://127.0.0.1:" . $argv[1]; $sk1 = $argv[2]; $pk1 = $argv[3];
+  $u2 = "http://127.0.0.1:" . $argv[4]; $sk2 = $argv[5]; $pk2 = $argv[6];
+  $req = static function (string $m, string $u, ?string $b = null, array $h = []): array {
+    $ch = curl_init($u); $o = [CURLOPT_CUSTOMREQUEST => $m, CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => $h];
+    if ($b !== null) $o[CURLOPT_POSTFIELDS] = $b; curl_setopt_array($ch, $o);
+    $r = curl_exec($ch); $c = curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch);
+    return [$c, json_decode((string)$r, true)];
+  };
+  $adminPut = static function (string $q, string $canonicalPrefix, string $body) use ($req, $u1, $sk1, $pk1): int {
+    $ts = time(); $n = bin2hex(random_bytes(16)); $bh = hash("sha256", $body);
+    $msg = "HUMOCO-DROP-ADMIN-V1\n{$canonicalPrefix}\n{$ts}\n{$n}\n{$bh}";
+    $s = bin2hex(sodium_crypto_sign_detached($msg, hex2bin($sk1) . hex2bin($pk1)));
+    [$c, ] = $req("PUT", "$u1/sync.php?$q", $body, ["Content-Type: application/json", "X-Drop-Pubkey: $pk1", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $s"]);
+    return $c;
+  };
+  // WS-5 checks across all 9 HTTP JSON endpoints + positive baseline null revoke
+  $dupTicket = $req("POST", "$u1/sync.php?lock_ticket", "{\"anchor_id\":\"aa\",\"\\u0061nchor_id\":\"bb\"}", ["Content-Type: application/json"])[0];
+  $dupLock = $req("POST", "$u1/sync.php?lock", "{\"probe\":true,\"probe\":false}", ["Content-Type: application/json"])[0];
+  $dupFreeze = $req("POST", "$u1/sync.php?lock_freeze", "{\"action\":\"fetch_snapshot\",\"action\":\"pre_freeze\"}", ["Content-Type: application/json"])[0];
+  $dupImport = $req("POST", "$u1/sync.php?lock_import", "{\"anchor_id\":\"aa\",\"anchor_id\":\"bb\"}", ["Content-Type: application/json"])[0];
+  $dupCommit = $req("POST", "$u1/sync.php?lock_commit", "{\"action\":\"sign_commit\",\"action\":\"finalize\"}", ["Content-Type: application/json"])[0];
+  $dupDel = $adminPut("lock_delegate", "PUT_LOCK_DELEGATE", "{\"admin_pub\":\"aa\",\"admin_pub\":\"bb\"}");
+  $dupMem = $adminPut("members&channel=post", "PUT_MEMBERS\npost", "{\"pubkeys\":[],\"pubkeys\":[]}");
+  $dupAdmCfg = $adminPut("admin_config", "PUT_ADMIN_CONFIG\n", "{\"max_total_storage_mb\":10,\"max_members\":1,\"max_members\":2,\"max_user_storage_mb\":10}");
+  $dupRevoke = $adminPut("revoke", "PUT_REVOKE", "{\"notice\":{\"drop_pub\":\"aa\",\"drop_pub\":\"bb\"}}");
+  $okNullRevoke = $adminPut("revoke", "PUT_REVOKE", "null");
+
+  // WS-2b (Option X): Co-signer manifest unanimous 0s replacement vs partial 72h 409
+  $srv = static function (string $u, string $ask, string $apk, mixed $nom) use ($req): array {
+    [, $st] = $req("GET", "$u/sync.php?lock_selftest"); $lp = $st["lock_pub"]; $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    return ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $apk, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$apk}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($apk))), "nominated_by" => $nom];
+  };
+  $encSrv = static fn(array $s): string => hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . ($s["nominated_by"] === "creator" ? "\x00" : "\x01" . chr((int)$s["nominated_by"]["cosigner"]));
+  $kp = static function (string $s): array { $k = sodium_crypto_sign_seed_keypair(hash("sha256", $s, true)); return [sodium_crypto_sign_secretkey($k), sodium_crypto_sign_publickey($k), bin2hex(sodium_crypto_sign_publickey($k))]; };
+  [$cSk, , $cHex] = $kp("W1OPT_C"); [$gSk, , $gHex] = $kp("W1OPT_G"); [$r0Sk, $r0Pk] = $kp("W1OPT_R0");
+  $s1 = $srv($u1, $sk1, $pk1, "creator"); $s2 = $srv($u2, $sk2, $pk2, ["cosigner" => 0]);
+  $q = (int)gmdate("Y") * 4 + intdiv((int)gmdate("n") - 1, 3) + 8; $now = time();
+  $aid = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x02\x02" . $encSrv($s1) . $encSrv($s2) . pack("v", 0) . hex2bin($cHex) . "\x01" . hex2bin($gHex) . pack("P", $now * 1000) . pack("v", $q), true));
+  $m = ["revision" => 1, "threshold" => 2, "servers" => [$s1, $s2], "successors" => [], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => [$gHex]], "migration_chain" => [], "issued_at_ms" => $now * 1000, "retain_until_quarter" => $q];
+  $sl = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . hex2bin($aid) . str_repeat("\x31", 32), true);
+  $cd = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . hex2bin($aid) . $sl . str_repeat("\0", 32) . "\x00" . pack("V", 0) . str_repeat("\x41", 32) . $r0Pk . str_repeat("\x51", 32) . "\x00" . str_repeat("\0", 32), true);
+  $rs = sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . hex2bin($aid) . $sl . $r0Pk, true), $cSk);
+  $e0Hex = bin2hex("HMLK\x01" . $sl . str_repeat("\0", 32) . "\x00" . pack("V", 0) . str_repeat("\x41", 32) . $r0Pk . str_repeat("\x51", 32) . "\x00" . str_repeat("\0", 32) . sodium_crypto_sign_detached($cd, $r0Sk) . "\x01" . $rs . str_repeat("\x55", 361) . pack("P", 0));
+  foreach ([[$u1, $sk1, $pk1, $s1], [$u2, $sk2, $pk2, $s2]] as [$u, $sk, $pk, $se]) {
+    $tb = json_encode(["anchor_id" => $aid, "retain_until_quarter" => $q, "bound_root_slot" => bin2hex($sl), "pow_timestamp" => null, "pow_nonce" => null]);
+    $ts = time(); $n = bin2hex(random_bytes(16));
+    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($sk) . hex2bin($pk)));
+    [, $tkt] = $req("POST", "$u/sync.php?lock_ticket", $tb, ["Content-Type: application/json", "X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $tsig"]);
+    $b = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid) . hex2bin($se["lock_pub"]));
+    $req("POST", "$u/sync.php?lock", json_encode(["anchor_id" => $aid, "bucket" => $b, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e0Hex], "manifest" => $m, "genesis_ticket" => $tkt["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  }
+  $mkProp = static function (int $ts, bool $unanimous) use ($aid, $s1, $s2, $q, $cSk, $gSk, $encSrv): array {
+    $dig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aid) . pack("P", 1) . pack("P", 2) . chr(2) . chr(2) . $encSrv($s1) . $encSrv($s2) . pack("v", 0) . pack("v", $q) . pack("P", $ts) . "\x00", true);
+    return ["anchor_id" => $aid, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 2, "new_servers" => [$s1, $s2], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $ts, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($dig, $cSk)), "cosigner_cosigs" => $unanimous ? [["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($dig, $gSk))]] : []];
+  };
+  $pPartial = $mkProp($now - 10, false);
+  [, $fp1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pPartial]), ["Content-Type: application/json"]);
+  [$partImp409, ] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid, "active_manifest" => $m, "proposal" => $pPartial, "snapshots" => [$fp1["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $vDig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aid) . pack("P", 1) . hex2bin($fp1["proposal_hash"]) . hex2bin($gHex) . pack("P", $now + 1), true);
+  $veto = ["anchor_id" => $aid, "from_rev" => 1, "proposal_hash" => $fp1["proposal_hash"], "vetoer_pub" => $gHex, "vetoed_at" => $now + 1, "sig" => bin2hex(sodium_crypto_sign_detached($vDig, $gSk))];
+  [$vetoCode, ] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => $veto]), ["Content-Type: application/json"]);
+
+  $pUnan = $mkProp($now - 5, true);
+  [, $fu1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pUnan]), ["Content-Type: application/json"]);
+  [, $fu2] = $req("POST", "$u2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pUnan]), ["Content-Type: application/json"]);
+  [$unanImp1C, ] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid, "active_manifest" => $m, "proposal" => $pUnan, "snapshots" => [$fu1["snapshot_export"], $fu2["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  echo json_encode([
+    "dup" => [$dupTicket, $dupLock, $dupFreeze, $dupImport, $dupCommit, $dupDel, $dupMem, $dupAdmCfg, $dupRevoke],
+    "ok_null" => $okNullRevoke,
+    "part_409" => $partImp409,
+    "part_72h" => (($fp1["effective_at"] ?? 0) - $now) >= 259100,
+    "veto_200" => $vetoCode,
+    "unan_eff" => abs(($fu1["effective_at"] ?? 0) - $now) <= 30,
+    "unan_200" => $unanImp1C,
+  ]);
+' "$W1_PORT1" "$W1_S1_SK" "$W1_S1_PK" "$W1_PORT2" "$W1_S2_SK" "$W1_S2_PK")"
+kill "$W1_PID1" "$W1_PID2" 2>/dev/null || true
+assert_contains "$W1_OUT" '"dup":[400,400,400,400,400,400,400,400,400]' "WS-5 PHP: all 9 JSON endpoints reject duplicate keys (400)"
+assert_contains "$W1_OUT" '"ok_null":200' "WS-5 PHP: PUT ?revoke with null clears cleanly (200)"
+assert_contains "$W1_OUT" '"part_409":409' "WS-2b PHP: partial cosig keeps 72h timelock (409)"
+assert_contains "$W1_OUT" '"part_72h":true' "WS-2b PHP: partial cosig sets >=72h effective_at"
+assert_contains "$W1_OUT" '"veto_200":200' "WS-2b PHP: cosigner veto succeeds during 72h timelock (200)"
+assert_contains "$W1_OUT" '"unan_eff":true' "WS-2b PHP: unanimous cosigs set 0s effective_at"
+assert_contains "$W1_OUT" '"unan_200":200' "WS-2b PHP: unanimous cosigs import immediately at 0s (200)"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

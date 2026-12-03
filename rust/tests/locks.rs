@@ -45,9 +45,24 @@ async fn test_lock_delegation_selftest_probe_and_ticket_auth() {
     );
     assert_eq!(info["lock"]["selftest"]["checks"]["sha3_256"], "pass");
     assert_eq!(info["lock"]["ticket_pow_bits"], 8);
-    let mut bad_cfg = base_hybrid_config(&admin_pk);
-    bad_cfg.lock.ticket_pow_bits = 25;
-    assert!(bad_cfg.validate().is_err());
+    let mut ok_cfg = base_hybrid_config(&admin_pk);
+    ok_cfg.lock.ticket_pow_bits = humoco_proto::MAX_LOCK_POW_BITS;
+    ok_cfg.lock.pow_base_bits = humoco_proto::MAX_LOCK_POW_BITS;
+    assert!(ok_cfg.validate().is_ok());
+
+    let mut bad_ticket_cfg = base_hybrid_config(&admin_pk);
+    bad_ticket_cfg.lock.ticket_pow_bits = humoco_proto::MAX_LOCK_POW_BITS + 1;
+    assert!(matches!(
+        bad_ticket_cfg.validate(),
+        Err(humoco_sync_server::config::ConfigError::Validation(_))
+    ));
+
+    let mut bad_pow_cfg = base_hybrid_config(&admin_pk);
+    bad_pow_cfg.lock.pow_base_bits = humoco_proto::MAX_LOCK_POW_BITS + 1;
+    assert!(matches!(
+        bad_pow_cfg.validate(),
+        Err(humoco_sync_server::config::ConfigError::Validation(_))
+    ));
     assert!(info["lock"]["delegation"].is_null());
 
     // 2. PUT ?lock_delegate + POST ?lock_selftest
@@ -2939,4 +2954,144 @@ async fn test_lock_missing_parent_returns_canonical_422_and_qc_persists_output_c
         .unwrap();
     assert_eq!(claim_c, 409);
     assert_eq!(claim_v["error"], "output_branch_already_claimed");
+}
+
+#[tokio::test]
+async fn test_parse_json_strict_rejects_duplicate_keys_and_trailing_garbage() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let cfg = base_hybrid_config(&admin_pk);
+    let srv = TestServer::start(cfg).await;
+
+    let send_admin_put = |query: &'static str, body: &'static [u8]| {
+        let srv = &srv;
+        let admin_sk = &admin_sk;
+        let admin_pk = &admin_pk;
+        async move {
+            let ts = unix_now() as i64;
+            let nonce = random_hex(16);
+            let body_hash = sha256_hex(body);
+            let msg = match query {
+                "members&channel=post" => {
+                    format_admin_put_members_message("post", ts, &nonce, &body_hash)
+                }
+                "admin_config" => humoco_sync_server::crypto::format_admin_put_config_message(
+                    ts, &nonce, &body_hash,
+                ),
+                "revoke" => humoco_sync_server::crypto::format_admin_put_revoke_message(
+                    ts, &nonce, &body_hash,
+                ),
+                "lock_delegate" => {
+                    humoco_sync_server::crypto::format_admin_put_lock_delegate_message(
+                        ts, &nonce, &body_hash,
+                    )
+                }
+                other => panic!("unexpected query {other}"),
+            };
+            let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+            srv.client
+                .put(format!("{}/sync.php?{}", srv.base_url, query))
+                .header("X-Drop-Pubkey", admin_pk)
+                .header("X-Drop-Timestamp", ts.to_string())
+                .header("X-Drop-Nonce", &nonce)
+                .header("X-Drop-Signature", sig)
+                .body(body.to_vec())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Positive baseline: PUT ?revoke with `null` still clears cleanly (200)
+    let ok_revoke = send_admin_put("revoke", b"null").await;
+    assert_eq!(ok_revoke.status(), 200);
+
+    // 2. Duplicate keys (including unicode escape `\u0061` and nested duplicates) MUST return 400
+    let dup_revoke = send_admin_put(
+        "revoke",
+        br#"{"notice":{"drop_pub":"aa","drop_pub":"bb"},"clear":false}"#,
+    )
+    .await;
+    assert_eq!(dup_revoke.status(), 400);
+
+    let trailing_revoke = send_admin_put("revoke", br#"{"clear":true}{"extra":1}"#).await;
+    assert_eq!(trailing_revoke.status(), 400);
+
+    let dup_members = send_admin_put(
+        "members&channel=post",
+        br#"{"pubkeys":[],"\u0070ubkeys":[]}"#,
+    )
+    .await;
+    assert_eq!(dup_members.status(), 400);
+
+    let dup_admin_cfg = send_admin_put(
+        "admin_config",
+        br#"{"max_total_storage_mb":10,"max_members":1,"max_user_storage_mb":10,"max_members":2}"#,
+    )
+    .await;
+    assert_eq!(dup_admin_cfg.status(), 400);
+
+    let dup_del = send_admin_put(
+        "lock_delegate",
+        br#"{"admin_pub":"aa","write_url":"https://a/s","read_url":"https://a/r","lock_pub":"bb","issued_at":1,"sig":"cc","sig":"dd"}"#,
+    )
+    .await;
+    assert_eq!(dup_del.status(), 400);
+
+    // 3. Unauthenticated/POST lock endpoints: ?lock_ticket, ?lock (both probe & batch), ?lock_freeze, ?lock_import, ?lock_commit
+    let dup_ticket = srv
+        .client
+        .post(format!("{}/sync.php?lock_ticket", srv.base_url))
+        .body(br#"{"anchor_id":"aa","anchor_id":"bb","retain_until_quarter":8143}"#.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_ticket.status(), 400);
+
+    let dup_lock = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .body(br#"{"probe":true,"probe":false,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}"#.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_lock.status(), 400);
+
+    let dup_freeze = srv
+        .client
+        .post(format!("{}/sync.php?lock_freeze", srv.base_url))
+        .body(
+            br#"{"action":"fetch_snapshot","\u0061ction":"pre_freeze","anchor_id":"aa"}"#.to_vec(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_freeze.status(), 400);
+
+    let dup_import = srv
+        .client
+        .post(format!("{}/sync.php?lock_import", srv.base_url))
+        .body(br#"{"anchor_id":"aa","anchor_id":"bb"}"#.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_import.status(), 400);
+
+    let dup_commit = srv
+        .client
+        .post(format!("{}/sync.php?lock_commit", srv.base_url))
+        .body(br#"{"action":"sign_commit","action":"finalize","anchor_id":"aa"}"#.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_commit.status(), 400);
+
+    // 4. Positive baseline for nested distinct keys + same key in separate sibling objects
+    let valid_probe = srv
+        .client
+        .post(format!("{}/sync.php?lock", srv.base_url))
+        .body(br#"{"probe":true,"client_nonce":"1111111111111111111111111111111111111111111111111111111111111111"}"#.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_probe.status(), 200);
 }

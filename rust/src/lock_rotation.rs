@@ -27,10 +27,24 @@ pub(crate) fn effective_proposal_timelock_secs(
     active_manifest: &AnchorManifest,
     proposal: &MigrationProposal,
 ) -> u64 {
-    if matches!(proposal.initiator, ProposalInitiator::Creator)
-        && active_manifest.authority.cosigner_mig_pubs.is_empty()
-        && humoco_proto::is_pure_committee_growth(active_manifest, proposal)
-    {
+    if !matches!(proposal.initiator, ProposalInitiator::Creator) {
+        return cfg.lock.proposal_timelock_secs;
+    }
+    let cosigner_count = active_manifest.authority.cosigner_mig_pubs.len();
+    if cosigner_count == 0 {
+        return if humoco_proto::is_pure_committee_growth(active_manifest, proposal) {
+            0
+        } else {
+            cfg.lock.proposal_timelock_secs
+        };
+    }
+    let unanimous = (0..cosigner_count).all(|idx| {
+        proposal
+            .cosigner_cosigs
+            .iter()
+            .any(|c| usize::from(c.cosigner_index) == idx)
+    });
+    if unanimous {
         0
     } else {
         cfg.lock.proposal_timelock_secs

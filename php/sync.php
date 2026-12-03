@@ -1219,8 +1219,8 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
     }
     $state['nonces'][$nonce] = $now;
 
-    $bodyData = json_decode($rawInput, true);
-    if (!is_array($bodyData) || !isset($bodyData['pubkeys']) || !is_array($bodyData['pubkeys'])) {
+    $bodyData = lock_json_decode_strict($rawInput, $jsonOk);
+    if (!$jsonOk || !is_array($bodyData) || !isset($bodyData['pubkeys']) || !is_array($bodyData['pubkeys'])) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Expected pubkeys array', $commonHeaders);
     }
 
@@ -1334,8 +1334,8 @@ if ($method === 'PUT' && isset($_GET['revoke']) && count($_GET) === 1) {
     }
     $state['nonces'][$nonce] = $now;
 
-    $bodyData = json_decode($rawInput, true);
-    if ($bodyData === null && trim($rawInput) !== 'null') {
+    $bodyData = lock_json_decode_strict($rawInput, $jsonOk);
+    if (!$jsonOk) {
         sync_save_and_respond(400, $lockFp, $stateFile, $state, 'Bad Request: Invalid revocation JSON', $commonHeaders);
     }
     if ($bodyData !== null && (!is_array($bodyData) || ($bodyData !== [] && array_is_list($bodyData)))) {
@@ -1508,8 +1508,9 @@ if ($method === 'PUT' && isset($_GET['admin_config']) && count($_GET) === 1) {
     }
     $state['nonces'][$nonce] = $now;
 
-    $bodyData = json_decode($rawInput, true);
-    if (!is_array($bodyData)
+    $bodyData = lock_json_decode_strict($rawInput, $jsonOk);
+    if (!$jsonOk
+        || !is_array($bodyData)
         || !isset($bodyData['max_total_storage_mb'], $bodyData['max_members'], $bodyData['max_user_storage_mb'])
         || !is_int($bodyData['max_total_storage_mb'])
         || !is_int($bodyData['max_members'])

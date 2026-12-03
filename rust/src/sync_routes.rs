@@ -7,7 +7,92 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+
+#[derive(Clone, Copy)]
+struct StrictJsonCheck {
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictJsonCheck {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for StrictJsonCheck {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("strict JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if self.depth >= 128 {
+            return Err(de::Error::custom("JSON depth exceeds maximum"));
+        }
+        while seq
+            .next_element_seed(StrictJsonCheck {
+                depth: self.depth + 1,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if self.depth >= 128 {
+            return Err(de::Error::custom("JSON depth exceeds maximum"));
+        }
+        let mut seen = std::collections::HashSet::<String>::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            map.next_value_seed(StrictJsonCheck {
+                depth: self.depth + 1,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses `bytes` as strict RFC-8259 JSON, rejecting duplicate object keys at any
+/// nesting level, recursion deeper than 128, and trailing tokens after the root value.
+fn parse_json_strict<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    StrictJsonCheck { depth: 0 }.deserialize(&mut de)?;
+    de.end()?;
+    serde_json::from_slice(bytes)
+}
 
 use crate::config::Config;
 use crate::crypto::{
@@ -344,7 +429,7 @@ async fn handle_put_members(
         Err(resp) => return resp,
     };
 
-    let payload: PutMembersPayload = match serde_json::from_slice(&bytes) {
+    let payload: PutMembersPayload = match parse_json_strict(&bytes) {
         Ok(p) => p,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid members JSON"),
     };
@@ -391,7 +476,7 @@ async fn handle_put_admin_config(state: &AppState, headers: &HeaderMap, body: Bo
         Err(resp) => return resp,
     };
 
-    let payload: PutAdminConfigPayload = match serde_json::from_slice(&bytes) {
+    let payload: PutAdminConfigPayload = match parse_json_strict(&bytes) {
         Ok(p) => p,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid admin_config JSON"),
     };
@@ -451,7 +536,7 @@ async fn handle_put_revoke(state: &AppState, headers: &HeaderMap, body: Body) ->
         Err(resp) => return resp,
     };
 
-    let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+    let val: serde_json::Value = match parse_json_strict(&bytes) {
         Ok(v) => v,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid revocation JSON"),
     };
@@ -1010,7 +1095,7 @@ async fn handle_put_lock_delegate(state: &AppState, headers: &HeaderMap, body: B
         Err(resp) => return resp,
     };
 
-    let del: LockDelegation = match serde_json::from_slice(&bytes) {
+    let del: LockDelegation = match parse_json_strict(&bytes) {
         Ok(d) => d,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock delegation JSON"),
     };
@@ -1065,7 +1150,7 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
         }
     }
 
-    let req: LockTicketRequest = match serde_json::from_slice(&bytes) {
+    let req: LockTicketRequest = match parse_json_strict(&bytes) {
         Ok(r) => r,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock_ticket JSON"),
     };
@@ -1109,7 +1194,7 @@ async fn handle_post_lock(state: &AppState, body: Body) -> Response {
         Err(_) => return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Lock payload too large"),
     };
 
-    let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+    let val: serde_json::Value = match parse_json_strict(&bytes) {
         Ok(v) => v,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock JSON"),
     };
@@ -1180,7 +1265,7 @@ async fn handle_post_lock_freeze(state: &AppState, body: Body) -> Response {
             )
         }
     };
-    let req: LockFreezeRequest = match serde_json::from_slice(&bytes) {
+    let req: LockFreezeRequest = match parse_json_strict(&bytes) {
         Ok(r) => r,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock_freeze JSON"),
     };
@@ -1211,7 +1296,7 @@ async fn handle_post_lock_import(state: &AppState, body: Body) -> Response {
             )
         }
     };
-    let req: LockImportRequest = match serde_json::from_slice(&bytes) {
+    let req: LockImportRequest = match parse_json_strict(&bytes) {
         Ok(r) => r,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock_import JSON"),
     };
@@ -1242,7 +1327,7 @@ async fn handle_post_lock_commit(state: &AppState, body: Body) -> Response {
             )
         }
     };
-    let req: LockCommitRequest = match serde_json::from_slice(&bytes) {
+    let req: LockCommitRequest = match parse_json_strict(&bytes) {
         Ok(r) => r,
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid lock_commit JSON"),
     };
