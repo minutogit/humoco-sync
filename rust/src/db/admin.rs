@@ -132,14 +132,23 @@ impl SyncDb {
                 }
             }
 
-            // Prune orphaned slots in `channel` ONLY for removed pubkeys NOT present in REGISTERED_USERS
+            // Prune orphaned slots in `channel` (and inherited delta channels) ONLY for removed pubkeys NOT present in REGISTERED_USERS
             let removed_set: BTreeSet<String> = removed_pubkeys.into_iter().collect();
             if !removed_set.is_empty() {
+                let matches_pruned_channel = |slot_channel: &str| -> bool {
+                    match channel {
+                        "card" => slot_channel == "card" || slot_channel == "card_delta",
+                        "backup" => slot_channel == "backup" || slot_channel == "backup_delta",
+                        other => slot_channel == other,
+                    }
+                };
                 let mut slots_to_delete = Vec::new();
                 for entry in slot_meta.iter()? {
                     let (k, v) = entry?;
                     let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                    if meta.channel == channel && removed_set.contains(&meta.owner_pubkey) {
+                    if matches_pruned_channel(&meta.channel)
+                        && removed_set.contains(&meta.owner_pubkey)
+                    {
                         if reg_table.get(meta.owner_pubkey.as_str())?.is_some() {
                             continue;
                         }
@@ -150,7 +159,7 @@ impl SyncDb {
                             &meta.owner_pubkey,
                             now_secs,
                         )?
-                        .is_some_and(|a| a.allowed_channels.contains(channel));
+                        .is_some_and(|a| a.allowed_channels.contains(&meta.channel));
                         if !still_authorized {
                             slots_to_delete.push(k.value().to_string());
                         }
@@ -220,11 +229,19 @@ impl SyncDb {
             for entry in slot_meta.iter()? {
                 let (_, v) = entry?;
                 let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                if meta.channel == "media" || meta.channel == "backup" {
+                if !matches!(
+                    meta.channel.as_str(),
+                    "card" | "card_delta" | "wot" | "post"
+                ) {
                     continue;
                 }
                 // Hybrid invariant: ONLY admin_app member slots appear in index.json!
-                let key = admin_member_key(&meta.channel, &meta.owner_pubkey);
+                let auth_channel = if meta.channel == "card_delta" {
+                    "card"
+                } else {
+                    meta.channel.as_str()
+                };
+                let key = admin_member_key(auth_channel, &meta.owner_pubkey);
                 if admin_table.get(key.as_str())?.is_some() {
                     if !owner_access_cache.contains_key(&meta.owner_pubkey) {
                         let resolved = Self::resolve_member_access_in_txn(
@@ -246,7 +263,6 @@ impl SyncDb {
                     }
                     entries.push(SyncIndexEntry {
                         id: meta.owner_pubkey,
-                        prefix: meta.prefix,
                         channel: meta.channel,
                         mtime: meta.mtime,
                         size: meta.size,
@@ -255,11 +271,7 @@ impl SyncDb {
                 }
             }
         }
-        entries.sort_by(|a, b| {
-            a.id.cmp(&b.id)
-                .then(a.channel.cmp(&b.channel))
-                .then(a.prefix.cmp(&b.prefix))
-        });
+        entries.sort_by(|a, b| a.id.cmp(&b.id).then(a.channel.cmp(&b.channel)));
         let json_bytes = serde_json::to_vec(&entries)?;
         let etag = sha256_hex(&json_bytes);
         Ok((entries, etag))

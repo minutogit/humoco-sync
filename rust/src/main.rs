@@ -109,8 +109,6 @@ enum SignTestCmd {
         #[arg(long, default_value = "")]
         channel: String,
         #[arg(long, default_value = "")]
-        prefix: String,
-        #[arg(long, default_value = "")]
         media_id: String,
         #[arg(long)]
         ts: i64,
@@ -548,7 +546,6 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
             sk,
             method,
             channel,
-            prefix,
             media_id,
             ts,
             nonce,
@@ -581,7 +578,7 @@ fn run_sign_test(cmd: SignTestCmd) -> i32 {
                 } else {
                     channel
                 };
-                parse_member_message(&method, &target, &prefix, ts, &nonce, &body_hash)
+                parse_member_message(&method, &target, ts, &nonce, &body_hash)
             };
             let sig = sk.sign(msg.as_bytes());
             println!("{}", hex::encode(sig.to_bytes()));

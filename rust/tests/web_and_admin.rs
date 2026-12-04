@@ -785,7 +785,7 @@ async fn test_s08_router_caps_form_body_and_preserves_large_slot_uploads() {
     // 2. Large binary PUT /sync.php (> 64 KiB) still works up to channel quota
     let big_backup = vec![0x5Au8; 200_000];
     let mut put_req = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "backup", "", "", now, &big_backup) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "backup", "", now, &big_backup) {
         put_req = put_req.header(k, v);
     }
     let put_resp = put_req.body(big_backup).send().await.unwrap();

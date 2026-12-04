@@ -79,7 +79,6 @@ pub fn sign_member_headers(
     sk: &SigningKey,
     method: &str,
     channel: &str,
-    prefix: &str,
     media_id: &str,
     ts: i64,
     body: &[u8],
@@ -92,7 +91,7 @@ pub fn sign_member_headers(
     } else {
         channel.to_string()
     };
-    let msg = parse_member_message(method, &target, prefix, ts, &nonce, &body_hash);
+    let msg = parse_member_message(method, &target, ts, &nonce, &body_hash);
     let sig = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
     let mut headers = vec![
         ("X-Drop-Pubkey", pk),
@@ -101,9 +100,6 @@ pub fn sign_member_headers(
         ("X-Drop-Nonce", nonce),
         ("X-Drop-Signature", sig),
     ];
-    if !prefix.is_empty() {
-        headers.push(("X-Drop-Prefix", prefix.to_string()));
-    }
     if !media_id.is_empty() {
         headers.push(("X-Media-Id", media_id.to_string()));
     }
@@ -249,7 +245,7 @@ pub async fn fetch_bound_ticket_signed(
     let ts = unix_now() as i64;
     let nonce = random_hex(16);
     let pk_hex = hex::encode(caller_sk.verifying_key().as_bytes());
-    let msg = parse_member_message("POST", "lock_ticket", "", ts, &nonce, &sha256_hex(&body));
+    let msg = parse_member_message("POST", "lock_ticket", ts, &nonce, &sha256_hex(&body));
     let sig = hex::encode(caller_sk.sign(msg.as_bytes()).to_bytes());
     let resp = srv
         .client

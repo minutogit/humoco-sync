@@ -634,7 +634,7 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
         $sig = strtolower(trim((string)($_SERVER['HTTP_X_DROP_SIGNATURE'] ?? '')));
         if ($ts === null || preg_match('/\A[0-9a-f]{64}\z/', $pk) !== 1 || preg_match('/\A[0-9a-f]{32}\z/', $nonce) !== 1 || preg_match('/\A[0-9a-f]{128}\z/', $sig) !== 1) lock_fail(400, 'Missing or invalid auth headers');
         if (!lock_in_time_window($ts, $now, 60)) lock_fail(401, 'Timestamp outside allowed window');
-        if (!lock_verify_sig(hex2bin($pk), hex2bin($sig), "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash('sha256', $rawBody))) lock_fail(401, 'Invalid request signature');
+        if (!lock_verify_sig(hex2bin($pk), hex2bin($sig), "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash('sha256', $rawBody))) lock_fail(401, 'Invalid request signature');
         if (!lock_consume_nonce($p, "req:{$nonce}", 120, $now)) lock_fail(409, 'Nonce already used');
         if (!($adminPubHex !== '' && hash_equals($adminPubHex, $pk)) && !in_array($pk, lock_read_members($configFile), true)) lock_fail(403, 'Account is not authorized for lock tickets');
     } else {

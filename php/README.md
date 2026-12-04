@@ -66,11 +66,13 @@ return [
     'disable_rate_limit'   => false,
 
     'channels' => [
-        'card'   => ['max_bytes' => 524288,  'ttl_days' => 30],
-        'wot'    => ['max_bytes' => 524288,  'ttl_days' => 30],
-        'backup' => ['max_bytes' => 5242880, 'ttl_days' => 180],
-        'post'   => ['max_bytes' => 524288,  'ttl_days' => 21],
-        'media'  => [
+        'card'         => ['max_bytes' => 524288,  'ttl_days' => 30],
+        'card_delta'   => ['max_bytes' => 131072,  'ttl_days' => 30],
+        'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
+        'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
+        'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
+        'post'         => ['max_bytes' => 524288,  'ttl_days' => 21],
+        'media'        => [
             'max_bytes'      => 524288,  // max 512 KB per encrypted image blob
             'max_user_count' => 12,      // max 12 images per member
             'max_user_bytes' => 6291456, // max 6 MB total media per member
@@ -101,7 +103,7 @@ All mutating requests must use custom HTTP headers:
 | Method & Route | Required Headers | Description |
 |---|---|---|
 | `GET sync.php?info` | – | Self-description: returns `drop_pub`, `read_url`, `register_url`, `channels`, `revocation`, and `lock` metadata. |
-| `HEAD sync.php` | `X-Drop-Pubkey` *(optional: `X-Channel`, `X-Drop-Prefix`, `X-Media-Id`)* | Capability check: returns `200 OK` with `X-Drop-Authorized: true\|false`, `X-Drop-Channels`, `X-Channel-Max-Bytes`, `X-Channel-Ttl-Days`, `X-Slot-Occupied`, `ETag`, and `X-Media-*` headers (`400` on invalid header syntax). |
+| `HEAD sync.php` | `X-Drop-Pubkey` *(optional: `X-Channel`, `X-Media-Id`)* | Capability check: returns `200 OK` with `X-Drop-Authorized: true\|false`, `X-Drop-Channels`, `X-Channel-Max-Bytes`, `X-Channel-Ttl-Days`, `X-Slot-Occupied`, `ETag`, and `X-Media-*` headers (`400` on invalid header syntax). |
 | `PUT sync.php` | `X-Drop-Pubkey`, `X-Channel`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, optional `If-Match`, optional `X-Media-Id` | Raw binary slot or media upload. Enforces content length, replay nonce, `If-Match` concurrency, and quota/LRU eviction. |
 | `DELETE sync.php` | `X-Drop-Pubkey`, `X-Channel`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Member slot or media deletion (`X-Media-Id`). |
 | `DELETE sync.php?account` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Wipes caller slots, media blobs, and memberships (Lock Channel entries stay immune until `retain_until_quarter + 30d`). |

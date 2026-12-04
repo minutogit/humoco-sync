@@ -845,7 +845,6 @@ fn test_s01_ticket_replay_rejected_at_exact_expiry_boundary() {
     let msg = parse_member_message(
         "POST",
         "lock_ticket",
-        "",
         ts_signed,
         &nonce,
         &sha256_hex(&raw_body),

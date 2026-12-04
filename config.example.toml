@@ -90,12 +90,20 @@ store_contact_email = false
 max_bytes = 524288
 ttl_days = 90
 
+[profiles.free.channels.card_delta]
+max_bytes = 131072
+ttl_days = 90
+
 [profiles.free.channels.wot]
 max_bytes = 131072
 ttl_days = 90
 
 [profiles.free.channels.backup]
 max_bytes = 524288
+ttl_days = 90
+
+[profiles.free.channels.backup_delta]
+max_bytes = 262144
 ttl_days = 90
 
 [profiles.free.channels.post]
@@ -118,12 +126,20 @@ store_contact_email = false
 max_bytes = 1048576
 ttl_days = 0
 
+[profiles.friends.channels.card_delta]
+max_bytes = 262144
+ttl_days = 0
+
 [profiles.friends.channels.wot]
 max_bytes = 262144
 ttl_days = 0
 
 [profiles.friends.channels.backup]
 max_bytes = 4194304
+ttl_days = 0
+
+[profiles.friends.channels.backup_delta]
+max_bytes = 524288
 ttl_days = 0
 
 [profiles.friends.channels.post]
@@ -147,12 +163,20 @@ store_contact_email = true
 max_bytes = 2097152
 ttl_days = 365
 
+[profiles.pro.channels.card_delta]
+max_bytes = 524288
+ttl_days = 365
+
 [profiles.pro.channels.wot]
 max_bytes = 524288
 ttl_days = 365
 
 [profiles.pro.channels.backup]
 max_bytes = 16777216
+ttl_days = 365
+
+[profiles.pro.channels.backup_delta]
+max_bytes = 2097152
 ttl_days = 365
 
 [profiles.pro.channels.post]

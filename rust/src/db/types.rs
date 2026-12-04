@@ -92,8 +92,6 @@ pub struct SlotMetaRecord {
     pub owner_pubkey: String,
     pub channel: String,
     pub slot_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
     pub size: usize,
     pub etag: String,
     pub mtime: u64,
@@ -153,8 +151,6 @@ pub struct HeadCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncIndexEntry {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
     pub channel: String,
     pub mtime: u64,
     pub size: usize,

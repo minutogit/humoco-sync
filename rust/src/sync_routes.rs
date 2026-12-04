@@ -100,8 +100,8 @@ use crate::crypto::{
     format_admin_put_config_message, format_admin_put_lock_delegate_message,
     format_admin_put_members_message, format_admin_put_revoke_message, format_admin_status_message,
     format_delete_account_message, normalize_pubkey_hex, parse_member_message, sha256_hex,
-    unix_now, validate_admin_member_channel, validate_channel, validate_drop_prefix,
-    validate_nonce_hex, verify_ed25519_hex, verify_revocation_notice, RevocationNotice,
+    unix_now, validate_admin_member_channel, validate_channel, validate_nonce_hex,
+    verify_ed25519_hex, verify_revocation_notice, RevocationNotice,
 };
 use crate::db::{normalize_etag, AdminConfigOverrides, ConditionalPrecondition};
 use crate::lock_rotation::{LockCommitRequest, LockFreezeRequest, LockImportRequest};
@@ -362,31 +362,14 @@ async fn handle_head(state: &AppState, headers: &HeaderMap) -> Response {
     }
 
     let channel = match optional_header_str(headers, "x-channel") {
-        Ok(Some(raw)) => match validate_admin_member_channel(raw)
-            .filter(|ch| ch != "lock" || state.config.lock.enabled)
+        Ok(Some(raw)) => match validate_channel(raw)
+            .or_else(|| (raw.trim() == "lock" && state.config.lock.enabled).then(|| "lock".to_string()))
         {
             Some(ch) => Some(ch),
             None => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Channel"),
         },
         Ok(None) => None,
         Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Channel"),
-    };
-
-    let prefix = match optional_header_str(headers, "x-drop-prefix") {
-        Ok(Some(raw)) => {
-            if channel.as_deref() == Some("media") {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "X-Drop-Prefix is disallowed on media channel",
-                );
-            }
-            match validate_drop_prefix(raw) {
-                Some(p) => Some(p),
-                None => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-            }
-        }
-        Ok(None) => None,
-        Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
     };
 
     let media_id = match optional_header_str(headers, "x-media-id") {
@@ -403,7 +386,6 @@ async fn handle_head(state: &AppState, headers: &HeaderMap) -> Response {
         &state.config,
         &pubkey,
         channel.as_deref(),
-        prefix.as_deref(),
         media_id.as_deref(),
         now,
     ) {
@@ -711,23 +693,13 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
         return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
     }
 
-    let (target, prefix_opt, media_id_opt) = if channel == "media" {
-        match optional_header_str(headers, "x-drop-prefix") {
-            Ok(Some(_)) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "X-Drop-Prefix is disallowed on media channel",
-                );
-            }
-            Ok(None) => {}
-            Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-        }
+    let (target, media_id_opt) = if channel == "media" {
         let Ok(Some(mid)) =
             optional_header_str(headers, "x-media-id").map(|o| o.and_then(normalize_pubkey_hex))
         else {
             return json_error(StatusCode::BAD_REQUEST, "Missing or invalid X-Media-Id");
         };
-        (format!("media:{}", mid), None, Some(mid))
+        (format!("media:{}", mid), Some(mid))
     } else {
         match optional_header_str(headers, "x-media-id") {
             Ok(Some(_)) => {
@@ -739,15 +711,7 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
             Ok(None) => {}
             Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Media-Id"),
         }
-        let prefix = match optional_header_str(headers, "x-drop-prefix") {
-            Ok(Some(raw)) => match validate_drop_prefix(raw) {
-                Some(p) => Some(p),
-                None => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-            },
-            Ok(None) => None,
-            Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-        };
-        (channel.clone(), prefix, None)
+        (channel.clone(), None)
     };
 
     // Enforce channel membership and resolve exact per-channel byte budget BEFORE buffering body.
@@ -791,14 +755,7 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
     }
 
     let body_hash = sha256_hex(&bytes);
-    let canonical = parse_member_message(
-        "PUT",
-        &target,
-        prefix_opt.as_deref().unwrap_or(""),
-        ts,
-        &nonce,
-        &body_hash,
-    );
+    let canonical = parse_member_message("PUT", &target, ts, &nonce, &body_hash);
     if !verify_ed25519_hex(&pubkey, &sig, canonical.as_bytes()) {
         return json_error(StatusCode::UNAUTHORIZED, "Invalid signature");
     }
@@ -822,15 +779,9 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
             .db
             .put_media(&state.config, &pubkey, mid, &bytes, &precondition, now)
     } else {
-        state.db.put_slot(
-            &state.config,
-            &pubkey,
-            &channel,
-            prefix_opt.as_deref(),
-            &bytes,
-            &precondition,
-            now,
-        )
+        state
+            .db
+            .put_slot(&state.config, &pubkey, &channel, &bytes, &precondition, now)
     };
 
     match outcome {
@@ -844,10 +795,7 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
                 "evicted_media": out.evicted_media,
             });
             if media_id_opt.is_none() {
-                match state
-                    .db
-                    .sign_slot_ack(&pubkey, prefix_opt.as_deref(), &channel, &etag, now)
-                {
+                match state.db.sign_slot_ack(&pubkey, &channel, &etag, now) {
                     Ok(ack) => {
                         body_json["slot_ack"] = ack;
                     }
@@ -886,17 +834,7 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
         return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
     }
 
-    let (target, prefix_opt, media_id_opt) = if channel == "media" {
-        match optional_header_str(headers, "x-drop-prefix") {
-            Ok(Some(_)) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "X-Drop-Prefix is disallowed on media channel",
-                );
-            }
-            Ok(None) => {}
-            Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-        }
+    let (target, media_id_opt) = if channel == "media" {
         let media_id = match optional_header_str(headers, "x-media-id") {
             Ok(Some(raw)) => match normalize_pubkey_hex(raw) {
                 Some(m) => Some(m),
@@ -909,17 +847,9 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
             Some(mid) => format!("media:{}", mid),
             None => "media".to_string(),
         };
-        (target, None, media_id)
+        (target, media_id)
     } else {
-        let prefix = match optional_header_str(headers, "x-drop-prefix") {
-            Ok(Some(raw)) => match validate_drop_prefix(raw) {
-                Some(p) => Some(p),
-                None => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-            },
-            Ok(None) => None,
-            Err(()) => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Drop-Prefix"),
-        };
-        (channel.clone(), prefix, None)
+        (channel.clone(), None)
     };
 
     let bytes = match axum::body::to_bytes(body, 4096).await {
@@ -927,14 +857,7 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid DELETE body"),
     };
     let body_hash = sha256_hex(&bytes);
-    let canonical = parse_member_message(
-        "DELETE",
-        &target,
-        prefix_opt.as_deref().unwrap_or(""),
-        ts,
-        &nonce,
-        &body_hash,
-    );
+    let canonical = parse_member_message("DELETE", &target, ts, &nonce, &body_hash);
     if !verify_ed25519_hex(&pubkey, &sig, canonical.as_bytes()) {
         return json_error(StatusCode::UNAUTHORIZED, "Invalid signature");
     }
@@ -965,10 +888,7 @@ async fn handle_delete_slot(state: &AppState, headers: &HeaderMap, body: Body) -
             Err(e) => db_err_to_response(e),
         }
     } else {
-        match state
-            .db
-            .delete_slot(&state.config, &pubkey, &channel, prefix_opt.as_deref(), now)
-        {
+        match state.db.delete_slot(&state.config, &pubkey, &channel, now) {
             Ok(()) => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1188,7 +1108,7 @@ async fn handle_post_lock_ticket(state: &AppState, headers: &HeaderMap, body: Bo
             return json_error(StatusCode::UNAUTHORIZED, "Timestamp outside allowed window");
         }
         let body_hash = sha256_hex(&bytes);
-        let msg = parse_member_message("POST", "lock_ticket", "", ts, nonce, &body_hash);
+        let msg = parse_member_message("POST", "lock_ticket", ts, nonce, &body_hash);
         if !verify_ed25519_hex(pubkey, sig, msg.as_bytes()) {
             return json_error(StatusCode::UNAUTHORIZED, "Invalid request signature");
         }
@@ -1563,7 +1483,10 @@ async fn handle_static_data(
         };
     }
 
-    if !matches!(channel, "card" | "wot" | "backup" | "post") {
+    if !matches!(
+        channel,
+        "card" | "card_delta" | "wot" | "backup" | "backup_delta" | "post"
+    ) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if !is_valid_slot_id_exact(slot_or_media) {
@@ -1610,12 +1533,7 @@ fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
 }
 
 fn is_valid_slot_id_exact(s: &str) -> bool {
-    if let Some((pk, prefix)) = s.split_once('_') {
-        normalize_pubkey_hex(pk).as_deref() == Some(pk)
-            && validate_drop_prefix(prefix).as_deref() == Some(prefix)
-    } else {
-        normalize_pubkey_hex(s).as_deref() == Some(s)
-    }
+    normalize_pubkey_hex(s).as_deref() == Some(s)
 }
 
 fn binary_or_json_response(

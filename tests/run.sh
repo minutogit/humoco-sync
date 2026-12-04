@@ -106,29 +106,28 @@ sha256_file_hex() {
 verify_slot_ack_json() {
   local json_file="$1"
   local expected_pub="$2"
-  local expected_prefix="$3"
-  local expected_channel="$4"
-  local expected_etag="$5"
-  local info_json="$6"
-  local label_msg="$7"
+  local expected_channel="$3"
+  local expected_etag="$4"
+  local info_json="$5"
+  local label_msg="$6"
   if command -v php >/dev/null 2>&1 && php -r 'exit(function_exists("sodium_crypto_sign_verify_detached") ? 0 : 1);' 2>/dev/null; then
     if ! php -r '
       $d = json_decode(file_get_contents($argv[1]), true);
       if (!is_array($d) || !isset($d["slot_ack"]) || !is_array($d["slot_ack"])) { fwrite(STDERR, "missing slot_ack\n"); exit(1); }
       $ack = $d["slot_ack"];
       if (($ack["pubkey"] ?? null) !== $argv[2]) { fwrite(STDERR, "pubkey mismatch\n"); exit(1); }
-      if (!array_key_exists("prefix", $ack) || ($argv[3] === "" ? $ack["prefix"] !== null : $ack["prefix"] !== $argv[3])) { fwrite(STDERR, "prefix mismatch\n"); exit(1); }
-      if (($ack["channel"] ?? null) !== $argv[4]) { fwrite(STDERR, "channel mismatch\n"); exit(1); }
-      if (($ack["etag"] ?? null) !== $argv[5]) { fwrite(STDERR, "etag mismatch\n"); exit(1); }
+      if (array_key_exists("prefix", $ack)) { fwrite(STDERR, "unexpected prefix key in slot_ack\n"); exit(1); }
+      if (($ack["channel"] ?? null) !== $argv[3]) { fwrite(STDERR, "channel mismatch\n"); exit(1); }
+      if (($ack["etag"] ?? null) !== $argv[4]) { fwrite(STDERR, "etag mismatch\n"); exit(1); }
       $lockPub = (string)($ack["lock_pub"] ?? "");
       $sig = (string)($ack["sig"] ?? "");
       $ts = (string)($ack["timestamp"] ?? "");
       if (!preg_match("/\\A[0-9a-f]{64}\\z/", $lockPub) || !preg_match("/\\A[0-9a-f]{128}\\z/", $sig) || $ts === "") { fwrite(STDERR, "invalid lock_pub/sig/ts\n"); exit(1); }
-      $info = json_decode($argv[6], true);
+      $info = json_decode($argv[5], true);
       if (is_array($info) && isset($info["lock"]["lock_pub"]) && $info["lock"]["lock_pub"] !== $lockPub) { fwrite(STDERR, "info lock_pub mismatch\n"); exit(1); }
-      $msg = "HUMOCO-SLOT-ACK-V1\n{$lockPub}\n{$argv[2]}\n{$argv[3]}\n{$argv[4]}\n{$argv[5]}\n{$ts}";
+      $msg = "HUMOCO-SLOT-ACK-V1\n{$lockPub}\n{$argv[2]}\n{$argv[3]}\n{$argv[4]}\n{$ts}";
       if (!sodium_crypto_sign_verify_detached(hex2bin($sig), $msg, hex2bin($lockPub))) { fwrite(STDERR, "invalid slot_ack ed25519 signature\n"); exit(1); }
-    ' "$json_file" "$expected_pub" "$expected_prefix" "$expected_channel" "$expected_etag" "$info_json"; then
+    ' "$json_file" "$expected_pub" "$expected_channel" "$expected_etag" "$info_json"; then
       fail "$label_msg"
     fi
     ok "$label_msg"
@@ -354,7 +353,7 @@ run_blackbox_protocol_suite() {
   local etag1
   etag1="$(sha256_file_hex "$TMP_ROOT/card1.bin")"
   assert_contains "$(tr -d '\r' < "$TMP_ROOT/put1.hdr" | tr '[:upper:]' '[:lower:]')" "etag: \"${etag1}\"" "PUT slot returns matching ETag header"
-  verify_slot_ack_json "$TMP_ROOT/put1.json" "$friend_pk" "" "card" "$etag1" "$info_json" "PUT card slot_ack Ed25519 signature valid"
+  verify_slot_ack_json "$TMP_ROOT/put1.json" "$friend_pk" "card" "$etag1" "$info_json" "PUT card slot_ack Ed25519 signature valid"
 
   # Unauthorized HEAD against an existing slot/server must not leak channels, occupancy, or ETag
   local unauth_head_pk="000000000000000000000000000000000000000000000000000000000000cafe"
@@ -406,7 +405,7 @@ run_blackbox_protocol_suite() {
   nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/card2.bin")"
   assert_eq "$(curl -s -o "$TMP_ROOT/put2.json" -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: card" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" -H "If-Match: \"${etag1}\"" --data-binary "@$TMP_ROOT/card2.bin" "$endpoint")" "200" "If-Match matching current ETag updates slot"
-  verify_slot_ack_json "$TMP_ROOT/put2.json" "$friend_pk" "" "card" "$etag2" "$info_json" "Updated card slot_ack Ed25519 signature valid"
+  verify_slot_ack_json "$TMP_ROOT/put2.json" "$friend_pk" "card" "$etag2" "$info_json" "Updated card slot_ack Ed25519 signature valid"
 
   # Conditional GET + If-None-Match -> 304
   local get_code
@@ -434,7 +433,7 @@ run_blackbox_protocol_suite() {
     "${endpoint}?status")"
   assert_contains "$st_json" "\"admin_pubkey\":\"$admin_pk\"" "GET ?status returns server telemetry"
   assert_contains "$st_json" "\"protocol_version\":1" "GET ?status includes protocol_version=1"
-  assert_contains "$st_json" "\"server_version\":\"0.1.6\"" "GET ?status includes server_version"
+  assert_contains "$st_json" "\"server_version\":\"0.2.0\"" "GET ?status includes server_version"
   assert_contains "$st_json" "\"runtime\":\"$label\"" "GET ?status includes runtime=$label"
   assert_contains "$st_json" "\"max_members\":" "GET ?status includes max_members"
   assert_contains "$st_json" "\"max_user_bytes\":" "GET ?status includes max_user_bytes"
@@ -517,57 +516,62 @@ run_blackbox_protocol_suite() {
     "${endpoint}?status")"
   assert_eq "$drift_code" "401" "Stale timestamp returns 401 Unauthorized"
 
-  echo "=== Group 6 ($label): X-Drop-Prefix & Path Traversal ==="
-  printf 'home-device-slot' > "$TMP_ROOT/home.bin"
+  echo "=== Group 6 ($label): Delta Channels (card_delta/backup_delta) & Path Traversal ==="
+  printf 'card-delta-v1' > "$TMP_ROOT/card_delta.bin"
   ts="$(date +%s)"
   nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card --prefix home --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/home.bin")"
-  local pfx_code
-  pfx_code="$(curl -s -o "$TMP_ROOT/put_pfx.json" -w '%{http_code}' -X PUT \
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card_delta --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/card_delta.bin")"
+  local delta_code
+  delta_code="$(curl -s -o "$TMP_ROOT/put_delta.json" -w '%{http_code}' -X PUT \
     -H "X-Drop-Pubkey: $friend_pk" \
-    -H "X-Channel: card" \
-    -H "X-Drop-Prefix: home" \
+    -H "X-Channel: card_delta" \
     -H "X-Drop-Timestamp: $ts" \
     -H "X-Drop-Nonce: $nonce" \
     -H "X-Drop-Signature: $sig" \
     -H 'If-Match: "none"' \
-    --data-binary "@$TMP_ROOT/home.bin" \
+    --data-binary "@$TMP_ROOT/card_delta.bin" \
     "$endpoint")"
-  assert_eq "$pfx_code" "200" "PUT with valid X-Drop-Prefix and If-Match: none on absent slot succeeds"
-  verify_slot_ack_json "$TMP_ROOT/put_pfx.json" "$friend_pk" "home" "card" "$(sha256_file_hex "$TMP_ROOT/home.bin")" "$info_json" "Prefixed slot_ack Ed25519 signature valid"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}_home.card.bin")" "200" "Prefixed slot readable"
+  assert_eq "$delta_code" "200" "PUT card_delta succeeds via card membership inheritance"
+  verify_slot_ack_json "$TMP_ROOT/put_delta.json" "$friend_pk" "card_delta" "$(sha256_file_hex "$TMP_ROOT/card_delta.bin")" "$info_json" "card_delta slot_ack Ed25519 signature valid"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.card_delta.bin")" "200" "card_delta slot readable"
+  assert_contains "$(curl -sf "${data_url}/index.json")" "\"channel\":\"card_delta\"" "card_delta included in index.json"
 
-  local del_pfx_ts del_pfx_nonce del_pfx_sig idx_after_del
-  del_pfx_ts="$(date +%s)"
-  del_pfx_nonce="$(rand_nonce)"
-  del_pfx_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method DELETE --channel card --prefix home --ts "$del_pfx_ts" --nonce "$del_pfx_nonce")"
+  local del_delta_ts del_delta_nonce del_delta_sig idx_after_del
+  del_delta_ts="$(date +%s)"
+  del_delta_nonce="$(rand_nonce)"
+  del_delta_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method DELETE --channel card_delta --ts "$del_delta_ts" --nonce "$del_delta_nonce")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
     -H "X-Drop-Pubkey: $friend_pk" \
-    -H "X-Channel: card" \
-    -H "X-Drop-Prefix: home" \
-    -H "X-Drop-Timestamp: $del_pfx_ts" \
-    -H "X-Drop-Nonce: $del_pfx_nonce" \
-    -H "X-Drop-Signature: $del_pfx_sig" \
-    "$endpoint")" "200" "DELETE standard prefixed slot succeeds"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}_home.card.bin")" "404" "Deleted prefixed slot returns 404"
+    -H "X-Channel: card_delta" \
+    -H "X-Drop-Timestamp: $del_delta_ts" \
+    -H "X-Drop-Nonce: $del_delta_nonce" \
+    -H "X-Drop-Signature: $del_delta_sig" \
+    "$endpoint")" "200" "DELETE card_delta slot succeeds"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.card_delta.bin")" "404" "Deleted card_delta slot returns 404"
   idx_after_del="$(curl -sf "${data_url}/index.json")"
-  if [[ "$idx_after_del" == *"${friend_pk}_home.card.bin"* ]]; then
-    fail "Deleted prefixed slot still present in index.json"
+  if [[ "$idx_after_del" == *"\"channel\":\"card_delta\""* ]]; then
+    fail "Deleted card_delta slot still present in index.json"
   else
-    ok "Deleted prefixed slot omitted from index.json"
+    ok "Deleted card_delta slot omitted from index.json"
   fi
 
-  local bad_pfx_code
-  bad_pfx_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-    -H "X-Drop-Pubkey: $friend_pk" \
-    -H "X-Channel: card" \
-    -H "X-Drop-Prefix: bad--prefix" \
+  # PUT ?members&channel=card_delta must be rejected
+  ts="$(date +%s)"
+  nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_MEMBERS --channel card_delta --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/members.json")"
+  local bad_mem_code
+  bad_mem_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $admin_pk" \
     -H "X-Drop-Timestamp: $ts" \
-    -H "X-Drop-Nonce: $(rand_nonce)" \
+    -H "X-Drop-Nonce: $nonce" \
     -H "X-Drop-Signature: $sig" \
-    --data-binary "@$TMP_ROOT/home.bin" \
-    "$endpoint")"
-  assert_eq "$bad_pfx_code" "400" "Double-dash prefix rejected with 400"
+    --data-binary "@$TMP_ROOT/members.json" \
+    "${endpoint}?members&channel=card_delta")"
+  if [[ "$bad_mem_code" == "400" || "$bad_mem_code" == "404" ]]; then
+    ok "PUT ?members&channel=card_delta rejected ($bad_mem_code)"
+  else
+    fail "Expected 400/404 for PUT ?members&channel=card_delta, got $bad_mem_code"
+  fi
 
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' --path-as-is "${data_url}/../config.toml")" "404" "Path traversal blocked (404)"
 
@@ -599,7 +603,7 @@ run_blackbox_protocol_suite() {
     ok "Media blob excluded from index.json"
   fi
 
-  # Private backup slots are directly readable O(1) but omitted from index.json; 16-prefix cap returns 403 on 17th
+  # Private backup & backup_delta slots are directly readable O(1) but omitted from index.json
   local ch_auth ch_sig
   for ch_auth in backup post; do
     ts="$(date +%s)"; nonce="$(rand_nonce)"
@@ -610,39 +614,27 @@ run_blackbox_protocol_suite() {
   done
   printf 'bkp-secret' > "$TMP_ROOT/bkp_priv.bin"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --prefix priv --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" -H "X-Drop-Prefix: priv" \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" \
     -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
-    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "PUT prefixed backup succeeds"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}_priv.backup.bin")" "200" "Prefixed backup readable directly O(1)"
-  if [[ "$(curl -sf "${data_url}/index.json")" == *"\"channel\":\"backup\""* ]]; then
-    fail "index.json must NEVER include backup slots"
-  else
-    ok "Backup slot excluded from index.json"
-  fi
+    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "PUT backup succeeds"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.backup.bin")" "200" "Backup readable directly O(1)"
 
-  local pi p_sig
-  for pi in $(seq 1 16); do
-    ts="$(date +%s)"; nonce="$(rand_nonce)"
-    p_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --prefix "p${pi}" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
-    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-      -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" -H "X-Drop-Prefix: p${pi}" \
-      -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $p_sig" \
-      --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "PUT post prefix ${pi}/16 succeeds"
-  done
+  printf 'bkp-delta-secret' > "$TMP_ROOT/bkp_delta.bin"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
-  p_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --prefix "p17" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup_delta --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_delta.bin")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" -H "X-Drop-Prefix: p17" \
-    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $p_sig" \
-    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "403" "17th active prefix in same channel rejected with 403"
-  ts="$(date +%s)"; nonce="$(rand_nonce)"
-  p_sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel post --prefix "p1" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_priv.bin")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: post" -H "X-Drop-Prefix: p1" \
-    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $p_sig" \
-    --data-binary "@$TMP_ROOT/bkp_priv.bin" "$endpoint")" "200" "Overwriting existing active prefix succeeds at 16 cap"
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup_delta" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_delta.bin" "$endpoint")" "200" "PUT backup_delta succeeds via backup inheritance"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.backup_delta.bin")" "200" "backup_delta readable directly O(1)"
+
+  if [[ "$(curl -sf "${data_url}/index.json")" == *"\"channel\":\"backup"* ]]; then
+    fail "index.json must NEVER include backup or backup_delta slots"
+  else
+    ok "backup and backup_delta slots excluded from index.json"
+  fi
 
   # PUT media precondition If-None-Match matching ETag -> 412
   ts="$(date +%s)"
@@ -719,6 +711,40 @@ run_blackbox_protocol_suite() {
     -H "X-Drop-Signature: $sig" \
     "$endpoint")" "200" "DELETE single media blob succeeds"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${media_id}.media.bin")" "404" "Deleted media returns 404"
+
+  # Verify pruning of inherited card_delta & backup_delta on PUT ?members removal
+  printf 'card-delta-prune' > "$TMP_ROOT/cd_prune.bin"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card_delta --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/cd_prune.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: card_delta" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/cd_prune.bin" "$endpoint")" "200" "PUT card_delta before prune succeeds"
+
+  printf '{"pubkeys":[]}' > "$TMP_ROOT/empty_members.json"
+  for prune_ch in card backup; do
+    ts="$(date +%s)"; nonce="$(rand_nonce)"
+    ch_sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_MEMBERS --channel "$prune_ch" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/empty_members.json")"
+    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+      -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $ch_sig" \
+      --data-binary "@$TMP_ROOT/empty_members.json" "${endpoint}?members&channel=${prune_ch}")" "200" "Clear members on ${prune_ch}"
+  done
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.card_delta.bin")" "404" "Removed card member prunes card_delta slot (404)"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.backup_delta.bin")" "404" "Removed backup member prunes backup_delta slot (404)"
+
+  # Re-authorize friend on card and backup for remaining tests and restore card slot
+  for re_ch in card backup; do
+    ts="$(date +%s)"; nonce="$(rand_nonce)"
+    ch_sig="$("$helper_bin" sign-test sign-admin --sk "$admin_sk" --action PUT_MEMBERS --channel "$re_ch" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/members.json")"
+    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+      -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $ch_sig" \
+      --data-binary "@$TMP_ROOT/members.json" "${endpoint}?members&channel=${re_ch}")" "200" "Re-authorize friend on ${re_ch}"
+  done
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/card2.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: card" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/card2.bin" "$endpoint")" "200" "Restore friend card slot after prune test"
 
   # Bulk media delete (omitting X-Media-Id)
   printf 'media-webp-blob-2' > "$TMP_ROOT/m2.bin"
@@ -1631,30 +1657,30 @@ EOF
 
   dd if=/dev/zero bs=1024 count=450 of="$s06_dir/c2_b1.bin" 2>/dev/null
   ts="$(date +%s)"; nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem2_sk" --method PUT --channel backup --prefix p1 --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_b1.bin")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem2_pk" -H "X-Channel: backup" -H "X-Drop-Prefix: p1" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_b1.bin" "${c2_ep}")" "200" "SYNC-S06-03: mem2 uploads 450KB backup"
+  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem2_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_b1.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem2_pk" -H "X-Channel: backup" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_b1.bin" "${c2_ep}")" "200" "SYNC-S06-03: mem2 uploads 450KB backup"
 
   dd if=/dev/zero bs=1024 count=600 of="$s06_dir/c2_b2.bin" 2>/dev/null
   ts="$(date +%s)"; nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem2_sk" --method PUT --channel backup --prefix p2 --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_b2.bin")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem2_pk" -H "X-Channel: backup" -H "X-Drop-Prefix: p2" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_b2.bin" "${c2_ep}")" "507" "SYNC-S06-03: impossible 600KB upload returns 507"
+  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_b2.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem_pk" -H "X-Channel: backup" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_b2.bin" "${c2_ep}")" "507" "SYNC-S06-03: impossible 600KB upload returns 507"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${c2_mid}.media.bin")" "200" "SYNC-S06-03: 507 failure preserves mem1 media blob atomically"
 
   dd if=/dev/zero bs=1024 count=250 of="$s06_dir/c2_b3.bin" 2>/dev/null
   ts="$(date +%s)"; nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem2_sk" --method PUT --channel backup --prefix p3 --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_b3.bin")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem2_pk" -H "X-Channel: backup" -H "X-Drop-Prefix: p3" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_b3.bin" "${c2_ep}")" "200" "SYNC-S09-F1: feasible 250KB upload succeeds via Priority-3 LRU eviction"
+  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem2_sk" --method PUT --channel backup_delta --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_b3.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem2_pk" -H "X-Channel: backup_delta" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_b3.bin" "${c2_ep}")" "200" "SYNC-S09-F1: feasible 250KB upload succeeds via Priority-3 LRU eviction"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${c2_mid}.media.bin")" "404" "SYNC-S09-F1: PHP Priority-3 LRU evicted mem1 media blob (404)"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${s_mem2_pk}_p3.backup.bin")" "200" "SYNC-S09-F1: 250KB backup persisted after Priority-3 eviction"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${s_mem2_pk}.backup_delta.bin")" "200" "SYNC-S09-F1: 250KB backup_delta persisted after Priority-3 eviction"
 
   # 5) Anti-amnesia lock_key failure before slot commit
   mkdir -p "$c2_dir/humoco_sync_data/locks/2031-Q2/0000"
   rm -f "$c2_dir/humoco_sync_data/.lock_key.php"
   printf 'should-not-commit' > "$s06_dir/c2_amnesia.bin"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
-  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem_sk" --method PUT --channel card --prefix amnesia --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_amnesia.bin")"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem_pk" -H "X-Channel: card" -H "X-Drop-Prefix: amnesia" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_amnesia.bin" "${c2_ep}")" "500" "SYNC-S06-03: anti-amnesia lock_key error aborts PUT with 500"
-  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${s_mem_pk}_amnesia.card.bin")" "404" "SYNC-S06-03: aborted slot is NOT written to disk without slot_ack"
+  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/c2_amnesia.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem_pk" -H "X-Channel: card" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/c2_amnesia.bin" "${c2_ep}")" "500" "SYNC-S06-03: anti-amnesia lock_key error aborts PUT with 500"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${c2_data}/${s_mem_pk}.card.bin")" "404" "SYNC-S06-03: aborted slot is NOT written to disk without slot_ack"
 
   kill "$c2_pid" 2>/dev/null || true
   wait "$c2_pid" 2>/dev/null || true
@@ -2112,11 +2138,13 @@ return [
     'soft_warning_percent' => 80,
     'disable_rate_limit' => true,
     'channels' => [
-        'card'   => ['max_bytes' => 524288,  'ttl_days' => 0],
-        'wot'    => ['max_bytes' => 131072,  'ttl_days' => 0],
-        'backup' => ['max_bytes' => 4194304, 'ttl_days' => 0],
-        'post'   => ['max_bytes' => 131072,  'ttl_days' => 30],
-        'media'  => ['max_bytes' => 524288, 'max_user_count' => 12, 'max_user_bytes' => 3145728, 'max_channel_mb' => 32, 'ttl_days' => 90],
+        'card'         => ['max_bytes' => 524288,  'ttl_days' => 0],
+        'card_delta'   => ['max_bytes' => 131072,  'ttl_days' => 0],
+        'wot'          => ['max_bytes' => 131072,  'ttl_days' => 0],
+        'backup'       => ['max_bytes' => 4194304, 'ttl_days' => 0],
+        'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 0],
+        'post'         => ['max_bytes' => 131072,  'ttl_days' => 30],
+        'media'        => ['max_bytes' => 524288, 'max_user_count' => 12, 'max_user_bytes' => 3145728, 'max_channel_mb' => 32, 'ttl_days' => 90],
     ],
     'lock' => [
         'enabled' => true,

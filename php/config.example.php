@@ -13,11 +13,13 @@ return [
     'disable_rate_limit'   => false,
 
     'channels' => [
-        'card'   => ['max_bytes' => 524288,  'ttl_days' => 30],
-        'wot'    => ['max_bytes' => 524288,  'ttl_days' => 30],
-        'backup' => ['max_bytes' => 5242880, 'ttl_days' => 180],
-        'post'   => ['max_bytes' => 524288,  'ttl_days' => 21],
-        'media'  => [
+        'card'         => ['max_bytes' => 524288,  'ttl_days' => 30],
+        'card_delta'   => ['max_bytes' => 131072,  'ttl_days' => 30],
+        'wot'          => ['max_bytes' => 524288,  'ttl_days' => 30],
+        'backup'       => ['max_bytes' => 5242880, 'ttl_days' => 180],
+        'backup_delta' => ['max_bytes' => 524288,  'ttl_days' => 180],
+        'post'         => ['max_bytes' => 524288,  'ttl_days' => 21],
+        'media'        => [
             'max_bytes'      => 524288,  // max 512 KB per encrypted image blob
             'max_user_count' => 12,      // max 12 images per member
             'max_user_bytes' => 6291456, // max 6 MB total media per member

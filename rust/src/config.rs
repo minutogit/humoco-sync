@@ -9,7 +9,15 @@ use thiserror::Error;
 use url::Url;
 use zeroize::Zeroize;
 
-pub const ALLOWED_CHANNELS: [&str; 5] = ["card", "wot", "backup", "post", "media"];
+pub const ALLOWED_CHANNELS: [&str; 7] = [
+    "card",
+    "card_delta",
+    "wot",
+    "backup",
+    "backup_delta",
+    "post",
+    "media",
+];
 pub const ADMIN_MEMBER_CHANNELS: [&str; 6] = ["card", "wot", "backup", "post", "media", "lock"];
 pub const ALLOWED_GATES: [&str; 4] = ["email", "code", "pow", "open"];
 const RESERVED_DATA_DIRS: [&str; 4] = ["anchors", "sync", "admin", "api"];
@@ -384,6 +392,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     },
                 ),
                 (
+                    "card_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 131_072,
+                        ttl_days: 90,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
                     "wot".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 131_072,
@@ -396,6 +413,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     "backup".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
+                        ttl_days: 90,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
+                    "backup_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 262_144,
                         ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -441,6 +467,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     },
                 ),
                 (
+                    "card_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 262_144,
+                        ttl_days: 0,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
                     "wot".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 262_144,
@@ -453,6 +488,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     "backup".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 4_194_304,
+                        ttl_days: 0,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
+                    "backup_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 524_288,
                         ttl_days: 0,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -498,6 +542,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     },
                 ),
                 (
+                    "card_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 524_288,
+                        ttl_days: 365,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
                     "wot".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
@@ -510,6 +563,15 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     "backup".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 16_777_216,
+                        ttl_days: 365,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
+                    "backup_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 2_097_152,
                         ttl_days: 365,
                         max_user_count: None,
                         max_user_bytes: None,

@@ -5,7 +5,7 @@ use redb::ReadableTable;
 
 use super::maintenance::{admin_member_key, is_ttl_expired, slot_key};
 use super::*;
-use crate::config::{Config, ProfileConfig, ADMIN_MEMBER_CHANNELS};
+use crate::config::{Config, ProfileConfig, ADMIN_MEMBER_CHANNELS, ALLOWED_CHANNELS};
 
 impl SyncDb {
     pub fn get_admin_config_overrides(&self) -> Result<Option<AdminConfigOverrides>, DbError> {
@@ -233,6 +233,13 @@ impl SyncDb {
                 {
                     allowed.insert("media".to_string());
                 }
+                // Inherit card_delta from card and backup_delta from backup.
+                if prof.channels.contains_key("card_delta") && allowed.contains("card") {
+                    allowed.insert("card_delta".to_string());
+                }
+                if prof.channels.contains_key("backup_delta") && allowed.contains("backup") {
+                    allowed.insert("backup_delta".to_string());
+                }
                 Ok(Some(EffectiveAccess {
                     profile_name: prof_name,
                     profile: prof,
@@ -330,7 +337,6 @@ impl SyncDb {
         cfg: &Config,
         pubkey: &str,
         channel: Option<&str>,
-        prefix: Option<&str>,
         media_id: Option<&str>,
         now_secs: u64,
     ) -> Result<HeadCapability, DbError> {
@@ -403,10 +409,12 @@ impl SyncDb {
             });
         };
 
-        let allowed_channels: Vec<String> = ADMIN_MEMBER_CHANNELS
+        let allowed_channels: Vec<String> = ALLOWED_CHANNELS
             .iter()
+            .copied()
+            .chain(std::iter::once("lock"))
             .filter(|ch| {
-                access.allowed_channels.contains(**ch) || (**ch == "lock" && is_lock_server_admin)
+                access.allowed_channels.contains(*ch) || (*ch == "lock" && is_lock_server_admin)
             })
             .map(|s| s.to_string())
             .collect();
@@ -483,8 +491,7 @@ impl SyncDb {
                 }
             }
             Some(ch) if ch != "lock" => {
-                let slot_id = crate::crypto::format_slot_id(pubkey, prefix);
-                let skey = slot_key(ch, &slot_id);
+                let skey = slot_key(ch, pubkey);
                 if let Some(g) = slot_meta.get(skey.as_str())? {
                     let meta: SlotMetaRecord = serde_json::from_slice(g.value())?;
                     let ttl_days = access

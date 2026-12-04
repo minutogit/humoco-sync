@@ -34,7 +34,7 @@ Before triaging findings, the auditor MUST inspect:
 Auditors must evaluate candidate findings against these 10 non-negotiable architectural invariants:
 
 ### 1. Zero-Knowledge Public Static Reads (`GET <read_url>/...`)
-- **Invariant:** Static delivery of encrypted slots (`<id>[_<prefix>].<ch>.bin`), encrypted media blobs (`<blob_id>.media.bin`), blind 605-byte `.lock` entries, `/anchors/<anchor_id>.bin`, `revocation.json`, and friends-only `index.json` (`ETag` / `304 Not Modified`) is intentionally unauthenticated so standard static web servers (Apache/Nginx/Caddy) can serve reads without invoking PHP.
+- **Invariant:** Static delivery of encrypted slots (`<id>.<ch>.bin`), encrypted media blobs (`<blob_id>.media.bin`), blind 605-byte `.lock` entries, `/anchors/<anchor_id>.bin`, `revocation.json`, and friends-only `index.json` (`ETag` / `304 Not Modified`) is intentionally unauthenticated so standard static web servers (Apache/Nginx/Caddy) can serve reads without invoking PHP.
 - **Rule:** Flagging unauthenticated `GET <read_url>/...` reads on client-side AEAD-encrypted blobs or blind lock hashes as broken access control is a `[FALSE POSITIVE / MISINTERPRETATION]`.
 
 ### 2. Unauthenticated `POST ?lock` & Zero-Write WAF Probe Admission (`SPEC.md` §6.2–§6.4)

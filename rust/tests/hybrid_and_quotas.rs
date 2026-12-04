@@ -58,7 +58,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
         (&public_sk, b"public-card".as_slice()),
     ] {
         let mut req = srv.client.put(format!("{}/sync.php", srv.base_url));
-        for (k, v) in sign_member_headers(sk, "PUT", "card", "", "", now, tag) {
+        for (k, v) in sign_member_headers(sk, "PUT", "card", "", now, tag) {
             req = req.header(k, v);
         }
         assert_eq!(
@@ -73,7 +73,7 @@ async fn test_2_hybrid_isolation_and_index_json_privacy() {
 
         let mid = sha256_hex(tag);
         let mut req_m = srv.client.put(format!("{}/sync.php", srv.base_url));
-        for (k, v) in sign_member_headers(sk, "PUT", "media", "", &mid, now, tag) {
+        for (k, v) in sign_member_headers(sk, "PUT", "media", &mid, now, tag) {
             req_m = req_m.header(k, v);
         }
         assert_eq!(
@@ -306,7 +306,6 @@ async fn test_3_pool_isolation_and_prio3_media_eviction() {
         &srv.state.config,
         &free1,
         "card",
-        None,
         &vec![2u8; 500_000],
         &ConditionalPrecondition::None,
         now,
@@ -316,7 +315,6 @@ async fn test_3_pool_isolation_and_prio3_media_eviction() {
         &srv.state.config,
         &free2,
         "card",
-        None,
         &vec![3u8; 500_000],
         &ConditionalPrecondition::None,
         now,
@@ -329,7 +327,6 @@ async fn test_3_pool_isolation_and_prio3_media_eviction() {
             &srv.state.config,
             &free3,
             "card",
-            None,
             &vec![4u8; 100_000],
             &ConditionalPrecondition::None,
             now,
@@ -342,7 +339,6 @@ async fn test_3_pool_isolation_and_prio3_media_eviction() {
         &srv.state.config,
         &friend_pk,
         "card",
-        None,
         &vec![5u8; 200_000],
         &ConditionalPrecondition::None,
         now,
@@ -372,7 +368,6 @@ async fn test_3_pool_isolation_and_prio3_media_eviction() {
             &srv.state.config,
             &pro_pk,
             "backup",
-            None,
             &vec![7u8; 100_000],
             &ConditionalPrecondition::None,
             now + 20,
@@ -633,12 +628,7 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
         now,
     )
     .unwrap();
-    let mut victim_slot = sign_member_headers(
-        &victim_sk,
-        "PUT",
-        "card",
-        "",
-        "",
+    let mut victim_slot = sign_member_headers(&victim_sk, "PUT", "card", "",
         now as i64,
         b"secret-card",
     );
@@ -915,7 +905,6 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
         &srv.state.config,
         &pro_pk,
         "backup",
-        None,
         &vec![1u8; 800_000],
         &ConditionalPrecondition::None,
         now,
@@ -937,7 +926,6 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
         &srv.state.config,
         &hybrid_pk,
         "card",
-        None,
         &vec![3u8; 40_000],
         &ConditionalPrecondition::None,
         now,
@@ -979,7 +967,6 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
         &srv.state.config,
         &free_pk,
         "card",
-        None,
         &vec![5u8; 400_000],
         &ConditionalPrecondition::None,
         now + 2,
@@ -1018,7 +1005,6 @@ async fn test_s03_suspended_pool_isolation_empty_put_and_hybrid_prune() {
             &srv.state.config,
             &free_pk,
             "card",
-            Some("empty"),
             b"",
             &ConditionalPrecondition::None,
             now + 3,
@@ -1112,7 +1098,7 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
         "Lock-only admin member must NOT appear authorized when lock.enabled = false"
     );
     let cap_card_lock = db
-        .head_capability(&no_lock_cfg, &card_and_lock_pk, None, None, None, now)
+        .head_capability(&no_lock_cfg, &card_and_lock_pk, None, None, now)
         .unwrap();
     assert!(cap_card_lock.authorized);
     assert!(
@@ -1126,7 +1112,6 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
             &srv.state.config,
             &card_and_lock_pk,
             "post",
-            None,
             b"ephemeral-post-v1",
             &ConditionalPrecondition::None,
             now,
@@ -1154,7 +1139,6 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
             &card_and_lock_pk,
             Some("post"),
             None,
-            None,
             expired_now,
         )
         .unwrap();
@@ -1173,7 +1157,6 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
             &srv.state.config,
             &card_and_lock_pk,
             Some("media"),
-            None,
             Some(&mid),
             expired_now,
         )
@@ -1187,7 +1170,6 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
             &srv.state.config,
             &card_and_lock_pk,
             "post",
-            None,
             b"ephemeral-post-v2",
             &ConditionalPrecondition::IfMatch(put_post.etag),
             expired_now,
@@ -1202,7 +1184,6 @@ async fn test_s03_lock_disabled_capability_ttl_expiry_and_profile_safety() {
         &srv.state.config,
         &card_and_lock_pk,
         "post",
-        None,
         b"ephemeral-post-v2",
         &ConditionalPrecondition::IfNoneMatchStar,
         expired_now,
@@ -1298,7 +1279,7 @@ async fn test_s03_suspended_media_ttl_enforcement() {
 
     // 3. head_capability must apply resolved profile media TTL for Suspended accounts (both owner stats and X-Media-Id lookup)
     let cap_free = db
-        .head_capability(base_cfg, &free_pk, Some("media"), None, None, now)
+        .head_capability(base_cfg, &free_pk, Some("media"), None, now)
         .unwrap();
     assert_eq!(
         cap_free.media_used_count, 0,
@@ -1311,7 +1292,6 @@ async fn test_s03_suspended_media_ttl_enforcement() {
             base_cfg,
             &observer_pk,
             Some("media"),
-            None,
             Some(&m_free),
             now,
         )
@@ -1327,7 +1307,6 @@ async fn test_s03_suspended_media_ttl_enforcement() {
             base_cfg,
             &observer_pk,
             Some("media"),
-            None,
             Some(&m_pro),
             now,
         )
@@ -1413,7 +1392,6 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
         base_cfg,
         &dual_pk,
         "card",
-        None,
         b"dual-infinite-friends-card",
         &ConditionalPrecondition::None,
         card_old_ts,
@@ -1434,7 +1412,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
 
     // 1. head_capability, get_slot_blob, build_admin_index, get_media_blob must all agree on "friends"
     let cap = db
-        .head_capability(base_cfg, &dual_pk, Some("card"), None, None, now)
+        .head_capability(base_cfg, &dual_pk, Some("card"), None, now)
         .unwrap();
     assert_eq!(cap.slot_occupied, Some(true));
     assert!(
@@ -1514,7 +1492,7 @@ async fn test_s03_admin_config_overrides_applied_across_all_db_paths() {
     })
     .unwrap();
     assert!(
-        db.delete_slot(&cfg2, &dual2_pk, "backup", None, now).is_ok(),
+        db.delete_slot(&cfg2, &dual2_pk, "backup", now).is_ok(),
         "delete_slot must honor admin_config overrides where starter_backup (15 MiB > 10 MiB friends) grants backup channel"
     );
 }
@@ -1651,7 +1629,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(card_blob.clone());
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", ts, &card_blob) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", ts, &card_blob) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -1684,12 +1662,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(friend_media_blob.clone());
-    for (k, v) in sign_member_headers(
-        &friend_sk,
-        "PUT",
-        "media",
-        "",
-        &friend_media_id,
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &friend_media_id,
         ts,
         &friend_media_blob,
     ) {
@@ -1707,7 +1680,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(free_wot_blob.clone());
-    for (k, v) in sign_member_headers(&free_sk, "PUT", "wot", "", "", ts, &free_wot_blob) {
+    for (k, v) in sign_member_headers(&free_sk, "PUT", "wot", "", ts, &free_wot_blob) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -1718,12 +1691,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(free_media_blob.clone());
-    for (k, v) in sign_member_headers(
-        &free_sk,
-        "PUT",
-        "media",
-        "",
-        &free_media_id,
+    for (k, v) in sign_member_headers(&free_sk, "PUT", "media", &free_media_id,
         ts,
         &free_media_blob,
     ) {
@@ -1804,12 +1772,7 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(friend_media_blob.clone());
-    for (k, v) in sign_member_headers(
-        &friend_sk,
-        "PUT",
-        "media",
-        "",
-        &friend_media_id,
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &friend_media_id,
         ts,
         &friend_media_blob,
     ) {
@@ -1900,7 +1863,7 @@ async fn test_s09_f4_grace_period_and_post_grace_downgrade() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(big_card.clone());
-    for (k, v) in sign_member_headers(&grace_sk, "PUT", "card", "", "", ts, &big_card) {
+    for (k, v) in sign_member_headers(&grace_sk, "PUT", "card", "", ts, &big_card) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -1944,7 +1907,7 @@ async fn test_s09_f4_grace_period_and_post_grace_downgrade() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(big_card.clone());
-    for (k, v) in sign_member_headers(&post_grace_sk, "PUT", "card", "", "", ts, &big_card) {
+    for (k, v) in sign_member_headers(&post_grace_sk, "PUT", "card", "", ts, &big_card) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 413);
@@ -1993,7 +1956,7 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(susp_slot.clone());
-    for (k, v) in sign_member_headers(&susp_sk, "PUT", "card", "", "", ts, &susp_slot) {
+    for (k, v) in sign_member_headers(&susp_sk, "PUT", "card", "", ts, &susp_slot) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -2003,12 +1966,7 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(susp_media_blob.clone());
-    for (k, v) in sign_member_headers(
-        &susp_sk,
-        "PUT",
-        "media",
-        "",
-        &susp_media_id,
+    for (k, v) in sign_member_headers(&susp_sk, "PUT", "media", &susp_media_id,
         ts,
         &susp_media_blob,
     ) {
@@ -2044,7 +2002,7 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(susp_slot.clone());
-    for (k, v) in sign_member_headers(&susp_sk, "PUT", "card", "", "", ts, &susp_slot) {
+    for (k, v) in sign_member_headers(&susp_sk, "PUT", "card", "", ts, &susp_slot) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 403);
@@ -2052,19 +2010,19 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
     // Suspended user cannot delete absent/unowned slot (403), CAN delete own leftover slot (200),
     // and then second DELETE returns 403.
     let mut req = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&susp_sk, "DELETE", "wot", "", "", ts, b"") {
+    for (k, v) in sign_member_headers(&susp_sk, "DELETE", "wot", "", ts, b"") {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 403);
 
     let mut req = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&susp_sk, "DELETE", "card", "", "", ts, b"") {
+    for (k, v) in sign_member_headers(&susp_sk, "DELETE", "card", "", ts, b"") {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
 
     let mut req = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&susp_sk, "DELETE", "card", "", "", ts, b"") {
+    for (k, v) in sign_member_headers(&susp_sk, "DELETE", "card", "", ts, b"") {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 403);
@@ -2271,7 +2229,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         .client
         .put(format!("{}/sync.php", srv_pool.base_url))
         .body(pro_blob1.clone());
-    for (k, v) in sign_member_headers(&pool_pro_sk, "PUT", "media", "", &pro_id1, ts, &pro_blob1) {
+    for (k, v) in sign_member_headers(&pool_pro_sk, "PUT", "media", &pro_id1, ts, &pro_blob1) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -2282,12 +2240,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         .client
         .put(format!("{}/sync.php", srv_pool.base_url))
         .body(free_blob1.clone());
-    for (k, v) in sign_member_headers(
-        &pool_free_sk,
-        "PUT",
-        "media",
-        "",
-        &free_id1,
+    for (k, v) in sign_member_headers(&pool_free_sk, "PUT", "media", &free_id1,
         ts,
         &free_blob1,
     ) {
@@ -2317,7 +2270,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         .client
         .put(format!("{}/sync.php", srv_pool.base_url))
         .body(pro_blob2.clone());
-    for (k, v) in sign_member_headers(&pool_pro_sk, "PUT", "media", "", &pro_id2, ts, &pro_blob2) {
+    for (k, v) in sign_member_headers(&pool_pro_sk, "PUT", "media", &pro_id2, ts, &pro_blob2) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -2359,12 +2312,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         .client
         .put(format!("{}/sync.php", srv_pool.base_url))
         .body(free_blob2.clone());
-    for (k, v) in sign_member_headers(
-        &pool_free_sk,
-        "PUT",
-        "media",
-        "",
-        &free_id2,
+    for (k, v) in sign_member_headers(&pool_free_sk, "PUT", "media", &free_id2,
         ts,
         &free_blob2,
     ) {

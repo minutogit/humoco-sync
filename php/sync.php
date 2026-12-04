@@ -21,7 +21,9 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.1.6');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.2.0');
+define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
+define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot', 'post']);
 
 // Load configuration
 $configFile = __DIR__ . '/config.php';
@@ -60,6 +62,18 @@ $disableRateLimit = !empty($config['disable_rate_limit'])
     || (isset($_SERVER['HUMOCO_DISABLE_RATE_LIMIT']) && $_SERVER['HUMOCO_DISABLE_RATE_LIMIT'] === '1');
 
 $channels = isset($config['channels']) && is_array($config['channels']) ? $config['channels'] : [];
+if (isset($channels['card']) && is_array($channels['card']) && !isset($channels['card_delta'])) {
+    $channels['card_delta'] = [
+        'max_bytes' => min(131072, (int)($channels['card']['max_bytes'] ?? 131072)),
+        'ttl_days'  => isset($channels['card']['ttl_days']) ? (int)$channels['card']['ttl_days'] : 30,
+    ];
+}
+if (isset($channels['backup']) && is_array($channels['backup']) && !isset($channels['backup_delta'])) {
+    $channels['backup_delta'] = [
+        'max_bytes' => min(524288, (int)($channels['backup']['max_bytes'] ?? 524288)),
+        'ttl_days'  => isset($channels['backup']['ttl_days']) ? (int)$channels['backup']['ttl_days'] : 180,
+    ];
+}
 $maxTotalStorageMb = isset($config['max_total_storage_mb']) ? (int)$config['max_total_storage_mb'] : 2048;
 $maxTotalBytes = isset($config['max_total_bytes']) ? (int)$config['max_total_bytes'] : ($maxTotalStorageMb * 1024 * 1024);
 $softWarningPct = isset($config['soft_warning_percent']) ? max(1, min(100, (int)$config['soft_warning_percent'])) : 80;
@@ -481,45 +495,19 @@ function sync_resolve_trusted_short_url(array $config, array $state, string $dat
     return ($short !== '') ? $short : null;
 }
 
-// Extract and validate optional sub-mailbox prefix from X-Drop-Prefix header
-function extract_and_validate_prefix() {
-    if (!isset($_SERVER['HTTP_X_DROP_PREFIX'])) {
-        return '';
-    }
-    $prefix = trim((string)$_SERVER['HTTP_X_DROP_PREFIX']);
-    if ($prefix === '') {
-        return '';
-    }
-    if (strlen($prefix) > 63) {
-        return false;
-    }
-    if (strpos($prefix, '--') !== false) {
-        return false;
-    }
-    if (!preg_match('/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/', $prefix)) {
-        return false;
-    }
-    return $prefix;
-}
-
 // Build slot filename for standard channel
-function build_slot_filename($pubkey, $prefix, $channel) {
-    return $pubkey . ($prefix !== '' ? '_' . $prefix : '') . '.' . $channel . '.bin';
+function build_slot_filename($pubkey, $channel) {
+    return $pubkey . '.' . $channel . '.bin';
 }
 
-// Parse slot filename into id, prefix, and channel
+// Parse slot filename into id and channel
 function parse_slot_filename($basename) {
-    if (!preg_match('/\A([0-9a-f]{64})(?:_([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))?\.([a-z0-9_]{1,32})\.bin\z/', $basename, $matches)) {
-        return null;
-    }
-    $prefix = isset($matches[2]) ? $matches[2] : '';
-    if ($prefix !== '' && strpos($prefix, '--') !== false) {
+    if (!preg_match('/\A([0-9a-f]{64})\.([a-z0-9_]{1,32})\.bin\z/', $basename, $matches)) {
         return null;
     }
     return [
         'id'      => $matches[1],
-        'prefix'  => $prefix,
-        'channel' => $matches[3],
+        'channel' => $matches[2],
     ];
 }
 
@@ -765,7 +753,7 @@ function rebuild_index($dataDir, array $channels) {
                 continue;
             }
             $ch = $parsed['channel'];
-            if ($ch === 'media' || $ch === 'backup') {
+            if (!in_array($ch, HUMOCO_SYNC_INDEX_CHANNELS, true)) {
                 continue;
             }
             if (!isset($channels[$ch])) {
@@ -778,17 +766,13 @@ function rebuild_index($dataDir, array $channels) {
                 continue;
             }
             $etag = hash_file('sha256', $file);
-            $entry = [
+            $indexEntries[] = [
                 'id'      => $parsed['id'],
                 'channel' => $ch,
                 'mtime'   => $mtime,
                 'size'    => $size,
                 'etag'    => $etag,
             ];
-            if ($parsed['prefix'] !== '') {
-                $entry['prefix'] = $parsed['prefix'];
-            }
-            $indexEntries[] = $entry;
         }
     }
 
@@ -797,13 +781,7 @@ function rebuild_index($dataDir, array $channels) {
         if ($c !== 0) {
             return $c;
         }
-        $c = strcmp($a['id'], $b['id']);
-        if ($c !== 0) {
-            return $c;
-        }
-        $pa = isset($a['prefix']) ? $a['prefix'] : '';
-        $pb = isset($b['prefix']) ? $b['prefix'] : '';
-        return strcmp($pa, $pb);
+        return strcmp($a['id'], $b['id']);
     });
 
     $indexFile = $dataDir . DIRECTORY_SEPARATOR . 'index.json';
@@ -1003,7 +981,15 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
             $c = isset($state['media_blobs']) && is_array($state['media_blobs']) ? count($state['media_blobs']) : 0;
         } else {
             $files = glob($dataDir . DIRECTORY_SEPARATOR . '*.' . $ch . '.bin');
-            $c = ($files !== false) ? count($files) : 0;
+            $c = 0;
+            if ($files !== false) {
+                foreach ($files as $f) {
+                    $p = parse_slot_filename(basename($f));
+                    if ($p !== null && $p['channel'] === $ch) {
+                        $c++;
+                    }
+                }
+            }
         }
         $slotCounts[$ch] = $c;
         $totalSlotCount += $c;
@@ -1029,6 +1015,11 @@ $commonHeaders = [];
 
 // Load members for a channel
 function load_channel_members($configFile, $channel) {
+    if ($channel === 'card_delta') {
+        $channel = 'card';
+    } elseif ($channel === 'backup_delta') {
+        $channel = 'backup';
+    }
     $mFile = dirname($configFile) . DIRECTORY_SEPARATOR . 'members.' . $channel . '.php';
     if (!file_exists($mFile)) {
         if ($channel === 'media') {
@@ -1163,11 +1154,6 @@ if ($method === 'HEAD' && empty($_GET)) {
         sync_respond(400, $lockFp, null, $commonHeaders);
     }
 
-    $prefix = extract_and_validate_prefix();
-    if ($prefix === false || ($channel === 'media' && $prefix !== '')) {
-        sync_respond(400, $lockFp, null, $commonHeaders);
-    }
-
     $mediaIdRaw = isset($_SERVER['HTTP_X_MEDIA_ID']) ? strtolower(trim((string)$_SERVER['HTTP_X_MEDIA_ID'])) : '';
     $mediaId = ($mediaIdRaw !== '') ? $mediaIdRaw : null;
     if ($mediaId !== null && !preg_match('/\A[0-9a-f]{64}\z/', $mediaId)) {
@@ -1258,7 +1244,7 @@ if ($method === 'HEAD' && empty($_GET)) {
                     }
                 }
             } else {
-                $slotPath = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $prefix, $channel);
+                $slotPath = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $channel);
                 $occupied = false;
                 $slotEtag = null;
                 if (file_exists($slotPath)) {
@@ -1299,7 +1285,7 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
     $channel = (isset($_GET['channel']) && is_string($_GET['channel']) && $_GET['channel'] !== '')
         ? $_GET['channel']
         : (isset($_SERVER['HTTP_X_CHANNEL']) ? (string)$_SERVER['HTTP_X_CHANNEL'] : '');
-    if (!preg_match('/\A[a-z0-9_]{1,32}\z/', $channel) || (!isset($channels[$channel]) && $channel !== 'lock')) {
+    if (!in_array($channel, HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS, true) || (!isset($channels[$channel]) && $channel !== 'lock')) {
         sync_respond(404, $lockFp, 'Not Found', $commonHeaders);
     }
 
@@ -1356,21 +1342,26 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
         sync_save_and_respond(500, $lockFp, $stateFile, $state, 'Internal Server Error: Failed to write members file', $commonHeaders);
     }
 
-    // Prune slots for this channel if pubkey is no longer a member (lock channel never prunes lock files)
+    // Prune slots for this channel (and inherited delta channels) if pubkey is no longer a member
     if ($channel !== 'lock') {
+        $pruneChannels = ($channel === 'card')
+            ? ['card', 'card_delta']
+            : (($channel === 'backup') ? ['backup', 'backup_delta'] : [$channel]);
         if ($channel !== 'media') {
             $memberSet = array_flip($newMemberPubkeys);
-            $existingSlots = glob($dataDir . DIRECTORY_SEPARATOR . '*.' . $channel . '.bin');
-            if ($existingSlots !== false) {
-                foreach ($existingSlots as $sFile) {
-                    $bName = basename($sFile);
-                    $parsed = parse_slot_filename($bName);
-                    if ($parsed !== null && $parsed['channel'] === $channel) {
-                        if (!isset($memberSet[$parsed['id']])) {
-                            $sz = filesize($sFile);
-                            @unlink($sFile);
-                            if ($sz !== false) {
-                                $state['used_bytes'] = max(0, $state['used_bytes'] - $sz);
+            foreach ($pruneChannels as $pCh) {
+                $existingSlots = glob($dataDir . DIRECTORY_SEPARATOR . '*.' . $pCh . '.bin');
+                if ($existingSlots !== false) {
+                    foreach ($existingSlots as $sFile) {
+                        $bName = basename($sFile);
+                        $parsed = parse_slot_filename($bName);
+                        if ($parsed !== null && $parsed['channel'] === $pCh) {
+                            if (!isset($memberSet[$parsed['id']])) {
+                                $sz = filesize($sFile);
+                                @unlink($sFile);
+                                if ($sz !== false) {
+                                    $state['used_bytes'] = max(0, $state['used_bytes'] - $sz);
+                                }
                             }
                         }
                     }
@@ -1717,10 +1708,6 @@ if ($method === 'PUT' && empty($_GET)) {
         sync_respond(404, $lockFp, 'Not Found', $commonHeaders);
     }
 
-    $prefix = extract_and_validate_prefix();
-    if ($prefix === false || ($channel === 'media' && $prefix !== '')) {
-        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-Drop-Prefix', $commonHeaders);
-    }
     if ($channel !== 'media' && isset($_SERVER['HTTP_X_MEDIA_ID']) && trim((string)$_SERVER['HTTP_X_MEDIA_ID']) !== '') {
         sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: X-Media-Id is only valid on media channel', $commonHeaders);
     }
@@ -1757,9 +1744,9 @@ if ($method === 'PUT' && empty($_GET)) {
         if (!preg_match('/\A[0-9a-f]{64}\z/', $mediaId)) {
             sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Missing or invalid X-Media-Id', $commonHeaders);
         }
-        $canonicalMsg = "HUMOCO-DROP-REQ-V1\nPUT\nmedia:{$mediaId}\n\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
+        $canonicalMsg = "HUMOCO-DROP-REQ-V1\nPUT\nmedia:{$mediaId}\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
     } else {
-        $canonicalMsg = "HUMOCO-DROP-REQ-V1\nPUT\n{$channel}\n{$prefix}\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
+        $canonicalMsg = "HUMOCO-DROP-REQ-V1\nPUT\n{$channel}\n{$timestamp}\n{$nonce}\n" . hash('sha256', $rawBody);
     }
 
     if (!verify_ed25519_detached($signature, $canonicalMsg, $pubkey)) {
@@ -1956,8 +1943,8 @@ if ($method === 'PUT' && empty($_GET)) {
         ]));
     }
 
-    // Standard slot channels (card, wot, backup, post)
-    $slotFile = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $prefix, $channel);
+    // Standard slot channels (card, card_delta, wot, backup, backup_delta, post)
+    $slotFile = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $channel);
     $currentEtag = null;
     $oldSize = 0;
     if (file_exists($slotFile)) {
@@ -1972,32 +1959,6 @@ if ($method === 'PUT' && empty($_GET)) {
     }
 
     sync_check_put_preconditions($currentEtag, $lockFp, $stateFile, $state, $commonHeaders);
-
-    if ($currentEtag === null) {
-        $liveChannelSlots = 0;
-        $existingFiles = glob($dataDir . DIRECTORY_SEPARATOR . $pubkey . '*.' . $channel . '.bin');
-        if ($existingFiles !== false) {
-            $ttlDays = (int)$channelCfg['ttl_days'];
-            foreach ($existingFiles as $f) {
-                $parsedExisting = parse_slot_filename(basename($f));
-                if ($parsedExisting === null
-                    || $parsedExisting['id'] !== $pubkey
-                    || $parsedExisting['channel'] !== $channel
-                    || $f === $slotFile
-                ) {
-                    continue;
-                }
-                clearstatcache(true, $f);
-                $fMtime = filemtime($f);
-                if ($fMtime !== false && ($ttlDays <= 0 || ($now - $fMtime <= $ttlDays * 86400))) {
-                    $liveChannelSlots++;
-                }
-            }
-        }
-        if ($liveChannelSlots >= 16) {
-            sync_save_and_respond(403, $lockFp, $stateFile, $state, 'Forbidden: Prefix slot limit exceeded (max 16 per channel)', $commonHeaders);
-        }
-    }
 
     // Verify lock signing key availability (anti-amnesia) BEFORE evicting media or committing slot
     try {
@@ -2027,7 +1988,7 @@ if ($method === 'PUT' && empty($_GET)) {
         sync_save_and_respond(507, $lockFp, $stateFile, $state, 'Insufficient Storage: Global sync quota exceeded', $commonHeaders);
     }
 
-    $slotBaseName = build_slot_filename($pubkey, $prefix, $channel);
+    $slotBaseName = build_slot_filename($pubkey, $channel);
     if (!ensure_user_quota_with_media_eviction($dataDir, $state, $pubkey, $newSize, $maxUserBytesLimit, $slotBaseName, null)) {
         sync_save_and_respond(507, $lockFp, $stateFile, $state, 'Insufficient Storage: Account total quota exceeded', $commonHeaders);
     }
@@ -2048,8 +2009,7 @@ if ($method === 'PUT' && empty($_GET)) {
     }
 
     $newEtag = hash('sha256', $rawBody);
-    $ackPrefixJson = ($prefix !== '') ? $prefix : null;
-    $ackMsg = "HUMOCO-SLOT-ACK-V1\n{$lockKeys['pkHex']}\n{$pubkey}\n{$prefix}\n{$channel}\n{$newEtag}\n{$now}";
+    $ackMsg = "HUMOCO-SLOT-ACK-V1\n{$lockKeys['pkHex']}\n{$pubkey}\n{$channel}\n{$newEtag}\n{$now}";
     $ackSig = bin2hex(sodium_crypto_sign_detached($ackMsg, $lockKeys['sk64']));
     sync_respond(200, $lockFp, json_encode([
         'status'   => 'ok',
@@ -2059,7 +2019,6 @@ if ($method === 'PUT' && empty($_GET)) {
         'slot_ack' => [
             'lock_pub'  => $lockKeys['pkHex'],
             'pubkey'    => $pubkey,
-            'prefix'    => $ackPrefixJson,
             'channel'   => $channel,
             'etag'      => $newEtag,
             'timestamp' => $now,
@@ -2162,11 +2121,6 @@ if ($method === 'DELETE' && empty($_GET)) {
         sync_respond(404, $lockFp, 'Not Found', $commonHeaders);
     }
 
-    $prefix = extract_and_validate_prefix();
-    if ($prefix === false || ($channel === 'media' && $prefix !== '')) {
-        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-Drop-Prefix', $commonHeaders);
-    }
-
     $pubkey = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
     $timestampRaw = isset($_SERVER['HTTP_X_DROP_TIMESTAMP']) ? trim((string)$_SERVER['HTTP_X_DROP_TIMESTAMP']) : '';
     $nonce = isset($_SERVER['HTTP_X_DROP_NONCE']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_NONCE'])) : '';
@@ -2189,9 +2143,9 @@ if ($method === 'DELETE' && empty($_GET)) {
             if (!preg_match('/\A[0-9a-f]{64}\z/', $mediaId)) {
                 sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-Media-Id', $commonHeaders);
             }
-            $canonicalMsg = "HUMOCO-DROP-REQ-V1\nDELETE\nmedia:{$mediaId}\n\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
+            $canonicalMsg = "HUMOCO-DROP-REQ-V1\nDELETE\nmedia:{$mediaId}\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
         } else {
-            $canonicalMsg = "HUMOCO-DROP-REQ-V1\nDELETE\nmedia\n\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
+            $canonicalMsg = "HUMOCO-DROP-REQ-V1\nDELETE\nmedia\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
         }
 
         if (!verify_ed25519_detached($signature, $canonicalMsg, $pubkey)) {
@@ -2286,10 +2240,10 @@ if ($method === 'DELETE' && empty($_GET)) {
     }
 
     // Standard slot channels
-    $slotFile = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $prefix, $channel);
+    $slotFile = $dataDir . DIRECTORY_SEPARATOR . build_slot_filename($pubkey, $channel);
     $slotExists = file_exists($slotFile);
 
-    $canonicalMsg = "HUMOCO-DROP-REQ-V1\nDELETE\n{$channel}\n{$prefix}\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
+    $canonicalMsg = "HUMOCO-DROP-REQ-V1\nDELETE\n{$channel}\n{$timestamp}\n{$nonce}\n" . hash('sha256', '');
     if (!verify_ed25519_detached($signature, $canonicalMsg, $pubkey)) {
         sync_fail_ip_and_respond(401, $lockFp, 'Unauthorized: Invalid request signature', $commonHeaders);
     }

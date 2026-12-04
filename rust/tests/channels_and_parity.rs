@@ -152,13 +152,13 @@ async fn test_1_wire_parity_and_delete_account() {
         .unwrap();
     assert_eq!(replay_resp.status().as_u16(), 409);
 
-    // 4. Friend PUT /sync with X-Drop-Prefix + If-None-Match: * + ETag + 304 + 412
+    // 4. Friend PUT /sync + If-None-Match: * + ETag + 304 + 412
     let payload_v1 = b"encrypted-card-v1".to_vec();
     let mut req = srv
         .client
         .put(format!("{}/sync", srv.base_url))
         .header("If-None-Match", "*");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "home", "", now, &payload_v1) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &payload_v1) {
         req = req.header(k, v);
     }
     let put_v1 = req.body(payload_v1.clone()).send().await.unwrap();
@@ -171,7 +171,7 @@ async fn test_1_wire_parity_and_delete_account() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-None-Match", "*");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "home", "", now, &payload_v1) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &payload_v1) {
         req_inm = req_inm.header(k, v);
     }
     assert_eq!(
@@ -191,7 +191,7 @@ async fn test_1_wire_parity_and_delete_account() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-Match", "\"deadbeef\"");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "home", "", now, &payload_v2) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &payload_v2) {
         req_bad_im = req_bad_im.header(k, v);
     }
     assert_eq!(
@@ -210,7 +210,7 @@ async fn test_1_wire_parity_and_delete_account() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-Match", format!("\"{}\"", etag1));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "home", "", now, &payload_v2) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &payload_v2) {
         req_good_im = req_good_im.header(k, v);
     }
     let put_v2 = req_good_im.body(payload_v2.clone()).send().await.unwrap();
@@ -221,10 +221,7 @@ async fn test_1_wire_parity_and_delete_account() {
         .to_string();
 
     // Static GET + If-None-Match -> 304
-    let slot_url = format!(
-        "{}/humoco_sync_data/{}_home.card.bin",
-        srv.base_url, friend_pk
-    );
+    let slot_url = format!("{}/humoco_sync_data/{}.card.bin", srv.base_url, friend_pk);
     let get_blob = srv.client.get(&slot_url).send().await.unwrap();
     assert_eq!(get_blob.status().as_u16(), 200);
     assert_eq!(
@@ -243,7 +240,7 @@ async fn test_1_wire_parity_and_delete_account() {
 
     // 5. Timestamp drift -> 401
     let mut req_old = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now - 300, &payload_v1) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now - 300, &payload_v1) {
         req_old = req_old.header(k, v);
     }
     assert_eq!(
@@ -261,7 +258,7 @@ async fn test_1_wire_parity_and_delete_account() {
     let media_id = sha256_hex(b"blob-1");
     let media_bytes = b"encrypted-webp-payload".to_vec();
     let mut req_m = srv.client.put(format!("{}/sync", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", &media_id, now, &media_bytes)
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &media_id, now, &media_bytes)
     {
         req_m = req_m.header(k, v);
     }
@@ -284,7 +281,7 @@ async fn test_1_wire_parity_and_delete_account() {
         .await
         .unwrap();
     let mut req_hijack = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&other_sk, "PUT", "media", "", &media_id, now, b"hijack") {
+    for (k, v) in sign_member_headers(&other_sk, "PUT", "media", &media_id, now, b"hijack") {
         req_hijack = req_hijack.header(k, v);
     }
     assert_eq!(
@@ -653,59 +650,51 @@ async fn test_slot_put_returns_verified_slot_ack_receipt() {
         .expect("GET ?info exposes lock.lock_pub")
         .to_string();
 
-    for prefix in [None, Some("pc")] {
-        let payload = if prefix.is_some() {
-            b"prefixed-backup-blob".to_vec()
-        } else {
-            b"unprefixed-backup-blob".to_vec()
-        };
-        let put_ts = unix_now() as i64;
-        let put_nonce = random_hex(16);
-        let pfx_str = prefix.unwrap_or("");
-        let req_msg = format!(
-            "HUMOCO-DROP-REQ-V1\nPUT\nbackup\n{}\n{}\n{}\n{}",
-            pfx_str,
-            put_ts,
-            put_nonce,
-            sha256_hex(&payload)
-        );
-        let req_sig = hex::encode(member_sk.sign(req_msg.as_bytes()).to_bytes());
-        let mut req = srv
-            .client
-            .put(format!("{}/sync.php", srv.base_url))
-            .header("X-Drop-Pubkey", &member_pk)
-            .header("X-Channel", "backup")
-            .header("X-Drop-Timestamp", put_ts.to_string())
-            .header("X-Drop-Nonce", &put_nonce)
-            .header("X-Drop-Signature", &req_sig);
-        if let Some(p) = prefix {
-            req = req.header("X-Drop-Prefix", p);
-        }
-        let resp = req.body(payload.clone()).send().await.unwrap();
-        assert_eq!(resp.status().as_u16(), 200);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        let ack = body["slot_ack"].as_object().expect("slot_ack present");
-        let ack_lock_pub = ack["lock_pub"].as_str().unwrap();
-        assert_eq!(ack_lock_pub, expected_lock_pub);
-        assert_eq!(ack["pubkey"].as_str().unwrap(), member_pk);
-        assert_eq!(ack["prefix"].as_str(), prefix);
-        assert_eq!(ack["channel"].as_str().unwrap(), "backup");
-        let expected_etag = sha256_hex(&payload);
-        assert_eq!(ack["etag"].as_str().unwrap(), expected_etag);
-        let ack_ts = ack["timestamp"].as_u64().unwrap();
-        let ack_sig_bytes: [u8; 64] = hex::decode(ack["sig"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let vk_bytes: [u8; 32] = hex::decode(ack_lock_pub).unwrap().try_into().unwrap();
-        let vk = VerifyingKey::from_bytes(&vk_bytes).unwrap();
-        let ack_msg = format!(
-            "HUMOCO-SLOT-ACK-V1\n{}\n{}\n{}\nbackup\n{}\n{}",
-            ack_lock_pub, member_pk, pfx_str, expected_etag, ack_ts
-        );
-        vk.verify(ack_msg.as_bytes(), &Signature::from_bytes(&ack_sig_bytes))
-            .expect("slot_ack Ed25519 signature must verify");
-    }
+    let payload = b"unprefixed-backup-blob".to_vec();
+    let put_ts = unix_now() as i64;
+    let put_nonce = random_hex(16);
+    let req_msg = format!(
+        "HUMOCO-DROP-REQ-V1\nPUT\nbackup\n{}\n{}\n{}",
+        put_ts,
+        put_nonce,
+        sha256_hex(&payload)
+    );
+    let req_sig = hex::encode(member_sk.sign(req_msg.as_bytes()).to_bytes());
+    let resp = srv
+        .client
+        .put(format!("{}/sync.php", srv.base_url))
+        .header("X-Drop-Pubkey", &member_pk)
+        .header("X-Channel", "backup")
+        .header("X-Drop-Timestamp", put_ts.to_string())
+        .header("X-Drop-Nonce", &put_nonce)
+        .header("X-Drop-Signature", &req_sig)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let ack = body["slot_ack"].as_object().expect("slot_ack present");
+    let ack_lock_pub = ack["lock_pub"].as_str().unwrap();
+    assert_eq!(ack_lock_pub, expected_lock_pub);
+    assert_eq!(ack["pubkey"].as_str().unwrap(), member_pk);
+    assert!(ack.get("prefix").is_none());
+    assert_eq!(ack["channel"].as_str().unwrap(), "backup");
+    let expected_etag = sha256_hex(&payload);
+    assert_eq!(ack["etag"].as_str().unwrap(), expected_etag);
+    let ack_ts = ack["timestamp"].as_u64().unwrap();
+    let ack_sig_bytes: [u8; 64] = hex::decode(ack["sig"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let vk_bytes: [u8; 32] = hex::decode(ack_lock_pub).unwrap().try_into().unwrap();
+    let vk = VerifyingKey::from_bytes(&vk_bytes).unwrap();
+    let ack_msg = format!(
+        "HUMOCO-SLOT-ACK-V1\n{}\n{}\nbackup\n{}\n{}",
+        ack_lock_pub, member_pk, expected_etag, ack_ts
+    );
+    vk.verify(ack_msg.as_bytes(), &Signature::from_bytes(&ack_sig_bytes))
+        .expect("slot_ack Ed25519 signature must verify");
 }
 
 #[tokio::test]
@@ -841,11 +830,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let empty_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message(
-                    "PUT",
-                    "card",
-                    "",
-                    now,
+                parse_member_message("PUT", "card", now,
                     &reused_nonce_empty,
                     &sha256_hex(b""),
                 )
@@ -875,11 +860,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let ok_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message(
-                    "PUT",
-                    "card",
-                    "",
-                    now,
+                parse_member_message("PUT", "card", now,
                     &reused_nonce_empty,
                     &sha256_hex(&ok_payload),
                 )
@@ -912,11 +893,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let big_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message(
-                    "PUT",
-                    "wot",
-                    "",
-                    now,
+                parse_member_message("PUT", "wot", now,
                     &reused_nonce_big,
                     &sha256_hex(&too_big_wot),
                 )
@@ -946,11 +923,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let small_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message(
-                    "PUT",
-                    "wot",
-                    "",
-                    now,
+                parse_member_message("PUT", "wot", now,
                     &reused_nonce_big,
                     &sha256_hex(&small_wot),
                 )
@@ -978,7 +951,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     // 4. Unauthorized caller sending oversized payload gets 403 before buffering body
     let outsider_payload = vec![0xBBu8; 300_000];
     let mut outsider_req = srv.client.put(format!("{}/sync", srv.base_url));
-    for (k, v) in sign_member_headers(&outsider_sk, "PUT", "card", "", "", now, &outsider_payload) {
+    for (k, v) in sign_member_headers(&outsider_sk, "PUT", "card", "", now, &outsider_payload) {
         outsider_req = outsider_req.header(k, v);
     }
     assert_eq!(
@@ -992,14 +965,13 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
         403
     );
 
-    // 5. Non-UTF-8 X-Drop-Prefix must return 400 rather than silently being ignored
+    // 5. Non-UTF-8 X-Channel must return 400 rather than silently being ignored
     let bad_hdr_resp = srv
         .client
         .head(format!("{}/sync.php", srv.base_url))
         .header("X-Drop-Pubkey", &friend_pk)
-        .header("X-Channel", "card")
         .header(
-            "X-Drop-Prefix",
+            "X-Channel",
             reqwest::header::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
         )
         .send()
@@ -1009,7 +981,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
 
     // 6. Real pubkey rate limit still enforces after 3 legitimate signed requests (used 2 above)
     let mut req3 = srv.client.put(format!("{}/sync", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, b"third") {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, b"third") {
         req3 = req3.header(k, v);
     }
     assert_eq!(
@@ -1023,7 +995,7 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     );
 
     let mut req4 = srv.client.put(format!("{}/sync", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, b"fourth") {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, b"fourth") {
         req4 = req4.header(k, v);
     }
     assert_eq!(
@@ -1280,7 +1252,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-Match", "\"none\"");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v1) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v1) {
         r_none_create = r_none_create.header(k, v);
     }
     assert_eq!(
@@ -1299,7 +1271,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-Match", "\"\"");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "alt", "", now, &v1) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card_delta", "", now, &v1) {
         r_empty_create = r_empty_create.header(k, v);
     }
     assert_eq!(
@@ -1311,7 +1283,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
             .status()
             .as_u16(),
         200,
-        "If-Match: \"\" must succeed when prefixed slot is absent"
+        "If-Match: \"\" must succeed when delta slot is absent"
     );
 
     // 2. If-Match: "none" and "" MUST fail (412) when slot is occupied
@@ -1322,7 +1294,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
             .client
             .put(format!("{}/sync.php", srv.base_url))
             .header("If-Match", hdr_val);
-        for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v2) {
+        for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v2) {
             r_occ = r_occ.header(k, v);
         }
         let resp = r_occ.body(v2.clone()).send().await.unwrap();
@@ -1347,7 +1319,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
             .client
             .put(format!("{}/sync.php", srv.base_url))
             .header("If-None-Match", &inm);
-        for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v2) {
+        for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v2) {
             r_inm = r_inm.header(k, v);
         }
         let resp = r_inm.body(v2.clone()).send().await.unwrap();
@@ -1363,7 +1335,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-None-Match", "\"deadbeef\"")
         .header("If-None-Match", format!("\"{v1_etag}\""));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v2) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v2) {
         r_multi_inm = r_multi_inm.header(k, v);
     }
     assert_eq!(
@@ -1383,7 +1355,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-None-Match", "\"deadbeef\"");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v2) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v2) {
         r_inm_miss = r_inm_miss.header(k, v);
     }
     assert_eq!(
@@ -1404,7 +1376,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-None-Match", format!("\"{v2_etag}\""))
         .header("If-Match", format!("\"{v2_etag}\""));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v3) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v3) {
         r_both = r_both.header(k, v);
     }
     assert_eq!(
@@ -1424,7 +1396,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-Match", format!("W/\"  {v2_etag}  \""));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", "", now, &v3) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "", now, &v3) {
         r_ws_im = r_ws_im.header(k, v);
     }
     assert_eq!(
@@ -1440,7 +1412,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-Match", "none");
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", &m1_id, now, &m1) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &m1_id, now, &m1) {
         r_m_create = r_m_create.header(k, v);
     }
     assert_eq!(
@@ -1454,7 +1426,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-None-Match", format!("\"{m1_etag}\""));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", &m1_id, now, &m2) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &m1_id, now, &m2) {
         r_m_inm = r_m_inm.header(k, v);
     }
     assert_eq!(
@@ -1474,7 +1446,7 @@ async fn test_s09_f1_conditional_preconditions_parity() {
         .put(format!("{}/sync.php", srv.base_url))
         .header("If-None-Match", "\"deadbeef\"")
         .header("If-Match", format!("\"{m1_etag}\""));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", &m1_id, now, &m2) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &m1_id, now, &m2) {
         r_m_both_ok = r_m_both_ok.header(k, v);
     }
     assert_eq!(
@@ -1504,6 +1476,15 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
                     "card".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 100_000,
+                        ttl_days: 0,
+                        max_user_count: None,
+                        max_user_bytes: None,
+                    },
+                ),
+                (
+                    "card_delta".to_string(),
+                    ChannelQuotaConfig {
+                        max_bytes: 50_000,
                         ttl_days: 0,
                         max_user_count: None,
                         max_user_bytes: None,
@@ -1690,7 +1671,6 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
             &srv.state.config,
             &friend_pk,
             "card",
-            None,
             b"card-keep",
             &ConditionalPrecondition::None,
             now_u,
@@ -1702,7 +1682,6 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
             &srv.state.config,
             &friend_pk,
             "post",
-            None,
             b"post-expiring",
             &ConditionalPrecondition::None,
             expired_upload_ts,
@@ -1764,14 +1743,14 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     );
     assert_eq!(idx_exp[0]["channel"], "card");
 
-    // 5. Authorized DELETE standard slot (prefixed) + single & bulk DELETE media + cross-user 403
-    let mut r_put_pfx = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card", "dev1", "", now, b"pfx-card") {
-        r_put_pfx = r_put_pfx.header(k, v);
+    // 5. Authorized DELETE standard slot (card_delta) + single & bulk DELETE media + cross-user 403
+    let mut r_put_delta = srv.client.put(format!("{}/sync.php", srv.base_url));
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "card_delta", "", now, b"delta-card") {
+        r_put_delta = r_put_delta.header(k, v);
     }
     assert_eq!(
-        r_put_pfx
-            .body(b"pfx-card".to_vec())
+        r_put_delta
+            .body(b"delta-card".to_vec())
             .send()
             .await
             .unwrap()
@@ -1780,15 +1759,15 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
         200
     );
 
-    let mut r_del_pfx = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "card", "dev1", "", now, b"") {
-        r_del_pfx = r_del_pfx.header(k, v);
+    let mut r_del_delta = srv.client.delete(format!("{}/sync.php", srv.base_url));
+    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "card_delta", "", now, b"") {
+        r_del_delta = r_del_delta.header(k, v);
     }
-    assert_eq!(r_del_pfx.send().await.unwrap().status().as_u16(), 200);
+    assert_eq!(r_del_delta.send().await.unwrap().status().as_u16(), 200);
     assert_eq!(
         srv.client
             .get(format!(
-                "{}/humoco_sync_data/{}_dev1.card.bin",
+                "{}/humoco_sync_data/{}.card_delta.bin",
                 srv.base_url, friend_pk
             ))
             .send()
@@ -1803,7 +1782,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     let f2_blob = b"friend2-media".to_vec();
     let f2_mid = sha256_hex(&f2_blob);
     let mut r_f2m = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend2_sk, "PUT", "media", "", &f2_mid, now, &f2_blob) {
+    for (k, v) in sign_member_headers(&friend2_sk, "PUT", "media", &f2_mid, now, &f2_blob) {
         r_f2m = r_f2m.header(k, v);
     }
     assert_eq!(
@@ -1813,7 +1792,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
 
     // Cross-user DELETE media -> 403
     let mut r_cross_del = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "media", "", &f2_mid, now, b"") {
+    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "media", &f2_mid, now, b"") {
         r_cross_del = r_cross_del.header(k, v);
     }
     assert_eq!(r_cross_del.send().await.unwrap().status().as_u16(), 403);
@@ -1825,7 +1804,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     let fm_b_id = sha256_hex(&fm_b);
     for (mid, body) in [(&fm_a_id, &fm_a), (&fm_b_id, &fm_b)] {
         let mut r = srv.client.put(format!("{}/sync.php", srv.base_url));
-        for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", mid, now, body) {
+        for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", mid, now, body) {
             r = r.header(k, v);
         }
         assert_eq!(
@@ -1835,7 +1814,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     }
 
     let mut r_del_single = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "media", "", &fm_a_id, now, b"") {
+    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "media", &fm_a_id, now, b"") {
         r_del_single = r_del_single.header(k, v);
     }
     assert_eq!(r_del_single.send().await.unwrap().status().as_u16(), 200);
@@ -1855,7 +1834,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
 
     // Bulk DELETE media (X-Media-Id omitted) removes exp_mid + fm_b_id, preserves friend2's f2_mid
     let mut r_del_all = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "media", "", "", now, b"") {
+    for (k, v) in sign_member_headers(&friend_sk, "DELETE", "media", "", now, b"") {
         r_del_all = r_del_all.header(k, v);
     }
     let del_all_resp = r_del_all.send().await.unwrap();
@@ -1895,7 +1874,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     let m_new = vec![0x22u8; 70_000];
     let m_new_id = sha256_hex(&m_new);
     let mut r_mo = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", &m_old_id, now, &m_old) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &m_old_id, now, &m_old) {
         r_mo = r_mo.header(k, v);
     }
     assert_eq!(
@@ -1904,7 +1883,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     );
 
     let mut r_mn = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", "", &m_new_id, now, &m_new) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &m_new_id, now, &m_new) {
         r_mn = r_mn.header(k, v);
     }
     assert_eq!(
@@ -1917,7 +1896,7 @@ async fn test_s09_f1_head_index_members_and_delete_parity() {
     // Let's upload backup 100KB (total 140KB media + 100KB backup > 200KB max_total_bytes -> evicts 1 media blob).
     let bkp = vec![0x33u8; 100_000];
     let mut r_bkp = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "backup", "", "", now, &bkp) {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "backup", "", now, &bkp) {
         r_bkp = r_bkp.header(k, v);
     }
     let bkp_resp = r_bkp.body(bkp).send().await.unwrap();
@@ -1994,7 +1973,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
     // 3. SYNC-S03-08: Unauthorized DELETE media (single & bulk) returns 403
     let del_media_id = sha256_hex(b"missing-blob");
     let mut r_del_unauth_single = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&stranger_sk, "DELETE", "media", "", &del_media_id, now, b"")
+    for (k, v) in sign_member_headers(&stranger_sk, "DELETE", "media", &del_media_id, now, b"")
     {
         r_del_unauth_single = r_del_unauth_single.header(k, v);
     }
@@ -2004,7 +1983,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
         "Unauthorized single DELETE media must return 403"
     );
     let mut r_del_unauth_bulk = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&stranger_sk, "DELETE", "media", "", "", now, b"") {
+    for (k, v) in sign_member_headers(&stranger_sk, "DELETE", "media", "", now, b"") {
         r_del_unauth_bulk = r_del_unauth_bulk.header(k, v);
     }
     assert_eq!(
@@ -2031,7 +2010,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
 
     let b_mid = sha256_hex(b"backup-only-media");
     let mut r_backup_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&backup_sk, "PUT", "media", "", &b_mid, now, b"backup-media")
+    for (k, v) in sign_member_headers(&backup_sk, "PUT", "media", &b_mid, now, b"backup-media")
     {
         r_backup_media = r_backup_media.header(k, v);
     }
@@ -2049,7 +2028,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
 
     let c_mid = sha256_hex(b"card-fallback-media");
     let mut r_card_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&card_sk, "PUT", "media", "", &c_mid, now, b"card-media") {
+    for (k, v) in sign_member_headers(&card_sk, "PUT", "media", &c_mid, now, b"card-media") {
         r_card_media = r_card_media.header(k, v);
     }
     assert_eq!(
@@ -2094,12 +2073,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
 
     let m_mid = sha256_hex(b"explicit-media-blob");
     let mut r_exp_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(
-        &media_sk,
-        "PUT",
-        "media",
-        "",
-        &m_mid,
+    for (k, v) in sign_member_headers(&media_sk, "PUT", "media", &m_mid,
         now,
         b"explicit-media",
     ) {
@@ -2165,7 +2139,6 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
         &srv.state.config,
         &susp_pk,
         "card",
-        None,
         b"susp-expiring-card",
         &ConditionalPrecondition::None,
         old_ts,
@@ -2539,7 +2512,7 @@ async fn test_audit_decisions_cluster4_revoke_and_delete_account_parity() {
     assert_eq!(m_resp.status().as_u16(), 200);
 
     let mut req_card = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&user_sk, "PUT", "card", "home", "", now, b"card-blob") {
+    for (k, v) in sign_member_headers(&user_sk, "PUT", "card", "", now, b"card-blob") {
         req_card = req_card.header(k, v);
     }
     assert_eq!(
@@ -2555,12 +2528,7 @@ async fn test_audit_decisions_cluster4_revoke_and_delete_account_parity() {
 
     let parity_media_id = sha256_hex(b"parity-media-01");
     let mut req_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(
-        &user_sk,
-        "PUT",
-        "media",
-        "",
-        &parity_media_id,
+    for (k, v) in sign_member_headers(&user_sk, "PUT", "media", &parity_media_id,
         now,
         b"media-blob",
     ) {
@@ -2651,12 +2619,7 @@ async fn test_parity_zero_media_caps_and_zero_rotation_timestamps() {
         .unwrap();
     let existing_media_id = sha256_hex(b"existing-media-blob");
     let existing_bytes = vec![0xABu8; 64];
-    let put_existing_hdrs = sign_member_headers(
-        &user_sk,
-        "PUT",
-        "media",
-        "",
-        &existing_media_id,
+    let put_existing_hdrs = sign_member_headers(&user_sk, "PUT", "media", &existing_media_id,
         now,
         &existing_bytes,
     );
@@ -2777,13 +2740,43 @@ async fn test_parity_zero_media_caps_and_zero_rotation_timestamps() {
 }
 
 #[tokio::test]
-async fn test_backup_omitted_from_index_16_prefix_cap_and_revocation_write_url() {
+async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url() {
     let (admin_sk, admin_pk) = gen_keypair();
     let (member_sk, member_pk) = gen_keypair();
     let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
     let now = unix_now() as i64;
 
-    for ch in ["backup", "post"] {
+    // 1. PUT ?members&channel=card_delta or backup_delta MUST be rejected (400)
+    for delta_ch in ["card_delta", "backup_delta"] {
+        let members_body = serde_json::json!({ "pubkeys": [&member_pk] }).to_string();
+        let nonce = random_hex(16);
+        let msg = format_admin_put_members_message(
+            delta_ch,
+            now,
+            &nonce,
+            &sha256_hex(members_body.as_bytes()),
+        );
+        let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+        let resp = srv
+            .client
+            .put(format!("{}/sync.php?members&channel={}", srv.base_url, delta_ch))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", now.to_string())
+            .header("X-Drop-Nonce", &nonce)
+            .header("X-Drop-Signature", &sig)
+            .body(members_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "PUT ?members&channel={delta_ch} must reject inherited delta channels"
+        );
+    }
+
+    // 2. Authorize member on card and backup -> inherits card_delta and backup_delta
+    for ch in ["card", "backup", "post"] {
         let members_body = serde_json::json!({ "pubkeys": [&member_pk] }).to_string();
         let nonce = random_hex(16);
         let msg =
@@ -2803,32 +2796,52 @@ async fn test_backup_omitted_from_index_16_prefix_cap_and_revocation_write_url()
         assert_eq!(resp.status().as_u16(), 200);
     }
 
-    // 1. Upload backup slot with prefix -> O(1) readable, MUST NOT appear in index.json
-    let mut put_bkp = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&member_sk, "PUT", "backup", "firma", "", now, b"bkp-bytes") {
-        put_bkp = put_bkp.header(k, v);
-    }
-    assert_eq!(
-        put_bkp
-            .body(b"bkp-bytes".to_vec())
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200
-    );
-    let direct_bkp = srv
+    let head_resp = srv
         .client
-        .get(format!(
-            "{}/humoco_sync_data/{}_firma.backup.bin",
-            srv.base_url, member_pk
-        ))
+        .head(format!("{}/sync.php", srv.base_url))
+        .header("X-Drop-Pubkey", &member_pk)
+        .header("X-Channel", "card_delta")
         .send()
         .await
         .unwrap();
-    assert_eq!(direct_bkp.status().as_u16(), 200);
-    assert_eq!(direct_bkp.bytes().await.unwrap().as_ref(), b"bkp-bytes");
+    assert_eq!(head_resp.status().as_u16(), 200);
+    assert_eq!(
+        head_resp.headers().get("X-Drop-Authorized").unwrap().to_str().unwrap(),
+        "true"
+    );
+    let drop_channels = head_resp
+        .headers()
+        .get("X-Drop-Channels")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(drop_channels.contains("card_delta"), "{drop_channels}");
+    assert!(drop_channels.contains("backup_delta"), "{drop_channels}");
+
+    // 3. Upload card_delta (appears in index.json) and backup + backup_delta (O(1) readable, NEVER in index.json)
+    for (ch, body) in [
+        ("card_delta", b"card-delta-bytes".as_slice()),
+        ("backup", b"bkp-bytes".as_slice()),
+        ("backup_delta", b"bkp-delta-bytes".as_slice()),
+    ] {
+        let mut req = srv.client.put(format!("{}/sync.php", srv.base_url));
+        for (k, v) in sign_member_headers(&member_sk, "PUT", ch, "", now, body) {
+            req = req.header(k, v);
+        }
+        assert_eq!(
+            req.body(body.to_vec()).send().await.unwrap().status().as_u16(),
+            200,
+            "PUT {ch} must succeed via inheritance"
+        );
+        let static_get = srv
+            .client
+            .get(format!("{}/humoco_sync_data/{}.{}.bin", srv.base_url, member_pk, ch))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(static_get.status().as_u16(), 200);
+        assert_eq!(static_get.bytes().await.unwrap().as_ref(), body);
+    }
 
     let idx_json = srv
         .client
@@ -2840,90 +2853,56 @@ async fn test_backup_omitted_from_index_16_prefix_cap_and_revocation_write_url()
         .await
         .unwrap();
     assert!(
-        !idx_json.contains("backup") && !idx_json.contains(&format!("{}_firma", member_pk)),
-        "backup slots must be omitted from index.json: {idx_json}"
+        idx_json.contains("\"channel\":\"card_delta\""),
+        "card_delta must appear in index.json: {idx_json}"
+    );
+    assert!(
+        !idx_json.contains("backup") && !idx_json.contains("backup_delta"),
+        "backup and backup_delta slots must be omitted from index.json: {idx_json}"
     );
 
-    // 2. 16 active prefix slots per (pubkey, channel): 1..=16 succeed, 17 fails 403, overwrite existing p1 succeeds
-    for i in 1..=16usize {
-        let pfx = format!("slot{}", i);
-        let mut req = srv.client.put(format!("{}/sync.php", srv.base_url));
-        for (k, v) in sign_member_headers(&member_sk, "PUT", "post", &pfx, "", now, b"p-data") {
-            req = req.header(k, v);
-        }
+    // 4. Removing member from card / backup prunes card_delta / backup_delta too
+    for ch in ["card", "backup"] {
+        let empty_body = serde_json::json!({ "pubkeys": [] }).to_string();
+        let nonce = random_hex(16);
+        let msg = format_admin_put_members_message(
+            ch,
+            now + 1,
+            &nonce,
+            &sha256_hex(empty_body.as_bytes()),
+        );
+        let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
+        let resp = srv
+            .client
+            .put(format!("{}/sync.php?members&channel={}", srv.base_url, ch))
+            .header("X-Drop-Pubkey", &admin_pk)
+            .header("X-Drop-Timestamp", (now + 1).to_string())
+            .header("X-Drop-Nonce", &nonce)
+            .header("X-Drop-Signature", &sig)
+            .body(empty_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+    for pruned_ch in ["card_delta", "backup", "backup_delta"] {
         assert_eq!(
-            req.body(b"p-data".to_vec())
+            srv.client
+                .get(format!(
+                    "{}/humoco_sync_data/{}.{}.bin",
+                    srv.base_url, member_pk, pruned_ch
+                ))
                 .send()
                 .await
                 .unwrap()
                 .status()
                 .as_u16(),
-            200,
-            "prefix {i}/16 must succeed"
+            404,
+            "{pruned_ch} must be pruned when parent channel membership is removed"
         );
     }
 
-    let mut req_17 = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&member_sk, "PUT", "post", "slot17", "", now, b"p-data") {
-        req_17 = req_17.header(k, v);
-    }
-    assert_eq!(
-        req_17
-            .body(b"p-data".to_vec())
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        403,
-        "17th live prefix in same channel must return 403"
-    );
-
-    let mut req_overwrite = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&member_sk, "PUT", "post", "slot1", "", now, b"p-data-v2") {
-        req_overwrite = req_overwrite.header(k, v);
-    }
-    assert_eq!(
-        req_overwrite
-            .body(b"p-data-v2".to_vec())
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        200,
-        "overwriting existing live slot must succeed even at 16 cap"
-    );
-
-    // TTL-expired slot must not count toward 16-prefix cap (db unit verification)
-    let mut cfg_short = (*srv.state.config).clone();
-    cfg_short
-        .profiles
-        .get_mut("friends")
-        .unwrap()
-        .channels
-        .get_mut("post")
-        .unwrap()
-        .ttl_days = 1;
-    let future_now = (now as u64) + 2 * 86_400;
-    assert_eq!(
-        srv.state
-            .db
-            .put_slot(
-                &cfg_short,
-                &member_pk,
-                "post",
-                Some("slot17"),
-                b"expired-freed",
-                &ConditionalPrecondition::None,
-                future_now,
-            )
-            .unwrap()
-            .bytes,
-        13
-    );
-
-    // 3. PUT ?revoke rejects cross-server write_url mismatch with 400
+    // 5. PUT ?revoke rejects cross-server write_url mismatch with 400
     let mut wrong_url_notice = RevocationNotice {
         drop_pub: admin_pk.clone(),
         write_url: "https://other-server.example/sync.php".to_string(),

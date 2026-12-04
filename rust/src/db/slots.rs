@@ -7,13 +7,11 @@ use crate::config::Config;
 use crate::crypto::sha256_hex;
 
 impl SyncDb {
-    #[allow(clippy::too_many_arguments)]
     pub fn put_slot(
         &self,
         cfg: &Config,
         pubkey: &str,
         channel: &str,
-        prefix: Option<&str>,
         data: &[u8],
         precondition: &ConditionalPrecondition,
         now_secs: u64,
@@ -27,8 +25,7 @@ impl SyncDb {
         if data.is_empty() {
             return Err(DbError::http(400, "Empty payload"));
         }
-        let slot_id = crate::crypto::format_slot_id(pubkey, prefix);
-        let skey = slot_key(channel, &slot_id);
+        let skey = slot_key(channel, pubkey);
 
         let write_txn = self.db.begin_write()?;
         let outcome = {
@@ -81,32 +78,6 @@ impl SyncDb {
 
             precondition.evaluate(live_meta.map(|em| em.etag.as_str()))?;
 
-            const MAX_SLOTS_PER_CHANNEL: usize = 16;
-            if live_meta.is_none() {
-                let prefix_scan = format!("{}:{}", channel, pubkey);
-                let mut live_count = 0usize;
-                for entry in slot_meta.range(prefix_scan.as_str()..)? {
-                    let (k, v) = entry?;
-                    if !k.value().starts_with(&prefix_scan) {
-                        break;
-                    }
-                    let meta: SlotMetaRecord = serde_json::from_slice(v.value())?;
-                    if meta.owner_pubkey == pubkey
-                        && meta.channel == channel
-                        && meta.slot_id != slot_id
-                        && !is_ttl_expired(meta.mtime, ch_ttl_days, now_secs)
-                    {
-                        live_count += 1;
-                        if live_count >= MAX_SLOTS_PER_CHANNEL {
-                            return Err(DbError::http(
-                                403,
-                                "Forbidden: Prefix slot limit exceeded (max 16 per channel)",
-                            ));
-                        }
-                    }
-                }
-            }
-
             let old_size = existing_meta.as_ref().map(|m| m.size).unwrap_or(0);
             let mut evicted_media = 0usize;
 
@@ -131,8 +102,7 @@ impl SyncDb {
             let new_meta = SlotMetaRecord {
                 owner_pubkey: pubkey.to_string(),
                 channel: channel.to_string(),
-                slot_id: slot_id.clone(),
-                prefix: prefix.map(|s| s.to_string()),
+                slot_id: pubkey.to_string(),
                 size: data.len(),
                 etag: etag.clone(),
                 mtime: now_secs,
@@ -157,11 +127,9 @@ impl SyncDb {
         cfg: &Config,
         pubkey: &str,
         channel: &str,
-        prefix: Option<&str>,
         now_secs: u64,
     ) -> Result<(), DbError> {
-        let slot_id = crate::crypto::format_slot_id(pubkey, prefix);
-        let skey = slot_key(channel, &slot_id);
+        let skey = slot_key(channel, pubkey);
         let write_txn = self.db.begin_write()?;
         {
             let server_meta = write_txn.open_table(SERVER_META)?;

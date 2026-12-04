@@ -550,7 +550,7 @@ S07_6B_OUT="$(php -r '
   $issueT = function($url, $skHex, $pkHex, $aHex, $q) use ($post) {
     $body = json_encode(["anchor_id" => $aHex, "retain_until_quarter" => $q, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
+    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
     $sig = bin2hex(sodium_crypto_sign_detached($msg, hex2bin($skHex) . hex2bin($pkHex)));
     [$c, $j] = $post("$url/sync.php?lock_ticket", $body, ["X-Drop-Pubkey: $pkHex", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $sig"]);
     if ($c !== 200) throw new RuntimeException("ticket failed $c");
@@ -836,7 +836,7 @@ B10_OUT="$(php -r '
   $issueT = static function (string $u, string $sk, string $pk, string $aHex, int $q) use ($post): array {
     $body = json_encode(["anchor_id" => $aHex, "retain_until_quarter" => $q, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
+    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
     $sig = bin2hex(sodium_crypto_sign_detached($msg, hex2bin($sk) . hex2bin($pk)));
     return $post("$u/sync.php?lock_ticket", $body, ["X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $sig"]);
   };
@@ -1028,7 +1028,7 @@ B11_OUT="$(php -r '
   $issueT = static function (string $u, string $sk, string $pk, string $aHex, int $q) use ($post): array {
     $body = json_encode(["anchor_id" => $aHex, "retain_until_quarter" => $q, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
+    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
     $sig = bin2hex(sodium_crypto_sign_detached($msg, hex2bin($sk) . hex2bin($pk)));
     return $post("$u/sync.php?lock_ticket", $body, ["X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $sig"]);
   };
@@ -1156,7 +1156,7 @@ B12_OUT="$(php -r '
   $issueT = static function (string $u, string $sk, string $pk, string $aHex, int $q) use ($post): array {
     $body = json_encode(["anchor_id" => $aHex, "retain_until_quarter" => $q, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
+    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
     $sig = bin2hex(sodium_crypto_sign_detached($msg, hex2bin($sk) . hex2bin($pk)));
     return $post("$u/sync.php?lock_ticket", $body, ["X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $sig"]);
   };
@@ -1427,7 +1427,7 @@ B14_HTTP_OUT="$(php -r '
   };
   $adminReq = static function (string $method, string $channel, string $body) use ($u, $ask, $apk, $req): array {
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $domain = ($method === "PUT" && $channel === "lock_delegate") ? "HUMOCO-DROP-ADMIN-V1\nPUT_LOCK_DELEGATE" : "HUMOCO-DROP-REQ-V1\n{$method}\n{$channel}\n";
+    $domain = ($method === "PUT" && $channel === "lock_delegate") ? "HUMOCO-DROP-ADMIN-V1\nPUT_LOCK_DELEGATE" : "HUMOCO-DROP-REQ-V1\n{$method}\n{$channel}";
     $hdrs = [
       "X-Drop-Pubkey: $apk",
       "X-Drop-Timestamp: $ts",
@@ -1560,7 +1560,7 @@ B15_OUT="$(php -r '
 
   $tBody = json_encode(["anchor_id" => $aHex, "retain_until_quarter" => $q, "pow_timestamp" => null, "pow_nonce" => null]);
   $ts = time(); $nonce = bin2hex(random_bytes(16));
-  $tSig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $tBody), hex2bin($ask) . hex2bin($apk)));
+  $tSig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $tBody), hex2bin($ask) . hex2bin($apk)));
   [$tc, $tResp] = $post("$u/sync.php?lock_ticket", $tBody, ["X-Drop-Pubkey: $apk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $tSig"]);
   $ticket = $tResp["ticket"] ?? [];
   $tDig = hash("sha256", "HUMOCO_GENESIS_TICKET_V1" . $a32 . pack("v", (int)$ticket["retain_until_quarter"]) . pack("P", (int)$ticket["issued_at"]) . $lpBin . "\x00", true);
@@ -1735,7 +1735,7 @@ B16_OUT="$(php -r '
   $issueT = static function (string $u, string $sk, string $pk, string $aHex, int $q) use ($post): array {
     $body = json_encode(["anchor_id" => $aHex, "retain_until_quarter" => $q, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
+    $msg = "HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $body);
     $sig = bin2hex(sodium_crypto_sign_detached($msg, hex2bin($sk) . hex2bin($pk)));
     [$c, $j] = $post("$u/sync.php?lock_ticket", $body, ["X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $sig"]);
     if ($c !== 200) throw new RuntimeException("ticket failed on $u: $c " . json_encode($j));
@@ -2232,7 +2232,7 @@ B19_OUT="$(php -r '
   $ticket = static function (string $u, string $ask, string $apk, string $aid, int $qr, ?string $brs = null) use ($req): array {
     $body = json_encode(["anchor_id" => $aid, "retain_until_quarter" => $qr, "bound_root_slot" => $brs, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $nonce = bin2hex(random_bytes(16));
-    $sig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$nonce}\n" . hash("sha256", $body), hex2bin($ask) . hex2bin($apk)));
+    $sig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$nonce}\n" . hash("sha256", $body), hex2bin($ask) . hex2bin($apk)));
     return $req("POST", "$u/sync.php?lock_ticket", $body, ["Content-Type: application/json", "X-Drop-Pubkey: $apk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $nonce", "X-Drop-Signature: $sig"]);
   };
   $kp = static function (string $s): array { $k = sodium_crypto_sign_seed_keypair(hash("sha256", $s, true)); return [sodium_crypto_sign_secretkey($k), sodium_crypto_sign_publickey($k), bin2hex(sodium_crypto_sign_publickey($k))]; };
@@ -2440,7 +2440,7 @@ B19_QC="$(php -r '
   $tkt = static function (string $u, string $ask, string $apk, string $aid, int $qr) use ($req): array {
     $b = json_encode(["anchor_id" => $aid, "retain_until_quarter" => $qr, "bound_root_slot" => null, "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $n = bin2hex(random_bytes(16));
-    $s = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$n}\n" . hash("sha256", $b), hex2bin($ask) . hex2bin($apk)));
+    $s = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$n}\n" . hash("sha256", $b), hex2bin($ask) . hex2bin($apk)));
     return $req("POST", "$u/sync.php?lock_ticket", $b, ["Content-Type: application/json", "X-Drop-Pubkey: $apk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $s"])[1]["ticket"];
   };
   $kp = static function (string $s): array { $k = sodium_crypto_sign_seed_keypair(hash("sha256", $s, true)); return [sodium_crypto_sign_secretkey($k), sodium_crypto_sign_publickey($k), bin2hex(sodium_crypto_sign_publickey($k))]; };
@@ -2620,7 +2620,7 @@ W1_OUT="$(php -r '
   foreach ([[$u1, $sk1, $pk1, $s1], [$u2, $sk2, $pk2, $s2]] as [$u, $sk, $pk, $se]) {
     $tb = json_encode(["anchor_id" => $aid, "retain_until_quarter" => $q, "bound_root_slot" => bin2hex($sl), "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $n = bin2hex(random_bytes(16));
-    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($sk) . hex2bin($pk)));
+    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($sk) . hex2bin($pk)));
     [, $tkt] = $req("POST", "$u/sync.php?lock_ticket", $tb, ["Content-Type: application/json", "X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $tsig"]);
     $b = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid) . hex2bin($se["lock_pub"]));
     $req("POST", "$u/sync.php?lock", json_encode(["anchor_id" => $aid, "bucket" => $b, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e0Hex], "manifest" => $m, "genesis_ticket" => $tkt["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);
@@ -2662,7 +2662,7 @@ W1_OUT="$(php -r '
   foreach ([[$u1, $sk1, $pk1, $s1], [$u2, $sk2, $pk2, $s2]] as [$u, $sk, $pk, $se]) {
     $tb = json_encode(["anchor_id" => $aid2, "retain_until_quarter" => $q, "bound_root_slot" => bin2hex($sl2), "pow_timestamp" => null, "pow_nonce" => null]);
     $ts = time(); $n = bin2hex(random_bytes(16));
-    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($sk) . hex2bin($pk)));
+    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($sk) . hex2bin($pk)));
     [, $tkt] = $req("POST", "$u/sync.php?lock_ticket", $tb, ["Content-Type: application/json", "X-Drop-Pubkey: $pk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $tsig"]);
     $b = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid2) . hex2bin($se["lock_pub"]));
     $req("POST", "$u/sync.php?lock", json_encode(["anchor_id" => $aid2, "bucket" => $b, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e20Hex], "manifest" => $m2, "genesis_ticket" => $tkt["ticket"], "known_head_receipt" => null]), ["Content-Type: application/json"]);

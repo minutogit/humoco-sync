@@ -64,7 +64,7 @@ pub fn validate_nonce_hex(raw: &str) -> Option<String> {
 
 pub fn validate_channel(raw: &str) -> Option<String> {
     let clean = raw.trim();
-    if matches!(clean, "card" | "wot" | "backup" | "post" | "media") {
+    if crate::config::ALLOWED_CHANNELS.contains(&clean) {
         Some(clean.to_string())
     } else {
         None
@@ -73,49 +73,23 @@ pub fn validate_channel(raw: &str) -> Option<String> {
 
 pub fn validate_admin_member_channel(raw: &str) -> Option<String> {
     let clean = raw.trim();
-    if matches!(clean, "card" | "wot" | "backup" | "post" | "media" | "lock") {
+    if crate::config::ADMIN_MEMBER_CHANNELS.contains(&clean) {
         Some(clean.to_string())
     } else {
         None
     }
 }
 
-/// Validates `X-Drop-Prefix`: `[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?`, no `--`.
-pub fn validate_drop_prefix(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > 63 || s.contains("--") {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
-        return None;
-    }
-    if bytes.iter().all(|&b| is_alnum(b) || b == b'-') {
-        Some(s.to_string())
-    } else {
-        None
-    }
-}
-
-pub fn format_slot_id(pubkey_hex: &str, prefix: Option<&str>) -> String {
-    match prefix {
-        Some(p) if !p.is_empty() => format!("{}_{}", pubkey_hex, p),
-        _ => pubkey_hex.to_string(),
-    }
-}
-
 pub fn parse_member_message(
     method: &str,
     channel_target: &str,
-    prefix: &str,
     timestamp: i64,
     nonce: &str,
     body_sha256_hex: &str,
 ) -> String {
     format!(
-        "HUMOCO-DROP-REQ-V1\n{}\n{}\n{}\n{}\n{}\n{}",
-        method, channel_target, prefix, timestamp, nonce, body_sha256_hex
+        "HUMOCO-DROP-REQ-V1\n{}\n{}\n{}\n{}\n{}",
+        method, channel_target, timestamp, nonce, body_sha256_hex
     )
 }
 

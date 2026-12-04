@@ -37,7 +37,7 @@ Both `/sync.php` and `/sync` accept identical query parameters and HTTP methods.
 | Static catalog (friends only) | `GET <read_url>/index.json` | Public |
 | Static revocation notice | `GET <read_url>/revocation.json` | Public |
 | Static anchor chain discovery manifest | `GET /anchors/<anchor_id>.bin` (or `<read_url>/anchors/<anchor_id>.bin`) | Public (`ETag` / `304 Not Modified`) |
-| Static encrypted slot | `GET <read_url>/<id>[_<prefix>].<ch>.bin` | Public |
+| Static encrypted slot | `GET <read_url>/<id>.<ch>.bin` | Public |
 | Static encrypted media blob | `GET <read_url>/<blob_id>.media.bin` | Public |
 | Static blind collision lock entry | `GET <read_url>/locks/<YYYY-QN>/<bucket_hex64>/<file_hex64>.lock` | Public (with `ETag` / `304 Not Modified`) |
 
@@ -52,8 +52,7 @@ All cryptographic identifiers use **lowercase hexadecimal** strings:
 - `X-Drop-Timestamp`: Unix epoch seconds (must be within $\pm 60$ seconds of server time).
 - `X-Drop-Nonce`: 32 lowercase hex chars (16 random bytes; single-use within a 120s window, `409 Conflict` on replay).
 - `X-Drop-Signature`: 128 lowercase hex chars (64-byte detached Ed25519 signature).
-- `X-Channel`: `[a-z0-9_]{1,32}` (`card`, `wot`, `backup`, `post`, `media`, `lock`). Note: `lock` uses `PUT ?members&channel=lock` for friend Genesis-Ticket authorization and `POST ?lock_ticket` / `POST ?lock` instead of binary `PUT` slots.
-- `X-Drop-Prefix` *(optional, standard channels only)*: `[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?`, no `--` (`400`/`403` otherwise; disallowed on `media`).
+- `X-Channel`: `[a-z0-9_]{1,32}` (`card`, `card_delta`, `wot`, `backup`, `backup_delta`, `post`, `media`, `lock`). Note: `card_delta` inherits membership & pruning from `card` and `backup_delta` inherits membership & pruning from `backup` (`ADMIN_MEMBER_CHANNELS` remains `card`, `wot`, `backup`, `post`, `media`, `lock`; `PUT ?members&channel=card_delta|backup_delta` is rejected); `lock` uses `PUT ?members&channel=lock` for friend Genesis-Ticket authorization and `POST ?lock_ticket` / `POST ?lock` instead of binary `PUT` slots.
 - `X-Media-Id` *(required on `PUT media`, optional on `DELETE media`)*: 64 lowercase hex chars.
 
 Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
@@ -62,17 +61,17 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 
 1. **Standard channel (`PUT` / `DELETE`):**
    ```text
-   HUMOCO-DROP-REQ-V1\n<METHOD>\n<channel>\n<prefix_or_empty>\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
+   HUMOCO-DROP-REQ-V1\n<METHOD>\n<channel>\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
    ```
 2. **Media channel (`PUT`):**
    ```text
-   HUMOCO-DROP-REQ-V1\nPUT\nmedia:<media_id>\n\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
+   HUMOCO-DROP-REQ-V1\nPUT\nmedia:<media_id>\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
    ```
 3. **Media channel (`DELETE`):**
    - Single blob (`X-Media-Id` provided): `media:<media_id>`
    - All user media blobs (`X-Media-Id` omitted): `media`
    ```text
-   HUMOCO-DROP-REQ-V1\nDELETE\n<media_target>\n\n<timestamp>\n<nonce>\n<sha256_hex('')>
+   HUMOCO-DROP-REQ-V1\nDELETE\n<media_target>\n<timestamp>\n<nonce>\n<sha256_hex('')>
    ```
 4. **Full account & data wipe (`DELETE ?account`):**
    ```text
@@ -121,14 +120,14 @@ Empty body SHA-256 hex digest: `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
    ```
 7. **`POST ?lock_ticket` (when using Member / Registered / Admin Ed25519 auth):**
    ```text
-   HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
+   HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n<timestamp>\n<nonce>\n<sha256_hex(raw_body)>
    ```
 
 ### 2.3 Canonical `HEAD` Capability & Conditional `GET` Headers
 
 Both `php/sync.php` and `rust/humoco-sync-server` respond identically to `HEAD /sync.php` (`HEAD /sync`):
 
-- **Request Headers:** `X-Drop-Pubkey` (required, 64-hex); optional `X-Channel`, `X-Drop-Prefix` (disallowed on `media`), and `X-Media-Id`. Invalid header syntax returns `400 Bad Request`.
+- **Request Headers:** `X-Drop-Pubkey` (required, 64-hex); optional `X-Channel` and `X-Media-Id`. Invalid header syntax returns `400 Bad Request`.
 - **Response (`200 OK`, `Cache-Control: no-store`):**
   - `X-Drop-Authorized`: `true` or `false` (valid non-member pubkeys receive `200 OK` with `X-Drop-Authorized: false`, not `403`).
   - `X-Drop-Channels` *(when member)*: comma-separated authorized channels.
@@ -149,7 +148,6 @@ Every successful standard (non-media) `PUT /sync.php` (`200 OK`) returns a signe
   "slot_ack": {
     "lock_pub": "<64-hex>",
     "pubkey": "<64-hex>",
-    "prefix": "<optional string or null>",
     "channel": "backup",
     "etag": "<64-hex>",
     "timestamp": 1794916800,
@@ -161,14 +159,14 @@ Every successful standard (non-media) `PUT /sync.php` (`200 OK`) returns a signe
 `sig` is the Ed25519 signature by the server's `lock_sk` over:
 
 ```text
-HUMOCO-SLOT-ACK-V1\n<lock_pub>\n<pubkey>\n<prefix_or_empty>\n<channel>\n<etag>\n<timestamp>
+HUMOCO-SLOT-ACK-V1\n<lock_pub>\n<pubkey>\n<channel>\n<etag>\n<timestamp>
 ```
 
 ---
 
 ## 3. Channel Priorities, Quotas & Eviction
 
-- **Priority 1 (`backup`, `post`, `wot`)** and **Priority 2 (`card`)**: Protected. When storage quota is tight, uploading Prio 1/2 slots automatically evicts the oldest **Priority 3 (`media`)** blobs via LRU before returning `507 Insufficient Storage`.
+- **Priority 1 (`backup`, `backup_delta`, `post`, `wot`)** and **Priority 2 (`card`, `card_delta`)**: Protected. When storage quota is tight, uploading Prio 1/2 slots automatically evicts the oldest **Priority 3 (`media`)** blobs via LRU before returning `507 Insufficient Storage`.
 - **Priority 3 (`media`)**: Ephemeral encrypted image blobs (`max_user_count`, `max_user_bytes`, `max_channel_mb`, plus `max_total_storage_mb`). While `ttl_days = 0` disables expiry, media capacity limits (`max_user_count`, `max_user_bytes`, `max_channel_mb`) are strict fail-closed bounds (`0` immediately rejects `PUT media` with `507 Insufficient Storage` in both PHP and Rust without evicting existing blobs). Acts as a 3-stage ring buffer in both PHP and Rust: uploading a new `media` blob after upfront size feasibility checks automatically evicts the caller's oldest `media` blobs for per-user `max_user_count`/`max_user_bytes`, and globally oldest `media` blobs for `max_channel_mb` and `max_total_storage_mb`. Ownership is tracked per `media_id` (`403` if another or unauthorized pubkey attempts overwrite/delete). Never included in `index.json`.
 
 ---
@@ -177,8 +175,8 @@ HUMOCO-SLOT-ACK-V1\n<lock_pub>\n<pubkey>\n<prefix_or_empty>\n<channel>\n<etag>\n
 
 The Rust server supports `admin_app` (friends managed via App `PUT ?members`) and `registered` (public/paid users via `/register` or `/api/v1/admin`) simultaneously:
 
-1. **Authorization Isolation:** `PUT ?members&channel=<ch>` replaces and prunes **only** `admin_app` memberships for `<ch>`. It NEVER modifies or deletes `registered` users or their slots/media.
-2. **Privacy & Scalability of `index.json` + Prefix Cap:** Only `admin_app` public/discoverable slots (`card`, `card-delta`, `wot`, `post` — never `backup` or `media`, which always use direct $O(1)$ fetches) appear in `<read_url>/index.json`, keeping `index.json` tiny and preventing enumeration of private subaccount backup slots or public user pubkeys. Each `(pubkey, channel)` pair is capped at **16 active (non-TTL-expired) prefix slots** (overwriting existing active slots always succeeds; a 17th distinct active prefix returns `403 Forbidden`).
+1. **Authorization Isolation:** `PUT ?members&channel=<ch>` replaces and prunes **only** `admin_app` memberships for `<ch>` (and inherited delta channels `card_delta` / `backup_delta`). It NEVER modifies or deletes `registered` users or their slots/media.
+2. **Privacy & Scalability of `index.json`:** Only `admin_app` public/discoverable slots (`card`, `card_delta`, `wot`, `post` — never `backup`, `backup_delta`, or `media`, which always use direct $O(1)$ fetches) appear in `<read_url>/index.json`, keeping `index.json` tiny and preventing enumeration of private backup slots or public user pubkeys.
 3. **Storage Pool & Account Hygiene:** Profiles flagged `is_free_pool = true` share `max_free_pool_mb` and `max_free_users` (default `10_000`; atomic check). Free-tier spam can never starve `friends` (`admin_app`) or paid (`pro`) accounts. Background maintenance removes truly inactive, empty, active free-pool accounts (zero slots/media, no `admin_app` membership, `valid_until == null`, and `now >= last_activity + inactive_free_account_days`, default `120` days) along with matching `EMAIL_INDEX` entries, while strictly preserving `Suspended` ban records.
 4. **Zero-PII Email Verification:** For `free` accounts with `store_contact_email = false`, email addresses are NEVER persisted in plaintext — only `HMAC-SHA256(canonical_email, server_pepper)` is stored to enforce one free account per email and enable verified web self-deletion.
 5. **Authenticated Self-Deletion:** Unauthenticated web deletion by pubkey `R` alone is forbidden (since contacts know `slot_id = R`). Accounts may only be deleted via Ed25519-signed `DELETE /sync.php?account`, email-confirmed `/register/delete-confirm`, or Admin authorization.
@@ -236,7 +234,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
      "drop_pub": "<64-hex>",
      "read_url": "<resolved_read_url>",
      "register_url": null,
-     "channels": ["card", "wot", "backup", "post", "media", "lock"],
+     "channels": ["card", "card_delta", "wot", "backup", "backup_delta", "post", "media", "lock"],
      "revocation": null,
      "lock": {
        "lock_pub": "<64-hex>",
@@ -434,7 +432,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
 
 ### 6.5 Genesis-Ticket Endpoint (`POST /sync.php?lock_ticket`)
 
-- **Authorization:** Request carries standard `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` (`HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n\n<ts>\n<nonce>\n<sha256_hex(raw_body)>`) for either:
+- **Authorization:** Request carries standard `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` (`HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n<ts>\n<nonce>\n<sha256_hex(raw_body)>`) for either:
   1. configured `admin_pubkey`,
   2. an `admin_app` member on channel `lock`, or
   3. an active `registered` user whose account is not downgraded/disabled.
