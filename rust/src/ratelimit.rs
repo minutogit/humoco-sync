@@ -26,6 +26,34 @@ struct SubnetCounter {
 }
 
 #[derive(Debug)]
+pub struct SubnetReservationGuard<'a> {
+    limiter: &'a RateLimiter,
+    key: Option<String>,
+    day_bucket: u64,
+}
+
+impl<'a> SubnetReservationGuard<'a> {
+    /// Commits a reserved subnet registration slot so dropping the guard keeps it counted.
+    pub fn commit(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for SubnetReservationGuard<'_> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut guard = self.limiter.subnet_registrations.lock();
+        if let Some(entry) = guard.get_mut(&key) {
+            if entry.day_bucket == self.day_bucket && entry.count > 0 {
+                entry.count -= 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct RateLimiter {
     ip_per_min: u32,
     pubkey_per_min: u32,
@@ -102,15 +130,20 @@ impl RateLimiter {
         }
     }
 
-    pub fn record_registration_subnet(&self, ip: IpAddr) {
-        let _ = self.check_and_record_registration_subnet(ip);
-    }
-
-    pub fn check_and_record_registration_subnet(&self, ip: IpAddr) -> bool {
+    /// Atomically reserves one daily `/24` or `/48` registration slot before DB/SMTP I/O.
+    /// Rolling back on drop avoids permanent slot leaks when a registration fails.
+    pub fn try_reserve_registration_subnet(
+        &self,
+        ip: IpAddr,
+    ) -> Option<SubnetReservationGuard<'_>> {
         let day_bucket = unix_now() / 86_400;
         let (key, limit) = self.subnet_key_and_limit(ip);
         if limit == 0 {
-            return true;
+            return Some(SubnetReservationGuard {
+                limiter: self,
+                key: None,
+                day_bucket,
+            });
         }
         let mut guard = self.subnet_registrations.lock();
         if !guard.contains_key(&key) && guard.len() >= MAX_SUBNET_ENTRIES {
@@ -136,7 +169,7 @@ impl RateLimiter {
                 }
             }
         }
-        let entry = guard.entry(key).or_insert(SubnetCounter {
+        let entry = guard.entry(key.clone()).or_insert(SubnetCounter {
             day_bucket,
             count: 0,
         });
@@ -145,10 +178,20 @@ impl RateLimiter {
             entry.count = 0;
         }
         if entry.count >= limit {
-            return false;
+            return None;
         }
         entry.count += 1;
-        true
+        Some(SubnetReservationGuard {
+            limiter: self,
+            key: Some(key),
+            day_bucket,
+        })
+    }
+
+    pub fn check_and_record_registration_subnet(&self, ip: IpAddr) -> bool {
+        self.try_reserve_registration_subnet(ip)
+            .map(SubnetReservationGuard::commit)
+            .is_some()
     }
 
     pub fn create_admin_session(&self, session_id: String, ttl_secs: u64) {
@@ -385,7 +428,7 @@ mod tests {
             let b1 = ((i >> 16) & 0xff) as u8;
             let b2 = ((i >> 8) & 0xff) as u8;
             let b3 = (i & 0xff) as u8;
-            let _ = rl.allow_ip(IpAddr::from([10, b1, b2, b3]));
+            assert!(rl.allow_ip(IpAddr::from([10, b1, b2, b3])));
         }
         assert!(
             rl.ip_buckets.lock().len() <= 65_536,
@@ -404,7 +447,7 @@ mod tests {
         for i in 0u32..20_000 {
             let b1 = ((i >> 8) & 0xff) as u8;
             let b2 = (i & 0xff) as u8;
-            let _ = rl.check_and_record_registration_subnet(IpAddr::from([172, b1, b2, 1]));
+            assert!(rl.check_and_record_registration_subnet(IpAddr::from([172, b1, b2, 1])));
         }
         assert!(
             rl.subnet_registrations.lock().len() <= 16_384,
@@ -437,6 +480,32 @@ mod tests {
         assert!(
             rl.allow_ip(lo),
             "IPv6 loopback ::1 must stay isolated from 0000:0000:0000:0000::/64"
+        );
+    }
+
+    #[test]
+    fn subnet_reservation_guard_releases_uncommitted_slot_on_drop_and_keeps_committed() {
+        let rl = RateLimiter::new(100, 100, 1, 1);
+        let ip1: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.20".parse().unwrap();
+
+        {
+            let _uncommitted = rl
+                .try_reserve_registration_subnet(ip1)
+                .expect("first reservation must succeed");
+            assert!(
+                rl.try_reserve_registration_subnet(ip2).is_none(),
+                "in-flight reservation must block concurrent burst from same /24"
+            );
+        }
+
+        let committed = rl
+            .try_reserve_registration_subnet(ip2)
+            .expect("dropped uncommitted reservation must free capacity");
+        committed.commit();
+        assert!(
+            rl.try_reserve_registration_subnet(ip1).is_none(),
+            "committed reservation must stay consumed for the day"
         );
     }
 }

@@ -164,10 +164,7 @@ impl SyncDb {
                     if active_owners.contains(&rec.pubkey) {
                         continue;
                     }
-                    let last_seen = rec
-                        .last_activity_at
-                        .max(rec.updated_at)
-                        .max(rec.created_at);
+                    let last_seen = rec.last_activity_at.max(rec.updated_at).max(rec.created_at);
                     if now_secs >= last_seen.saturating_add(inactive_secs) {
                         to_remove.push((rec.pubkey, rec.email_hmac));
                     }

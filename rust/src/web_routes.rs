@@ -577,13 +577,13 @@ async fn register_email_submit(
         ))
         .into_response();
     }
-    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
+    let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             state.config.mode.register_path, pubkey
         ))
         .into_response();
-    }
+    };
 
     let now = unix_now();
     let email_hmac = hmac_email(state.db.pepper(), &canon_email);
@@ -636,7 +636,7 @@ async fn register_email_submit(
         ))
         .into_response();
     }
-    state.rate_limiter.record_registration_subnet(ip);
+    subnet_guard.commit();
 
     Redirect::to(&format!(
         "{}?key={}&msg={}",
@@ -920,7 +920,10 @@ async fn register_pow_submit_json(
     )
     .is_err()
     {
-        return json_error(StatusCode::UNAUTHORIZED, "Invalid PoW registration signature");
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid PoW registration signature",
+        );
     }
     let now = unix_now();
     if let Err(err) = verify_pow_solution(
@@ -932,12 +935,12 @@ async fn register_pow_submit_json(
     ) {
         return json_error(StatusCode::UNPROCESSABLE_ENTITY, &err);
     }
-    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
+    let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "Daily subnet registration limit reached",
         );
-    }
+    };
     let pow_exp = payload
         .challenge
         .split('.')
@@ -950,13 +953,23 @@ async fn register_pow_submit_json(
         .register_pow_user_atomic(&state.config, &pubkey, &pow_jti, pow_exp, now)
     {
         Ok(rec) => {
-            state.rate_limiter.record_registration_subnet(ip);
+            subnet_guard.commit();
+            let mut channels: std::collections::BTreeSet<String> = state
+                .config
+                .profiles
+                .get(&rec.profile)
+                .map(|p| p.channels.keys().cloned().collect())
+                .unwrap_or_default();
+            if state.config.lock.enabled {
+                channels.insert("lock".to_string());
+            }
+            let channels: Vec<String> = channels.into_iter().collect();
             let mut resp = (
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "registered": true,
                     "profile": rec.profile,
-                    "channels": state.config.supported_channels(),
+                    "channels": channels,
                 })),
             )
                 .into_response();
@@ -1012,13 +1025,7 @@ async fn register_pow_submit(
     }
     let challenge = form.challenge.trim();
     let now = unix_now();
-    if let Err(err) = verify_pow_solution(
-        state.db.pepper(),
-        challenge,
-        &pubkey,
-        &form.nonce,
-        now,
-    ) {
+    if let Err(err) = verify_pow_solution(state.db.pepper(), challenge, &pubkey, &form.nonce, now) {
         return Redirect::to(&format!(
             "{}?key={}&err={}",
             state.config.mode.register_path,
@@ -1027,13 +1034,13 @@ async fn register_pow_submit(
         ))
         .into_response();
     }
-    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
+    let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             state.config.mode.register_path, pubkey
         ))
         .into_response();
-    }
+    };
     let pow_exp = challenge
         .split('.')
         .nth(2)
@@ -1045,7 +1052,7 @@ async fn register_pow_submit(
         .register_pow_user_atomic(&state.config, &pubkey, &pow_jti, pow_exp, now)
     {
         Ok(_) => {
-            state.rate_limiter.record_registration_subnet(ip);
+            subnet_guard.commit();
             Redirect::to(&format!(
                 "{}?key={}&msg=Activated+via+Proof-of-Work!",
                 state.config.mode.register_path, pubkey
@@ -1102,13 +1109,13 @@ async fn register_open_submit(
     if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
         return resp;
     }
-    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
+    let Some(subnet_guard) = state.rate_limiter.try_reserve_registration_subnet(ip) else {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             state.config.mode.register_path, pubkey
         ))
         .into_response();
-    }
+    };
     let now = unix_now();
     let prof = state.config.mode.default_public_profile.clone();
     match state
@@ -1116,7 +1123,7 @@ async fn register_open_submit(
         .register_or_upgrade_user(&state.config, &pubkey, &prof, None, None, "open", now)
     {
         Ok(_) => {
-            state.rate_limiter.record_registration_subnet(ip);
+            subnet_guard.commit();
             Redirect::to(&format!(
                 "{}?key={}&msg=Account+activated!",
                 state.config.mode.register_path, pubkey

@@ -19,10 +19,11 @@ impl SyncDb {
         for entry in reg_table.iter()? {
             let (_, v) = entry?;
             let rec: RegisteredUserRecord = serde_json::from_slice(v.value())?;
-            if cfg
-                .profiles
-                .get(&rec.profile)
-                .is_some_and(|p| p.is_free_pool)
+            if rec.status == AccountStatus::Active
+                && cfg
+                    .profiles
+                    .get(&rec.profile)
+                    .is_some_and(|p| p.is_free_pool)
             {
                 count += 1;
             }
@@ -40,10 +41,7 @@ impl SyncDb {
             None => None,
         };
         if let Some(mut rec) = existing {
-            let prev = rec
-                .last_activity_at
-                .max(rec.updated_at)
-                .max(rec.created_at);
+            let prev = rec.last_activity_at.max(rec.updated_at).max(rec.created_at);
             if now_secs >= prev.saturating_add(ACTIVITY_BUMP_INTERVAL_SECS) {
                 rec.last_activity_at = now_secs;
                 reg_table.insert(pubkey, serde_json::to_vec(&rec)?.as_slice())?;
