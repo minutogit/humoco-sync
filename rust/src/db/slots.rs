@@ -36,7 +36,7 @@ impl SyncDb {
             let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
             let cfg = effective_cfg.as_ref();
             let admin_table = write_txn.open_table(ADMIN_MEMBERS)?;
-            let reg_table = write_txn.open_table(REGISTERED_USERS)?;
+            let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;
             let mut slot_meta = write_txn.open_table(SLOT_META)?;
             let mut slot_data = write_txn.open_table(SLOT_DATA)?;
             let mut media_meta = write_txn.open_table(MEDIA_META)?;
@@ -139,6 +139,7 @@ impl SyncDb {
             };
             slot_meta.insert(skey.as_str(), serde_json::to_vec(&new_meta)?.as_slice())?;
             slot_data.insert(skey.as_str(), data)?;
+            Self::bump_registered_activity_in_txn(&mut reg_table, pubkey, now_secs)?;
 
             PutOutcome {
                 channel: channel.to_string(),

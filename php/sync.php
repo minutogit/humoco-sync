@@ -410,6 +410,77 @@ function resolve_own_sync_urls(array $config, $dataDirSetting) {
     return [$writeUrl, $readUrl];
 }
 
+function sync_accept_allows_html(): bool {
+    if (!isset($_SERVER['HTTP_ACCEPT']) || !is_string($_SERVER['HTTP_ACCEPT'])) {
+        return false;
+    }
+    foreach (explode(',', $_SERVER['HTTP_ACCEPT']) as $part) {
+        $segs = explode(';', $part);
+        $media = strtolower(trim($segs[0] ?? ''));
+        if ($media !== 'text/html') {
+            continue;
+        }
+        $qNonZero = true;
+        $n = count($segs);
+        for ($i = 1; $i < $n; $i++) {
+            $param = trim($segs[$i]);
+            if (stripos($param, 'q=') === 0) {
+                $qVal = trim(substr($param, 2));
+                if (is_numeric($qVal)) {
+                    $qNonZero = ((float)$qVal) > 0.0;
+                }
+            }
+        }
+        if ($qNonZero) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function sync_is_trusted_canonical_url(mixed $raw): ?string {
+    if (!is_string($raw)) {
+        return null;
+    }
+    $trimmed = trim($raw);
+    if ($trimmed === '' || !lock_is_valid_url($trimmed)) {
+        return null;
+    }
+    if (str_contains($trimmed, '?') || str_contains($trimmed, '#')) {
+        return null;
+    }
+    return $trimmed;
+}
+
+function sync_resolve_trusted_short_url(array $config, array $state, string $dataDir): ?string {
+    $fromCfg = sync_is_trusted_canonical_url($config['public_base_url'] ?? null);
+    $chosen = $fromCfg;
+    if ($chosen === null && isset($state['admin_pubkey']) && is_string($state['admin_pubkey'])) {
+        $p = lock_paths($dataDir);
+        $del = lock_read_json($p['meta'] . '/delegation.json');
+        if (is_array($del)) {
+            $wu = sync_is_trusted_canonical_url($del['write_url'] ?? null);
+            $ru = sync_is_trusted_canonical_url($del['read_url'] ?? null);
+            $ap = isset($del['admin_pub']) && is_string($del['admin_pub']) ? strtolower(trim($del['admin_pub'])) : '';
+            $lp = isset($del['lock_pub']) && is_string($del['lock_pub']) ? strtolower(trim($del['lock_pub'])) : '';
+            $ia = $del['issued_at'] ?? null;
+            $sig = isset($del['sig']) && is_string($del['sig']) ? strtolower(trim($del['sig'])) : '';
+            if ($wu !== null && $ru !== null && $ap === strtolower($state['admin_pubkey']) && preg_match('/\A[0-9a-f]{64}\z/', $lp) === 1 && is_int($ia) && $ia > 0 && preg_match('/\A[0-9a-f]{128}\z/', $sig) === 1) {
+                $msg = "HUMOCO-LOCK-DELEGATE-V1\n{$ap}\n{$lp}\n{$wu}\n{$ru}\n{$ia}";
+                if (verify_ed25519_detached($sig, $msg, $ap)) {
+                    $chosen = $wu;
+                }
+            }
+        }
+    }
+    if ($chosen === null) {
+        return null;
+    }
+    $short = preg_replace('#/sync\.php\z#i', '', $chosen);
+    $short = rtrim((string)$short, '/');
+    return ($short !== '') ? $short : null;
+}
+
 // Extract and validate optional sub-mailbox prefix from X-Drop-Prefix header
 function extract_and_validate_prefix() {
     if (!isset($_SERVER['HTTP_X_DROP_PREFIX'])) {
@@ -982,6 +1053,48 @@ function load_channel_members($configFile, $channel) {
 }
 
 $method = isset($_SERVER['REQUEST_METHOD']) ? strtoupper($_SERVER['REQUEST_METHOD']) : '';
+
+// =========================================================================
+// ROUTE 0: GET sync.php (Browser Mini-Landing Page when Accept includes text/html)
+// =========================================================================
+if ($method === 'GET' && empty($_GET) && sync_accept_allows_html()) {
+    if (!$disableRateLimit) {
+        if (ip_is_locked($bucket, $now)) {
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '900']));
+        }
+        if ($bucket['tokens'] < 1.0) {
+            write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '2']));
+        }
+        $bucket['tokens'] -= 1.0;
+        write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+    }
+
+    $trustedShortUrl = sync_resolve_trusted_short_url($config, $state, $dataDir);
+    $bodyHtml = '<div class="card"><h2>HuMoCo Sync Service</h2><p class="muted">Use this zero-knowledge sync server in the Human Money App to exchange encrypted vouchers, contacts, backups, and messages.</p>';
+    if ($trustedShortUrl !== null) {
+        $escUrl = htmlspecialchars($trustedShortUrl, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $deepLink = 'humoco://sync?url=' . rawurlencode($trustedShortUrl);
+        $escDeepLink = htmlspecialchars($deepLink, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        $bodyHtml .= '<p class="muted">Server address: <code>' . $escUrl . '</code></p>';
+        $bodyHtml .= '<p><a class="btn" href="' . $escDeepLink . '">Open in Human Money App</a></p>';
+    } else {
+        $bodyHtml .= '<p class="muted">Copy the server address from your browser address bar and paste it into the Human Money App under Settings &rarr; Sync Services.</p>';
+    }
+    $bodyHtml .= '</div>';
+
+    $html = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>HuMoCo Sync Service</title>\n<style>:root{--bg:#0f172a;--card:#1e293b;--muted:#94a3b8;--text:#f8fafc;--acc:#38bdf8;--border:#334155;}*{box-sizing:border-box;}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);line-height:1.5;}.wrap{max-width:680px;margin:2rem auto;padding:0 1rem;}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.25rem;}.btn{display:inline-block;margin-top:.85rem;padding:.6rem 1rem;background:var(--acc);color:#062033;font-weight:600;border-radius:8px;text-decoration:none;}.muted{color:var(--muted);font-size:.9rem;}code{background:#0b1220;padding:.1rem .35rem;border-radius:4px;word-break:break-all;}</style>\n</head>\n<body><div class=\"wrap\"><h1>HuMoCo Sync Service</h1>{$bodyHtml}</div></body>\n</html>";
+
+    sync_respond(200, $lockFp, $html, array_merge($commonHeaders, [
+        'Content-Type'            => 'text/html; charset=utf-8',
+        'Vary'                    => 'Accept',
+        'Cache-Control'           => 'no-store',
+        'Content-Security-Policy' => "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'",
+        'X-Frame-Options'         => 'DENY',
+        'X-Content-Type-Options'  => 'nosniff',
+        'Referrer-Policy'         => 'no-referrer',
+    ]));
+}
 
 // =========================================================================
 // ROUTE 1: GET sync.php?info

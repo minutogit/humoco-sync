@@ -657,7 +657,7 @@ impl SyncDb {
             let meta = write_txn.open_table(SERVER_META)?;
             let mut nonces = write_txn.open_table(NONCES)?;
             let admin_table = write_txn.open_table(ADMIN_MEMBERS)?;
-            let reg_table = write_txn.open_table(REGISTERED_USERS)?;
+            let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;
             let buckets = write_txn.open_table(LOCK_BUCKETS)?;
 
             // Authorize caller + replay protection
@@ -827,6 +827,9 @@ impl SyncDb {
                 sig: [0u8; 64],
             };
             ticket.sig = lock_sk.sign(&ticket.digest()).to_bytes();
+            if let TicketCallerAuth::SignedMember { pubkey_hex, .. } = caller {
+                Self::bump_registered_activity_in_txn(&mut reg_table, pubkey_hex, now_secs)?;
+            }
             ticket
         };
         write_txn.commit()?;

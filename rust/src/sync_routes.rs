@@ -154,7 +154,9 @@ async fn handle_sync_endpoint(
 
     match method {
         Method::GET => {
-            if query_params.contains_key("info") && query_params.len() == 1 {
+            if query_params.is_empty() && accept_allows_html(&headers) {
+                crate::web_routes::render_sync_landing_html_response(&state)
+            } else if query_params.contains_key("info") && query_params.len() == 1 {
                 handle_get_info(&state).await
             } else if query_params.contains_key("status") && query_params.len() == 1 {
                 handle_get_status(&state, &headers).await
@@ -232,6 +234,32 @@ async fn handle_sync_endpoint(
     }
 }
 
+fn accept_allows_html(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    for part in raw.split(',') {
+        let mut segs = part.split(';');
+        let media = segs.next().unwrap_or("").trim().to_ascii_lowercase();
+        if media != "text/html" {
+            continue;
+        }
+        let mut q_non_zero = true;
+        for param in segs {
+            let p = param.trim();
+            if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                if let Ok(parsed) = val.trim().parse::<f32>() {
+                    q_non_zero = parsed > 0.0;
+                }
+            }
+        }
+        if q_non_zero {
+            return true;
+        }
+    }
+    false
+}
+
 fn method_not_allowed() -> Response {
     let mut resp = json_error(
         StatusCode::METHOD_NOT_ALLOWED,
@@ -253,7 +281,7 @@ async fn handle_get_info(state: &AppState) -> Response {
         Ok(v) => v,
         Err(e) => return db_err_to_response(e),
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "protocol_version": crate::SYNC_PROTOCOL_VERSION,
         "drop_pub": state.db.effective_drop_pub(&state.config),
         "read_url": state.config.read_url(),
@@ -262,6 +290,25 @@ async fn handle_get_info(state: &AppState) -> Response {
         "revocation": revocation,
         "lock": lock_info,
     });
+    if state.config.mode.enable_public_registration {
+        let gates: Vec<String> = state
+            .config
+            .mode
+            .registration_gates
+            .iter()
+            .filter(|g| state.config.gate_enabled(g))
+            .cloned()
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "registration".to_string(),
+                serde_json::json!({
+                    "gates": gates,
+                    "pow_difficulty_bits": state.config.security.pow_difficulty_bits,
+                }),
+            );
+        }
+    }
     let mut resp = (StatusCode::OK, Json(payload)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

@@ -586,7 +586,10 @@ pub fn verify_pow_solution(
     nonce_str: &str,
     now_secs: u64,
 ) -> Result<(), String> {
-    let parts: Vec<&str> = challenge.trim().split('.').collect();
+    if challenge != challenge.trim() {
+        return Err("Malformed PoW challenge".to_string());
+    }
+    let parts: Vec<&str> = challenge.split('.').collect();
     if parts.len() != 5 {
         return Err("Malformed PoW challenge".to_string());
     }
@@ -626,6 +629,33 @@ pub fn verify_pow_solution(
         return Err("PoW solution insufficient leading zero bits".to_string());
     }
     Ok(())
+}
+
+pub fn format_pow_registration_message(
+    drop_pub_hex: &str,
+    pubkey_hex: &str,
+    challenge: &str,
+    nonce: &str,
+) -> String {
+    format!(
+        "HUMOCO-SYNC-POW-REG-V1\n{}\n{}\n{}\n{}",
+        drop_pub_hex, pubkey_hex, challenge, nonce
+    )
+}
+
+pub fn verify_pow_registration_signature(
+    drop_pub_hex: &str,
+    pubkey_hex: &str,
+    challenge: &str,
+    nonce: &str,
+    sig_hex: &str,
+) -> Result<(), String> {
+    let msg = format_pow_registration_message(drop_pub_hex, pubkey_hex, challenge, nonce);
+    if verify_ed25519_hex(pubkey_hex, sig_hex, msg.as_bytes()) {
+        Ok(())
+    } else {
+        Err("Invalid PoW registration signature".to_string())
+    }
 }
 
 pub fn leading_zero_bits(bytes: &[u8]) -> u8 {

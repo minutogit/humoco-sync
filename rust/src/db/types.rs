@@ -82,6 +82,8 @@ pub struct RegisteredUserRecord {
     pub valid_until: Option<u64>,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub last_activity_at: u64,
     pub registration_gate: String,
 }
 

@@ -70,11 +70,8 @@ impl RateLimiter {
         )
     }
 
-    pub fn check_and_record_registration_subnet(&self, ip: IpAddr) -> bool {
-        let now = unix_now();
-        let day_bucket = now / 86_400;
-        let ip = normalize_ip(ip);
-        let (key, limit) = match ip {
+    fn subnet_key_and_limit(&self, ip: IpAddr) -> (String, u32) {
+        match normalize_ip(ip) {
             IpAddr::V4(v4) => {
                 let o = v4.octets();
                 (
@@ -89,7 +86,29 @@ impl RateLimiter {
                     self.max_ipv6_48_per_day,
                 )
             }
-        };
+        }
+    }
+
+    pub fn is_registration_subnet_allowed(&self, ip: IpAddr) -> bool {
+        let (key, limit) = self.subnet_key_and_limit(ip);
+        if limit == 0 {
+            return true;
+        }
+        let day_bucket = unix_now() / 86_400;
+        let guard = self.subnet_registrations.lock();
+        match guard.get(&key) {
+            Some(entry) if entry.day_bucket == day_bucket => entry.count < limit,
+            _ => true,
+        }
+    }
+
+    pub fn record_registration_subnet(&self, ip: IpAddr) {
+        let _ = self.check_and_record_registration_subnet(ip);
+    }
+
+    pub fn check_and_record_registration_subnet(&self, ip: IpAddr) -> bool {
+        let day_bucket = unix_now() / 86_400;
+        let (key, limit) = self.subnet_key_and_limit(ip);
         if limit == 0 {
             return true;
         }

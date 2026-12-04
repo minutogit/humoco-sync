@@ -1,32 +1,47 @@
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::{Form, Router};
-use serde::Deserialize;
+use axum::{Form, Json, Router};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::crypto::{
     canonicalize_email, constant_time_eq_str, create_pow_challenge, generate_session_csrf_pair,
     hmac_email, normalize_pubkey_hex, random_hex, sha256_hex, sign_stateless_token, unix_now,
-    verify_pow_solution, verify_stateless_token, SignedActionToken,
+    verify_pow_registration_signature, verify_pow_solution, verify_stateless_token,
+    SignedActionToken,
 };
 use crate::db::AccountStatus;
 use crate::ratelimit::extract_client_ip;
-use crate::state::AppState;
+use crate::state::{db_err_to_response, json_error, AppState};
 
 const ADMIN_SESSION_COOKIE: &str = "humoco_admin_sess";
 
 pub fn web_router(cfg: &Config) -> Router<AppState> {
     let mut router = Router::new().route("/", get(landing_page));
+    let reg = cfg.mode.register_path.clone();
+
+    if cfg.mode.enable_public_registration {
+        router = router
+            .route(
+                &format!("{}/pow/challenge", reg),
+                post(register_pow_challenge_json),
+            )
+            .route(
+                &format!("{}/pow/submit", reg),
+                post(register_pow_submit_json),
+            );
+    }
+
     if !cfg.mode.enable_builtin_ui {
         return router;
     }
 
-    let reg = cfg.mode.register_path.clone();
     router = router
         .route(&reg, get(register_page))
         .route(&format!("{}/email", reg), post(register_email_submit))
@@ -166,15 +181,36 @@ fn layout_html(title: &str, service_name: &str, operator_contact: &str, body: &s
     )
 }
 
-async fn landing_page(State(state): State<AppState>) -> Response {
-    let mut body = String::from(
-        r#"<div class="card"><h2>Endpoint Ready</h2><p class="muted">Configure your Human Money App with this server URL to synchronize end-to-end encrypted data.</p>"#,
+fn build_humoco_sync_deeplink(base_url: &str) -> Option<String> {
+    let short_url = base_url.trim().trim_end_matches('/');
+    let mut deep = url::Url::parse("humoco://sync").ok()?;
+    deep.query_pairs_mut().append_pair("url", short_url);
+    Some(deep.to_string())
+}
+
+pub(crate) fn render_sync_landing_html_response(state: &AppState) -> Response {
+    let short_url = state
+        .config
+        .server
+        .public_base_url
+        .trim()
+        .trim_end_matches('/');
+    let mut body = format!(
+        r#"<div class="card"><h2>HuMoCo Sync Service</h2><p class="muted">Use this zero-knowledge sync server in the Human Money App to exchange encrypted vouchers, contacts, backups, and messages.</p><p class="muted">Server address: <code>{}</code></p>"#,
+        escape_html(short_url)
     );
+    if let Some(deep_link) = build_humoco_sync_deeplink(short_url) {
+        let _ = write!(
+            body,
+            r#"<p><a class="btn" href="{}">Open in Human Money App</a></p>"#,
+            escape_html(&deep_link)
+        );
+    }
     if let Some(reg_url) = state.config.register_url() {
         if state.config.mode.enable_builtin_ui {
             let _ = write!(
                 body,
-                r#"<p><a class="btn" href="{}">Open Public Registration / Account Portal</a></p>"#,
+                r#"<p><a class="btn secondary" href="{}">Open Public Registration / Account Portal</a></p>"#,
                 escape_html(&state.config.mode.register_path)
             );
         } else {
@@ -189,15 +225,42 @@ async fn landing_page(State(state): State<AppState>) -> Response {
         body,
         r#"<p class="muted">Sync endpoint: <code>/sync.php</code> &amp; <code>/sync</code></p></div>"#
     );
-    html_response(
+    let mut resp = (
         StatusCode::OK,
-        layout_html(
-            "Home",
+        Html(layout_html(
+            "Sync Service",
             &state.config.mode.service_name,
             &state.config.mode.operator_contact,
             &body,
-        ),
+        )),
     )
+        .into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    resp
+}
+
+async fn landing_page(State(state): State<AppState>) -> Response {
+    render_sync_landing_html_response(&state)
 }
 
 #[derive(Deserialize)]
@@ -514,7 +577,7 @@ async fn register_email_submit(
         ))
         .into_response();
     }
-    if !state.rate_limiter.check_and_record_registration_subnet(ip) {
+    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             state.config.mode.register_path, pubkey
@@ -573,6 +636,7 @@ async fn register_email_submit(
         ))
         .into_response();
     }
+    state.rate_limiter.record_registration_subnet(ip);
 
     Redirect::to(&format!(
         "{}?key={}&msg={}",
@@ -744,6 +808,167 @@ async fn register_redeem_submit(
 }
 
 #[derive(Deserialize)]
+struct PowChallengeJsonRequest {
+    pubkey: String,
+}
+
+#[derive(Serialize)]
+struct PowChallengeJsonResponse {
+    challenge: String,
+    difficulty_bits: u8,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct PowSubmitJsonRequest {
+    pubkey: String,
+    challenge: String,
+    nonce: String,
+    signature: String,
+}
+
+async fn register_pow_challenge_json(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    payload_res: Result<Json<PowChallengeJsonRequest>, JsonRejection>,
+) -> Response {
+    if !state.config.gate_enabled("pow") {
+        return json_error(StatusCode::FORBIDDEN, "PoW registration disabled");
+    }
+    let ip = extract_client_ip(
+        peer.map(|ConnectInfo(s)| s),
+        &headers,
+        state.config.server.trusted_proxy_hops,
+    );
+    if !state.rate_limiter.allow_ip(ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
+    }
+    let Json(payload) = match payload_res {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON body"),
+    };
+    let Some(pubkey) = normalize_pubkey_hex(&payload.pubkey) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid public sync key");
+    };
+    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Daily subnet registration limit reached",
+        );
+    }
+    if let Err(err) = state
+        .db
+        .check_pow_challenge_eligible(&state.config, &pubkey)
+    {
+        return db_err_to_response(err);
+    }
+    let now = unix_now();
+    let difficulty = state.config.security.pow_difficulty_bits;
+    let challenge = create_pow_challenge(state.db.pepper(), &pubkey, difficulty, now);
+    let mut resp = (
+        StatusCode::OK,
+        Json(PowChallengeJsonResponse {
+            challenge,
+            difficulty_bits: difficulty,
+            expires_at: now.saturating_add(300),
+        }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn register_pow_submit_json(
+    State(state): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    payload_res: Result<Json<PowSubmitJsonRequest>, JsonRejection>,
+) -> Response {
+    if !state.config.gate_enabled("pow") {
+        return json_error(StatusCode::FORBIDDEN, "PoW registration disabled");
+    }
+    let ip = extract_client_ip(
+        peer.map(|ConnectInfo(s)| s),
+        &headers,
+        state.config.server.trusted_proxy_hops,
+    );
+    if !state.rate_limiter.allow_ip(ip) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "IP rate limit exceeded");
+    }
+    let Json(payload) = match payload_res {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON body"),
+    };
+    let Some(pubkey) = normalize_pubkey_hex(&payload.pubkey) else {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid public sync key");
+    };
+    if payload.challenge.is_empty() || payload.challenge != payload.challenge.trim() {
+        return json_error(StatusCode::BAD_REQUEST, "Malformed PoW challenge");
+    }
+    if payload.nonce.is_empty() || payload.nonce != payload.nonce.trim() {
+        return json_error(StatusCode::BAD_REQUEST, "Malformed PoW nonce");
+    }
+    let drop_pub = state.db.effective_drop_pub(&state.config);
+    if verify_pow_registration_signature(
+        &drop_pub,
+        &pubkey,
+        &payload.challenge,
+        &payload.nonce,
+        &payload.signature,
+    )
+    .is_err()
+    {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid PoW registration signature");
+    }
+    let now = unix_now();
+    if let Err(err) = verify_pow_solution(
+        state.db.pepper(),
+        &payload.challenge,
+        &pubkey,
+        &payload.nonce,
+        now,
+    ) {
+        return json_error(StatusCode::UNPROCESSABLE_ENTITY, &err);
+    }
+    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Daily subnet registration limit reached",
+        );
+    }
+    let pow_exp = payload
+        .challenge
+        .split('.')
+        .nth(2)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| now.saturating_add(300));
+    let pow_jti = format!("pow:{}", sha256_hex(payload.challenge.as_bytes()));
+    match state
+        .db
+        .register_pow_user_atomic(&state.config, &pubkey, &pow_jti, pow_exp, now)
+    {
+        Ok(rec) => {
+            state.rate_limiter.record_registration_subnet(ip);
+            let mut resp = (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "registered": true,
+                    "profile": rec.profile,
+                    "channels": state.config.supported_channels(),
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(err) => db_err_to_response(err),
+    }
+}
+
+#[derive(Deserialize)]
 struct PowForm {
     pubkey: String,
     challenge: String,
@@ -785,10 +1010,11 @@ async fn register_pow_submit(
     if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
         return resp;
     }
+    let challenge = form.challenge.trim();
     let now = unix_now();
     if let Err(err) = verify_pow_solution(
         state.db.pepper(),
-        &form.challenge,
+        challenge,
         &pubkey,
         &form.nonce,
         now,
@@ -801,42 +1027,31 @@ async fn register_pow_submit(
         ))
         .into_response();
     }
-    let pow_exp = form
-        .challenge
-        .trim()
-        .split('.')
-        .nth(2)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_else(|| now.saturating_add(300));
-    let pow_jti = format!("pow:{}", sha256_hex(form.challenge.trim().as_bytes()));
-    match state.db.consume_action_jti(&pow_jti, pow_exp, now) {
-        Ok(true) => {}
-        _ => {
-            return Redirect::to(&format!(
-                "{}?key={}&err=PoW+challenge+already+used",
-                state.config.mode.register_path, pubkey
-            ))
-            .into_response();
-        }
-    }
-    if !state.rate_limiter.check_and_record_registration_subnet(ip) {
+    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             state.config.mode.register_path, pubkey
         ))
         .into_response();
     }
-
-    let prof = state.config.mode.default_public_profile.clone();
+    let pow_exp = challenge
+        .split('.')
+        .nth(2)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| now.saturating_add(300));
+    let pow_jti = format!("pow:{}", sha256_hex(challenge.as_bytes()));
     match state
         .db
-        .register_or_upgrade_user(&state.config, &pubkey, &prof, None, None, "pow", now)
+        .register_pow_user_atomic(&state.config, &pubkey, &pow_jti, pow_exp, now)
     {
-        Ok(_) => Redirect::to(&format!(
-            "{}?key={}&msg=Activated+via+Proof-of-Work!",
-            state.config.mode.register_path, pubkey
-        ))
-        .into_response(),
+        Ok(_) => {
+            state.rate_limiter.record_registration_subnet(ip);
+            Redirect::to(&format!(
+                "{}?key={}&msg=Activated+via+Proof-of-Work!",
+                state.config.mode.register_path, pubkey
+            ))
+            .into_response()
+        }
         Err(e) => Redirect::to(&format!(
             "{}?key={}&err={}",
             state.config.mode.register_path,
@@ -887,7 +1102,7 @@ async fn register_open_submit(
     if let Some(resp) = ensure_pubkey_unregistered_for_public_gate(&state, &pubkey) {
         return resp;
     }
-    if !state.rate_limiter.check_and_record_registration_subnet(ip) {
+    if !state.rate_limiter.is_registration_subnet_allowed(ip) {
         return Redirect::to(&format!(
             "{}?key={}&err=Daily+subnet+registration+limit+reached",
             state.config.mode.register_path, pubkey
@@ -900,11 +1115,14 @@ async fn register_open_submit(
         .db
         .register_or_upgrade_user(&state.config, &pubkey, &prof, None, None, "open", now)
     {
-        Ok(_) => Redirect::to(&format!(
-            "{}?key={}&msg=Account+activated!",
-            state.config.mode.register_path, pubkey
-        ))
-        .into_response(),
+        Ok(_) => {
+            state.rate_limiter.record_registration_subnet(ip);
+            Redirect::to(&format!(
+                "{}?key={}&msg=Account+activated!",
+                state.config.mode.register_path, pubkey
+            ))
+            .into_response()
+        }
         Err(e) => Redirect::to(&format!(
             "{}?key={}&err={}",
             state.config.mode.register_path,

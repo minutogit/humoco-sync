@@ -197,6 +197,8 @@ impl Default for ModeConfig {
 pub struct StorageConfig {
     pub max_total_storage_mb: u64,
     pub max_free_pool_mb: u64,
+    pub max_free_users: usize,
+    pub inactive_free_account_days: u32,
     pub downgrade_grace_days: u32,
 }
 
@@ -205,6 +207,8 @@ impl Default for StorageConfig {
         Self {
             max_total_storage_mb: 2048,
             max_free_pool_mb: 1024,
+            max_free_users: 10_000,
+            inactive_free_account_days: 120,
             downgrade_grace_days: 7,
         }
     }
@@ -275,7 +279,7 @@ impl Default for SecurityConfig {
         Self {
             admin_token_hash: String::new(),
             api_bearer_token_hash: String::new(),
-            pow_difficulty_bits: 20,
+            pow_difficulty_bits: 21,
             max_registrations_per_ipv4_24_per_day: 10,
             max_registrations_per_ipv6_48_per_day: 10,
             ip_requests_per_minute: 120,
@@ -392,7 +396,7 @@ pub fn default_profiles() -> BTreeMap<String, ProfileConfig> {
                     "backup".to_string(),
                     ChannelQuotaConfig {
                         max_bytes: 524_288,
-                        ttl_days: 180,
+                        ttl_days: 90,
                         max_user_count: None,
                         max_user_bytes: None,
                     },

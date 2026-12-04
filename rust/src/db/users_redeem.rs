@@ -8,7 +8,139 @@ use crate::crypto::{
     canonicalize_email, decrypt_contact_email, encrypt_contact_email, hmac_email, random_hex,
 };
 
+const ACTIVITY_BUMP_INTERVAL_SECS: u64 = 3600;
+
 impl SyncDb {
+    pub(super) fn count_free_pool_users_in_txn<R: ReadableTable<&'static str, &'static [u8]>>(
+        reg_table: &R,
+        cfg: &Config,
+    ) -> Result<usize, DbError> {
+        let mut count = 0usize;
+        for entry in reg_table.iter()? {
+            let (_, v) = entry?;
+            let rec: RegisteredUserRecord = serde_json::from_slice(v.value())?;
+            if cfg
+                .profiles
+                .get(&rec.profile)
+                .is_some_and(|p| p.is_free_pool)
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn bump_registered_activity_in_txn(
+        reg_table: &mut redb::Table<&'static str, &'static [u8]>,
+        pubkey: &str,
+        now_secs: u64,
+    ) -> Result<(), DbError> {
+        let existing = match reg_table.get(pubkey)? {
+            Some(g) => Some(serde_json::from_slice::<RegisteredUserRecord>(g.value())?),
+            None => None,
+        };
+        if let Some(mut rec) = existing {
+            let prev = rec
+                .last_activity_at
+                .max(rec.updated_at)
+                .max(rec.created_at);
+            if now_secs >= prev.saturating_add(ACTIVITY_BUMP_INTERVAL_SECS) {
+                rec.last_activity_at = now_secs;
+                reg_table.insert(pubkey, serde_json::to_vec(&rec)?.as_slice())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_pow_challenge_eligible(&self, cfg: &Config, pubkey: &str) -> Result<(), DbError> {
+        let read_txn = self.db.begin_read()?;
+        let server_meta = read_txn.open_table(SERVER_META)?;
+        let effective_cfg = Self::effective_config_in_txn(cfg, &server_meta)?;
+        let cfg = effective_cfg.as_ref();
+        let reg_table = read_txn.open_table(REGISTERED_USERS)?;
+        if let Some(g) = reg_table.get(pubkey)? {
+            let rec: RegisteredUserRecord = serde_json::from_slice(g.value())?;
+            if rec.status == AccountStatus::Suspended {
+                return Err(DbError::http(403, "Account is suspended"));
+            }
+            return Err(DbError::http(409, "Public key is already registered"));
+        }
+        if cfg.storage.max_free_users > 0
+            && cfg
+                .profiles
+                .get(&cfg.mode.default_public_profile)
+                .is_some_and(|p| p.is_free_pool)
+        {
+            let free_count = Self::count_free_pool_users_in_txn(&reg_table, cfg)?;
+            if free_count >= cfg.storage.max_free_users {
+                return Err(DbError::http(503, "free_user_limit_reached"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn register_pow_user_atomic(
+        &self,
+        cfg: &Config,
+        pubkey: &str,
+        pow_jti: &str,
+        exp_secs: u64,
+        now_secs: u64,
+    ) -> Result<RegisteredUserRecord, DbError> {
+        let profile_name = cfg.mode.default_public_profile.as_str();
+        let Some(profile_cfg) = cfg.profiles.get(profile_name) else {
+            return Err(DbError::http(
+                400,
+                format!("Unknown profile '{}'", profile_name),
+            ));
+        };
+
+        let write_txn = self.db.begin_write()?;
+        let rec = {
+            let mut reg_table = write_txn.open_table(REGISTERED_USERS)?;
+            let mut jtis = write_txn.open_table(USED_ACTION_JTIS)?;
+
+            if let Some(g) = reg_table.get(pubkey)? {
+                let existing: RegisteredUserRecord = serde_json::from_slice(g.value())?;
+                if existing.status == AccountStatus::Suspended {
+                    return Err(DbError::http(403, "Account is suspended"));
+                }
+                return Err(DbError::http(409, "Public key is already registered"));
+            }
+
+            if cfg.storage.max_free_users > 0 && profile_cfg.is_free_pool {
+                let free_count = Self::count_free_pool_users_in_txn(&reg_table, cfg)?;
+                if free_count >= cfg.storage.max_free_users {
+                    return Err(DbError::http(503, "free_user_limit_reached"));
+                }
+            }
+
+            if let Some(existing_exp) = jtis.get(pow_jti)?.map(|g| g.value()) {
+                if existing_exp >= now_secs {
+                    return Err(DbError::http(409, "PoW challenge already used"));
+                }
+            }
+            jtis.insert(pow_jti, exp_secs)?;
+
+            let rec = RegisteredUserRecord {
+                pubkey: pubkey.to_string(),
+                profile: profile_name.to_string(),
+                email_hmac: None,
+                encrypted_contact_email: None,
+                status: AccountStatus::Active,
+                valid_until: None,
+                created_at: now_secs,
+                updated_at: now_secs,
+                last_activity_at: now_secs,
+                registration_gate: "pow".to_string(),
+            };
+            reg_table.insert(pubkey, serde_json::to_vec(&rec)?.as_slice())?;
+            rec
+        };
+        write_txn.commit()?;
+        Ok(rec)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn register_or_upgrade_user(
         &self,
@@ -81,6 +213,12 @@ impl SyncDb {
                     }
                     return Err(DbError::http(409, "Public key is already registered"));
                 }
+                if cfg.storage.max_free_users > 0 && profile_cfg.is_free_pool {
+                    let free_count = Self::count_free_pool_users_in_txn(&reg_table, cfg)?;
+                    if free_count >= cfg.storage.max_free_users {
+                        return Err(DbError::http(503, "free_user_limit_reached"));
+                    }
+                }
             }
 
             let mut final_email_hmac = existing.as_ref().and_then(|r| r.email_hmac.clone());
@@ -137,6 +275,7 @@ impl SyncDb {
                 valid_until,
                 created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now_secs),
                 updated_at: now_secs,
+                last_activity_at: now_secs,
                 registration_gate: gate.to_string(),
             };
             reg_table.insert(pubkey, serde_json::to_vec(&rec)?.as_slice())?;
@@ -338,6 +477,7 @@ impl SyncDb {
                 valid_until,
                 created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now_secs),
                 updated_at: now_secs,
+                last_activity_at: now_secs,
                 registration_gate: "code".to_string(),
             };
             reg_table.insert(pubkey, serde_json::to_vec(&updated)?.as_slice())?;

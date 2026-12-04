@@ -15,6 +15,7 @@ Both `/sync.php` and `/sync` accept identical query parameters and HTTP methods.
 
 | Operation | Method & Route | Auth Scope |
 |---|---|---|
+| Browser mini-landing page | `GET /sync.php` *(only when `Accept` explicitly contains `text/html`)* | Public (IP rate-limited; `humoco://sync?url=...` uses trusted config/delegation URL only) |
 | Server discovery | `GET /sync.php?info` | Public (IP rate-limited) |
 | Slot capability & ETag check | `HEAD /sync.php` | Member pubkey header (`X-Drop-Authorized`) |
 | Upload binary slot or media | `PUT /sync.php` | Member Ed25519 signature |
@@ -178,7 +179,7 @@ The Rust server supports `admin_app` (friends managed via App `PUT ?members`) an
 
 1. **Authorization Isolation:** `PUT ?members&channel=<ch>` replaces and prunes **only** `admin_app` memberships for `<ch>`. It NEVER modifies or deletes `registered` users or their slots/media.
 2. **Privacy & Scalability of `index.json` + Prefix Cap:** Only `admin_app` public/discoverable slots (`card`, `card-delta`, `wot`, `post` — never `backup` or `media`, which always use direct $O(1)$ fetches) appear in `<read_url>/index.json`, keeping `index.json` tiny and preventing enumeration of private subaccount backup slots or public user pubkeys. Each `(pubkey, channel)` pair is capped at **16 active (non-TTL-expired) prefix slots** (overwriting existing active slots always succeeds; a 17th distinct active prefix returns `403 Forbidden`).
-3. **Storage Pool Isolation:** Profiles flagged `is_free_pool = true` share `max_free_pool_mb`. Free-tier spam can never starve `friends` (`admin_app`) or paid (`pro`) accounts.
+3. **Storage Pool & Account Hygiene:** Profiles flagged `is_free_pool = true` share `max_free_pool_mb` and `max_free_users` (default `10_000`; atomic check). Free-tier spam can never starve `friends` (`admin_app`) or paid (`pro`) accounts. Background maintenance removes truly inactive, empty, active free-pool accounts (zero slots/media, no `admin_app` membership, `valid_until == null`, and `now >= last_activity + inactive_free_account_days`, default `120` days) along with matching `EMAIL_INDEX` entries, while strictly preserving `Suspended` ban records.
 4. **Zero-PII Email Verification:** For `free` accounts with `store_contact_email = false`, email addresses are NEVER persisted in plaintext — only `HMAC-SHA256(canonical_email, server_pepper)` is stored to enforce one free account per email and enable verified web self-deletion.
 5. **Authenticated Self-Deletion:** Unauthenticated web deletion by pubkey `R` alone is forbidden (since contacts know `slot_id = R`). Accounts may only be deleted via Ed25519-signed `DELETE /sync.php?account`, email-confirmed `/register/delete-confirm`, or Admin authorization.
 
@@ -188,6 +189,7 @@ The Rust server supports `admin_app` (friends managed via App `PUT ?members`) an
 
 When enabled via configuration (`mode.enable_public_registration` / `mode.enable_builtin_ui`):
 
+- `POST /register/pow/challenge` / `POST /register/pow/submit` *(mounted whenever `mode.enable_public_registration = true`, independent of `enable_builtin_ui`)* — App-direct JSON PoW registration API. Challenge returns `{ challenge, difficulty_bits, expires_at }`; submit verifies Ed25519 signature over `"HUMOCO-SYNC-POW-REG-V1\n<drop_pub>\n<pubkey>\n<challenge>\n<nonce>"`, PoW bits, `/24` & `/48` daily subnet caps, and atomically enforces `max_free_users` + single-use JTI + account creation in one DB transaction.
 - `GET /register?key=<R>` — Self-service onboarding, status check, code redemption, and verified deletion UI.
 - `POST /register/email` / `GET /register/confirm?token=...` — Double-Opt-In Zero-PII activation.
 - `POST /register/redeem` — Redeem invite or paid upgrade code (`INVITE-*` / `PRO-*`).
@@ -195,6 +197,7 @@ When enabled via configuration (`mode.enable_public_registration` / `mode.enable
 - `POST /register/delete-request` / `GET /register/delete-confirm?token=...` — Email-verified self-deletion.
 - `GET /admin` — Built-in web admin dashboard (Argon2id token auth, `HttpOnly; SameSite=Strict` session + CSRF protection).
 - `/api/v1/admin/*` — Bearer-authenticated JSON API for billing/voucher automation (`GET /stats`, `GET /users/:pubkey`, `POST /users/:pubkey/profile`, `DELETE /users/:pubkey`, `POST /codes`).
+- When `mode.enable_public_registration = true`, `GET /sync.php?info` additively includes `"registration": { "gates": [...], "pow_difficulty_bits": <u8> }`.
 
 ---
 

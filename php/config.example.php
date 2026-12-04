@@ -2,6 +2,7 @@
 return [
     'admin_pubkey'         => '0000000000000000000000000000000000000000000000000000000000000000', // 64-hex Ed25519 VerifyingKey (D_ed)
     'data_dir'             => 'd-0000000000000000', // deterministic directory name, part of read_url
+    'public_base_url'      => null,                 // optional canonical https:// sync URL for browser landing deep-link (never inferred from HTTP_HOST)
     'register_url'         => null,                 // optional registration URL for public sync services
     'max_members'          => 300,                  // max pubkeys per channel list
     'max_total_storage_mb' => 2048,                 // total quota across all channels (soft warning at 80%, hard 507 at 100%)

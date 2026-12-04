@@ -38,6 +38,10 @@ register_path = "/register"
 max_total_storage_mb = 4096
 # Isolated pool cap for profiles with is_free_pool = true (prevents free spam from starving friends/pro)
 max_free_pool_mb = 1024
+# Maximum registered accounts on is_free_pool profiles (0 = unlimited)
+max_free_users = 10000
+# Delete empty active free-pool accounts after N days of complete inactivity (0 = disabled)
+inactive_free_account_days = 120
 # Grace window before overdue paid accounts automatically downgrade to default_public_profile
 downgrade_grace_days = 7
 
@@ -53,7 +57,7 @@ ttl_days = 90
 admin_token_hash = ""
 # Optional separate Bearer token hash for billing/voucher webhooks (/api/v1/admin/*)
 api_bearer_token_hash = ""
-pow_difficulty_bits = 20
+pow_difficulty_bits = 21
 max_registrations_per_ipv4_24_per_day = 10
 max_registrations_per_ipv6_48_per_day = 10
 ip_requests_per_minute = 120
@@ -92,7 +96,7 @@ ttl_days = 90
 
 [profiles.free.channels.backup]
 max_bytes = 524288
-ttl_days = 180
+ttl_days = 90
 
 [profiles.free.channels.post]
 max_bytes = 262144

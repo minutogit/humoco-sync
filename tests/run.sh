@@ -263,6 +263,31 @@ run_blackbox_protocol_suite() {
   method_code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$endpoint")"
   assert_eq "$method_code" "405" "Unsupported POST returns 405 Method Not Allowed"
 
+  local get_json_code get_wildcard_code html_code html_body
+  get_json_code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/json' "$endpoint")"
+  assert_eq "$get_json_code" "405" "GET /sync.php with Accept: application/json returns 405"
+  get_wildcard_code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: */*' "$endpoint")"
+  assert_eq "$get_wildcard_code" "405" "GET /sync.php with Accept: */* returns 405"
+
+  html_code="$(curl -s -o "$TMP_ROOT/landing.html" -w '%{http_code}' -H 'Accept: text/html' -H 'Host: evil.attacker.invalid' "$endpoint")"
+  assert_eq "$html_code" "200" "GET /sync.php with Accept: text/html returns 200 browser mini-landing page"
+  html_body="$(cat "$TMP_ROOT/landing.html")"
+  assert_contains "$html_body" "HuMoCo Sync Service" "Browser mini-landing page renders title"
+  if [[ "$html_body" == *"evil.attacker.invalid"* ]]; then
+    fail "Browser mini-landing page must NEVER reflect untrusted Host header"
+  else
+    ok "Browser mini-landing page ignores untrusted Host header"
+  fi
+  if [[ "$label" == "rust" ]]; then
+    assert_contains "$html_body" "humoco://sync?url=" "Rust landing page includes trusted canonical humoco://sync link"
+  else
+    if [[ "$html_body" == *"humoco://sync?url="* ]]; then
+      fail "PHP without public_base_url or signed delegation must omit humoco:// deep-link"
+    else
+      ok "PHP without trusted public_base_url omits humoco:// deep-link safely"
+    fi
+  fi
+
   echo "=== Group 2 ($label): PUT ?members & HEAD Capabilities ==="
   local ts nonce sig
   local unauth_headers
@@ -1068,6 +1093,16 @@ run_blackbox_protocol_suite() {
   info_after_del="$(curl -sf "${endpoint}?info")"
   assert_contains "$info_after_del" "\"write_url\":\"${endpoint}\"" "GET ?info includes persisted delegation.write_url"
   assert_contains "$info_after_del" "\"read_url\":\"${data_url}\"" "GET ?info includes persisted delegation.read_url"
+
+  local html_after_del
+  html_after_del="$(curl -sf -H 'Accept: text/html' -H 'Host: evil.attacker.invalid' "$endpoint")"
+  assert_contains "$html_after_del" "humoco://sync?url=" "Browser landing page emits humoco://sync link once signed delegation exists"
+  assert_contains "$html_after_del" "${base_url}" "Browser landing page uses signed canonical base URL"
+  if [[ "$html_after_del" == *"evil.attacker.invalid"* ]]; then
+    fail "Browser landing page reflected untrusted Host header after delegation"
+  else
+    ok "Browser landing page remains immune to Host header injection after delegation"
+  fi
 
   # Zero-write WAF probe (valid sig, invalid zero-nonce 400, GET 405)
   local probe_nonce probe_resp
