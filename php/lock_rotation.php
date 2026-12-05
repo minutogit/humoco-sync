@@ -177,14 +177,16 @@ function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool 
         if (!isset($signedG[$gi]) && !lock_check_role_nomination(['cosigner' => $gi], $prev, $prop)) return false;
     }
     if ($init['kind'] !== 'creator' && !lock_check_role_nomination('creator', $prev, $prop)) return false;
+    if ((int)($prev['threshold'] ?? 0) >= 2 && (int)($prop['new_threshold'] ?? 0) < 2) {
+        return false;
+    }
+    if ($gCnt > 0 && (int)$prop['new_threshold'] < (int)$prev['threshold'] && ($init['kind'] !== 'creator' || count($signedG) < $gCnt)) {
+        return false;
+    }
     if (count($signedG) < $gCnt && $gCnt > 0) {
-        if ((int)$prop['new_threshold'] < (int)$prev['threshold']) return false;
         $pCnt = count(array_filter($prev['servers'], static fn($s) => $s['nominated_by'] === 'creator'));
         $nCnt = count(array_filter($newSrvs, static fn($s) => $s['nominated_by'] === 'creator'));
         if ($nCnt > $pCnt) return false;
-    }
-    if ($gCnt === 0 && (int)($prev['threshold'] ?? 0) >= 2 && (int)($prop['new_threshold'] ?? 0) < 2) {
-        return false;
     }
     return true;
 }
@@ -716,13 +718,40 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     }
 
     usort($postQc, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
+
+    // Stage 2b (#7a/#7c): collect QC-backed (parent_eh, output_branch) -> min(slot) across ALL sorted postQc entries
+    $qcBranchSlot = [];
+    if ($activeComm !== null) {
+        foreach ($postQc as $e) {
+            if ($e['depth'] === 0) continue;
+            $slotHex = bin2hex($e['slot']); $clHex = bin2hex($e['childLock']);
+            $hasQc = false;
+            foreach ($qcs as $qc) {
+                if (!is_array($qc)) lock_fail(400, 'Invalid QuorumCertificate');
+                if (($qc['slot'] ?? '') === $slotHex && ($qc['child_lock'] ?? '') === $clHex
+                    && lock_qc_matches_entry($qc, $e, $activeComm, $a32, $q, $activeRev)) {
+                    $hasQc = true; break;
+                }
+            }
+            if ($hasQc) {
+                foreach ($matchedParents[$e['entryHash']] ?? [] as $candPar) {
+                    $qcK = $candPar . ':' . $e['ob'];
+                    if (!isset($qcBranchSlot[$qcK])) $qcBranchSlot[$qcK] = $e['slot'];
+                }
+            }
+        }
+    }
+
     $liveHashes = []; $liveParents = []; $liveBySlot = [];
     foreach ($postQc as $e) {
         $eh = $e['entryHash'];
         if ($e['depth'] > 0) {
             $livePar = null;
             foreach ($matchedParents[$eh] ?? [] as $candPar) {
-                if (isset($liveHashes[$candPar])) { $livePar = $candPar; break; }
+                if (!isset($liveHashes[$candPar])) continue;
+                $qcK = $candPar . ':' . $e['ob'];
+                if (isset($qcBranchSlot[$qcK]) && $qcBranchSlot[$qcK] !== $e['slot']) continue;
+                $livePar = $candPar; break;
             }
             if ($livePar === null) continue;
             $liveParents[$eh] = $livePar;
@@ -740,8 +769,9 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             $pEh = $liveParents[$e['entryHash']] ?? null;
             if ($pEh === null) lock_fail(400, 'Imported entry parent mismatch');
             $k = bin2hex($pEh) . ':' . $e['ob']; $sH = bin2hex($e['slot']);
-            if (isset($outClaims[$k]) && $outClaims[$k] !== $sH) lock_fail(400, 'Ambiguous child slot claim');
-            $outClaims[$k] = $sH;
+            // Lossless union (#7a): without QC neither slot was settled; track min(slot) canonically
+            // while keeping all surviving non-QC slots in $slotsResolved.
+            if (!isset($outClaims[$k])) $outClaims[$k] = $sH;
         }
         $slotsResolved[$slot32] = (count($list) === 1) ? ['single', $list[0]] : ['conflict', $list];
     }

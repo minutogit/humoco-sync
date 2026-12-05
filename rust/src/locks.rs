@@ -1434,41 +1434,48 @@ impl SyncDb {
             };
 
             // Check max-1-child-slot per (parent_entry_hash, output_branch) for depth >= 1
+            // (Skip rejection if this entry's slot already exists on this server — e.g. via
+            // idempotent retry or FirstWrite/ConflictSeen on a preserved pre-rotation slot.)
+            let e_key = bucket_slot_key(bucket_hex, &slot_hex);
+            let slot_already_exists = entries_tbl.get(e_key.as_str())?.is_some()
+                || conflicts_tbl.get(e_key.as_str())?.is_some()
+                || batch_accepted.contains_key(&entry.slot);
             let parent_slot_hex = hex::encode(entry.parent_slot);
-            if let Some(parent_entry_hash) = matched_parent_hash {
-                if let Some(existing_slot) =
-                    batch_claims.get(&(parent_entry_hash, entry.output_branch))
-                {
-                    if *existing_slot != entry.slot {
-                        return Ok(LockBatchTxOutcome::OutputBranchClaimed {
-                            parent_slot: parent_slot_hex,
-                            output_branch: entry.output_branch,
-                        });
-                    }
-                } else {
-                    let claim_k = output_claim_key(
-                        bucket_hex,
-                        &hex::encode(parent_entry_hash),
-                        entry.output_branch,
-                    );
-                    if let Some(g) = claims_tbl.get(claim_k.as_str())? {
-                        if g.value().len() != 32 {
-                            return Err(DbError::Backend(
-                                "Corrupted output claim length".to_string(),
-                            ));
-                        }
-                        if g.value() != entry.slot {
+            if !slot_already_exists {
+                if let Some(parent_entry_hash) = matched_parent_hash {
+                    if let Some(existing_slot) =
+                        batch_claims.get(&(parent_entry_hash, entry.output_branch))
+                    {
+                        if *existing_slot != entry.slot {
                             return Ok(LockBatchTxOutcome::OutputBranchClaimed {
                                 parent_slot: parent_slot_hex,
                                 output_branch: entry.output_branch,
                             });
+                        }
+                    } else {
+                        let claim_k = output_claim_key(
+                            bucket_hex,
+                            &hex::encode(parent_entry_hash),
+                            entry.output_branch,
+                        );
+                        if let Some(g) = claims_tbl.get(claim_k.as_str())? {
+                            if g.value().len() != 32 {
+                                return Err(DbError::Backend(
+                                    "Corrupted output claim length".to_string(),
+                                ));
+                            }
+                            if g.value() != entry.slot {
+                                return Ok(LockBatchTxOutcome::OutputBranchClaimed {
+                                    parent_slot: parent_slot_hex,
+                                    output_branch: entry.output_branch,
+                                });
+                            }
                         }
                     }
                 }
             }
 
             // Write-Once check on entry.slot (check LOCK_CONFLICTS first!)
-            let e_key = bucket_slot_key(bucket_hex, &slot_hex);
             let incoming_wire = entry.to_wire_bytes().map_err(|e| DbError::http(400, e))?;
             let incoming_entry_hash = entry.entry_hash().map_err(|e| DbError::http(400, e))?;
 

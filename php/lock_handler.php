@@ -806,7 +806,8 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if ($matchedParent === null) return ['code' => 422, 'body' => ['error' => 'Causal validation failed against parent']];
                 $matchedParentHashHex = bin2hex($matchedParent['entryHash']);
                 $claimK = "{$matchedParentHashHex}:{$e['ob']}"; $claimed = $batchClaims[$claimK] ?? ($b['output_claims'][$claimK] ?? null);
-                if ($claimed !== null && $claimed !== $slotHex) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                $slotExists = isset($b['slots'][$slotHex]) || isset($b['conflicts'][$slotHex]) || isset($batchAcc[$slotHex]);
+                if (!$slotExists && $claimed !== null && $claimed !== $slotHex) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
             }
             if (isset($b['conflicts'][$slotHex])) {
                 $comp = null; $parsedGroup = []; $alreadyPresent = false;

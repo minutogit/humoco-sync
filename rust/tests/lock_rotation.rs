@@ -6189,3 +6189,367 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
         .unwrap();
     assert_eq!(p4c, 200, "#13a: Finalize onto Rev-2 HolderStandby must preserve genesis creator activity for 30d cosigner timer");
 }
+
+async fn seed_and_import_non_qc_branch(
+    now: u64,
+    quarter: u16,
+    creator_mig_sk: &SigningKey,
+    rev1: &humoco_proto::AnchorManifest,
+    root: &humoco_proto::LockEntry,
+    pairs: [(
+        &TestServer,
+        &SigningKey,
+        &humoco_proto::ServerEntry,
+        &humoco_proto::LockEntry,
+    ); 2],
+    target: (&TestServer, &humoco_proto::ServerEntry),
+) {
+    let aid = rev1.rev1_anchor_id().unwrap();
+    for (srv, ask, se, child) in pairs {
+        let (_, tkt) = fetch_ticket_signed(srv, ask, aid, quarter).await;
+        let ticket: humoco_proto::GenesisTicket =
+            serde_json::from_value(tkt["ticket"].clone()).unwrap();
+        let bkt = humoco_proto::derive_bucket(&aid, &se.lock_pub);
+        let req = humoco_sync_server::locks::LockBatchRequest {
+            anchor_id: aid,
+            bucket: bkt,
+            recipient_nonce: [0x11; 32],
+            entries: vec![root.to_wire_hex().unwrap(), child.to_wire_hex().unwrap()],
+            manifest: Some(rev1.clone()),
+            genesis_ticket: Some(ticket),
+            known_head_receipt: None,
+            quorum_certificates: Vec::new(),
+        };
+        assert_eq!(
+            srv.state
+                .db
+                .process_lock_batch(&srv.state.config, req, now)
+                .unwrap()
+                .0,
+            200
+        );
+    }
+    let mut prop = humoco_proto::MigrationProposal {
+        anchor_id: aid,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 2,
+        new_servers: vec![pairs[0].2.clone(), pairs[1].2.clone(), target.1.clone()],
+        new_successors: Vec::new(),
+        retain_until_quarter: quarter,
+        proposed_at: now - 10,
+        initiator: humoco_proto::ProposalInitiator::Creator,
+        proposer_sig: None,
+        cosigner_cosigs: Vec::new(),
+    };
+    prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+    let mut snaps = Vec::new();
+    for (srv, _, _, _) in pairs {
+        let req = humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+            proposal: prop.clone(),
+            current_manifest: Some(rev1.clone()),
+        };
+        let (pc, pv) = srv
+            .state
+            .db
+            .process_lock_freeze(&srv.state.config, req, now)
+            .unwrap();
+        assert_eq!(pc, 200);
+        snaps.push(
+            serde_json::from_value::<humoco_proto::SnapshotExport>(pv["snapshot_export"].clone())
+                .unwrap(),
+        );
+    }
+    let imp_req = humoco_sync_server::lock_rotation::LockImportRequest {
+        anchor_id: aid,
+        active_manifest: rev1.clone(),
+        proposal: prop,
+        snapshots: snaps,
+        quorum_certificates: Vec::new(),
+    };
+    let (ic, iv) = target
+        .0
+        .state
+        .db
+        .process_lock_import(&target.0.state.config, imp_req, now)
+        .unwrap();
+    assert_eq!(ic, 200, "non-QC competing child slots must import cleanly");
+    assert_eq!(iv["imported_slots"], 3);
+}
+
+#[tokio::test]
+async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_and_conflict_on_both(
+) {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (_a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[171u8; 32]);
+    let owner_sk = SigningKey::from_bytes(&[172u8; 32]);
+    let (ra_sk, rb_sk, rc_sk) = (
+        SigningKey::from_bytes(&[173u8; 32]),
+        SigningKey::from_bytes(&[174u8; 32]),
+        SigningKey::from_bytes(&[175u8; 32]),
+    );
+    let quarter = humoco_proto::encode_quarter(2035, 4).unwrap();
+    let now = unix_now();
+    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
+    let e_s3 = server_entry_for_test(&s3, &_a3_sk, humoco_proto::NominatedBy::Creator);
+    let rev1 = build_multi_server_manifest(
+        vec![e_s1.clone(), e_s2.clone()],
+        vec![e_s3.clone()],
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        now.saturating_sub(60).saturating_mul(1_000),
+        quarter,
+    );
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let hpk = |sk: &SigningKey| humoco_proto::hash_pubkey_sha3(&sk.verifying_key().to_bytes());
+    let (ds_a, ds_b) = ([0x21; 32], [0x31; 32]);
+    let (ds_min, ds_max) =
+        if humoco_proto::derive_slot(&aid, &ds_a) < humoco_proto::derive_slot(&aid, &ds_b) {
+            (ds_a, ds_b)
+        } else {
+            (ds_b, ds_a)
+        };
+    let (root_ds, ds_z) = ([0x11; 32], [0x41; 32]);
+    let root_slot = humoco_proto::derive_slot(&aid, &root_ds);
+    let mk = |ds, ps, d, cl, sk, rcv, mig| {
+        sign_lock_entry_helper(aid, ds, ps, 0, d, cl, sk, rcv, None, mig, 0)
+    };
+    let root = mk(
+        root_ds,
+        [0; 32],
+        0,
+        [0x01; 32],
+        &creator_mig_sk,
+        hpk(&owner_sk),
+        Some(&creator_mig_sk),
+    );
+    let child_min = mk(
+        ds_min,
+        root_slot,
+        1,
+        [0x11; 32],
+        &owner_sk,
+        hpk(&ra_sk),
+        None,
+    );
+    let child_max = mk(
+        ds_max,
+        root_slot,
+        1,
+        [0x22; 32],
+        &owner_sk,
+        hpk(&rb_sk),
+        None,
+    );
+    let child_max_conf = mk(
+        ds_max,
+        root_slot,
+        1,
+        [0x28; 32],
+        &owner_sk,
+        hpk(&rc_sk),
+        None,
+    );
+    let child_max_conf2 = mk(
+        ds_max,
+        root_slot,
+        1,
+        [0x29; 32],
+        &owner_sk,
+        hpk(&rc_sk),
+        None,
+    );
+    let child_z = mk(ds_z, root_slot, 1, [0x33; 32], &owner_sk, hpk(&rc_sk), None);
+
+    seed_and_import_non_qc_branch(
+        now,
+        quarter,
+        &creator_mig_sk,
+        &rev1,
+        &root,
+        [
+            (&s1, &a1_sk, &e_s1, &child_min),
+            (&s2, &a2_sk, &e_s2, &child_max),
+        ],
+        (&s3, &e_s3),
+    )
+    .await;
+
+    let bkt3 = humoco_proto::derive_bucket(&aid, &e_s3.lock_pub);
+    let post_to_s3 = |entry: &humoco_proto::LockEntry| {
+        let req = humoco_sync_server::locks::LockBatchRequest {
+            anchor_id: aid,
+            bucket: bkt3,
+            recipient_nonce: [0x22; 32],
+            entries: vec![entry.to_wire_hex().unwrap()],
+            manifest: None,
+            genesis_ticket: None,
+            known_head_receipt: None,
+            quorum_certificates: Vec::new(),
+        };
+        s3.state
+            .db
+            .process_lock_batch(&s3.state.config, req, now + 5)
+            .unwrap()
+    };
+    let (rx_code, rx_val) = post_to_s3(&child_max);
+    assert_eq!(
+        rx_code, 200,
+        "idempotent retry on non-min slot_max must return FirstWrite, not 409"
+    );
+    assert_eq!(rx_val["status"], "ok");
+
+    let (ry_code, ry_val) = post_to_s3(&child_max_conf);
+    assert_eq!(
+        ry_code, 200,
+        "conflicting spend on non-min slot_max must return ConflictSeen, not 409"
+    );
+    assert_eq!(ry_val["status"], "conflict");
+    assert_eq!(
+        ry_val["conflict"]["receipt"]["child_lock"],
+        hex::encode(child_max.child_lock)
+    );
+
+    let (ry2_code, ry2_val) = post_to_s3(&child_max_conf2);
+    assert_eq!(
+        ry2_code, 200,
+        "2nd conflict hitting LOCK_CONFLICTS on non-min slot_max must return ConflictSeen"
+    );
+    assert_eq!(ry2_val["status"], "conflict");
+
+    let (rz_code, rz_val) = post_to_s3(&child_z);
+    assert_eq!(
+        rz_code, 409,
+        "brand-new 3rd child slot_z on claimed output must still return 409"
+    );
+    assert_eq!(rz_val["error"], "output_branch_already_claimed");
+}
+
+#[tokio::test]
+async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_drop() {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[181u8; 32]);
+    let cosigner_sk = SigningKey::from_bytes(&[182u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2035, 4).unwrap();
+    let now = unix_now();
+    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let issued_old_ms = now.saturating_sub(31 * 86_400).saturating_mul(1_000);
+
+    let m2 = build_multi_server_manifest(
+        vec![e_s1.clone(), e_s2.clone()],
+        Vec::new(),
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        vec![cosigner_sk.verifying_key().to_bytes()],
+        issued_old_ms,
+        quarter,
+    );
+    let aid2 = m2.rev1_anchor_id().unwrap();
+    let prop_collapse = build_signed_proposal(
+        aid2,
+        1,
+        1,
+        vec![e_s1.clone()],
+        Vec::new(),
+        quarter,
+        now - 10,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner_sk, 0)],
+    );
+    let err_col = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop_collapse,
+                current_manifest: Some(m2),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_col,
+        humoco_sync_server::db::DbError::Http { status: 400, .. }
+    ));
+
+    let m3 = build_multi_server_manifest(
+        vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
+        Vec::new(),
+        3,
+        creator_mig_sk.verifying_key().to_bytes(),
+        vec![cosigner_sk.verifying_key().to_bytes()],
+        issued_old_ms,
+        quarter,
+    );
+    let aid3 = m3.rev1_anchor_id().unwrap();
+    let mut prop_cos_drop = humoco_proto::MigrationProposal {
+        anchor_id: aid3,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 2,
+        new_servers: vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
+        new_successors: Vec::new(),
+        retain_until_quarter: quarter,
+        proposed_at: now - 10,
+        initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
+        proposer_sig: None,
+        cosigner_cosigs: Vec::new(),
+    };
+    prop_cos_drop.proposer_sig = Some(
+        cosigner_sk
+            .sign(&prop_cos_drop.core_digest().unwrap())
+            .to_bytes(),
+    );
+    let err_cos_drop = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop_cos_drop,
+                current_manifest: Some(m3.clone()),
+            },
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_cos_drop,
+        humoco_sync_server::db::DbError::Http { status: 400, .. }
+    ));
+
+    let prop_unan_drop = build_signed_proposal(
+        aid3,
+        1,
+        2,
+        vec![e_s1, e_s2, e_s3],
+        Vec::new(),
+        quarter,
+        now - 5,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&cosigner_sk, 0)],
+    );
+    let (ok_c, _) = s2
+        .state
+        .db
+        .process_lock_freeze(
+            &s2.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop_unan_drop,
+                current_manifest: Some(m3),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(ok_c, 200);
+}
