@@ -6196,25 +6196,32 @@ async fn seed_and_import_non_qc_branch(
     creator_mig_sk: &SigningKey,
     rev1: &humoco_proto::AnchorManifest,
     root: &humoco_proto::LockEntry,
-    pairs: [(
+    pairs: &[(
         &TestServer,
         &SigningKey,
         &humoco_proto::ServerEntry,
-        &humoco_proto::LockEntry,
-    ); 2],
+        Vec<&humoco_proto::LockEntry>,
+    )],
     target: (&TestServer, &humoco_proto::ServerEntry),
-) {
+) -> usize {
     let aid = rev1.rev1_anchor_id().unwrap();
-    for (srv, ask, se, child) in pairs {
+    let mut new_servers: Vec<humoco_proto::ServerEntry> =
+        pairs.iter().map(|p| p.2.clone()).collect();
+    new_servers.push(target.1.clone());
+    for (srv, ask, se, children) in pairs {
         let (_, tkt) = fetch_ticket_signed(srv, ask, aid, quarter).await;
         let ticket: humoco_proto::GenesisTicket =
             serde_json::from_value(tkt["ticket"].clone()).unwrap();
         let bkt = humoco_proto::derive_bucket(&aid, &se.lock_pub);
+        let mut entries = vec![root.to_wire_hex().unwrap()];
+        for c in children {
+            entries.push(c.to_wire_hex().unwrap());
+        }
         let req = humoco_sync_server::locks::LockBatchRequest {
             anchor_id: aid,
             bucket: bkt,
             recipient_nonce: [0x11; 32],
-            entries: vec![root.to_wire_hex().unwrap(), child.to_wire_hex().unwrap()],
+            entries,
             manifest: Some(rev1.clone()),
             genesis_ticket: Some(ticket),
             known_head_receipt: None,
@@ -6229,12 +6236,13 @@ async fn seed_and_import_non_qc_branch(
             200
         );
     }
+    let new_threshold = ((new_servers.len() as u8) / 2) + 1;
     let mut prop = humoco_proto::MigrationProposal {
         anchor_id: aid,
         from_rev: 1,
         to_rev: 2,
-        new_threshold: 2,
-        new_servers: vec![pairs[0].2.clone(), pairs[1].2.clone(), target.1.clone()],
+        new_threshold,
+        new_servers,
         new_successors: Vec::new(),
         retain_until_quarter: quarter,
         proposed_at: now - 10,
@@ -6274,7 +6282,7 @@ async fn seed_and_import_non_qc_branch(
         .process_lock_import(&target.0.state.config, imp_req, now)
         .unwrap();
     assert_eq!(ic, 200, "non-QC competing child slots must import cleanly");
-    assert_eq!(iv["imported_slots"], 3);
+    iv["imported_slots"].as_u64().unwrap() as usize
 }
 
 #[tokio::test]
@@ -6283,8 +6291,10 @@ async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_
     let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
     let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
     let (_a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
     let creator_mig_sk = SigningKey::from_bytes(&[171u8; 32]);
     let owner_sk = SigningKey::from_bytes(&[172u8; 32]);
+    let p2_sk = SigningKey::from_bytes(&[176u8; 32]);
     let (ra_sk, rb_sk, rc_sk) = (
         SigningKey::from_bytes(&[173u8; 32]),
         SigningKey::from_bytes(&[174u8; 32]),
@@ -6295,8 +6305,9 @@ async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
     let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
     let e_s3 = server_entry_for_test(&s3, &_a3_sk, humoco_proto::NominatedBy::Creator);
+    let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
     let rev1 = build_multi_server_manifest(
-        vec![e_s1.clone(), e_s2.clone()],
+        vec![e_s1.clone(), e_s2.clone(), e_s4.clone()],
         vec![e_s3.clone()],
         2,
         creator_mig_sk.verifying_key().to_bytes(),
@@ -6306,78 +6317,62 @@ async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_
     );
     let aid = rev1.rev1_anchor_id().unwrap();
     let hpk = |sk: &SigningKey| humoco_proto::hash_pubkey_sha3(&sk.verifying_key().to_bytes());
-    let (ds_a, ds_b) = ([0x21; 32], [0x31; 32]);
-    let (ds_min, ds_max) =
-        if humoco_proto::derive_slot(&aid, &ds_a) < humoco_proto::derive_slot(&aid, &ds_b) {
-            (ds_a, ds_b)
+    let order_ds = |a: [u8; 32], b: [u8; 32]| {
+        if humoco_proto::derive_slot(&aid, &a) < humoco_proto::derive_slot(&aid, &b) {
+            (a, b)
         } else {
-            (ds_b, ds_a)
-        };
+            (b, a)
+        }
+    };
+    let (ds_min, ds_max) = order_ds([0x21; 32], [0x31; 32]);
+    let (ds1_min, ds1_max) = order_ds([0x22; 32], [0x32; 32]);
     let (root_ds, ds_z) = ([0x11; 32], [0x41; 32]);
     let root_slot = humoco_proto::derive_slot(&aid, &root_ds);
-    let mk = |ds, ps, d, cl, sk, rcv, mig| {
-        sign_lock_entry_helper(aid, ds, ps, 0, d, cl, sk, rcv, None, mig, 0)
-    };
-    let root = mk(
+    let root = sign_lock_entry_helper(
+        aid,
         root_ds,
         [0; 32],
+        0,
         0,
         [0x01; 32],
         &creator_mig_sk,
         hpk(&owner_sk),
+        Some(hpk(&p2_sk)),
         Some(&creator_mig_sk),
+        0,
     );
-    let child_min = mk(
-        ds_min,
-        root_slot,
-        1,
-        [0x11; 32],
-        &owner_sk,
-        hpk(&ra_sk),
-        None,
-    );
-    let child_max = mk(
-        ds_max,
-        root_slot,
-        1,
-        [0x22; 32],
-        &owner_sk,
-        hpk(&rb_sk),
-        None,
-    );
-    let child_max_conf = mk(
-        ds_max,
-        root_slot,
-        1,
-        [0x28; 32],
-        &owner_sk,
-        hpk(&rc_sk),
-        None,
-    );
-    let child_max_conf2 = mk(
-        ds_max,
-        root_slot,
-        1,
-        [0x29; 32],
-        &owner_sk,
-        hpk(&rc_sk),
-        None,
-    );
-    let child_z = mk(ds_z, root_slot, 1, [0x33; 32], &owner_sk, hpk(&rc_sk), None);
+    let mk_child = |ds, ob, cl, sk, rcv| {
+        sign_lock_entry_helper(aid, ds, root_slot, ob, 1, cl, sk, rcv, None, None, 0)
+    };
+    // ob=0: s1 holds min, s2 & s4 hold conflicting max -> import puts max directly in LOCK_CONFLICTS.
+    let child_min = mk_child(ds_min, 0, [0x11; 32], &owner_sk, hpk(&ra_sk));
+    let child_max = mk_child(ds_max, 0, [0x22; 32], &owner_sk, hpk(&rb_sk));
+    let child_max_conf = mk_child(ds_max, 0, [0x28; 32], &owner_sk, hpk(&rc_sk));
+    let child_max_conf2 = mk_child(ds_max, 0, [0x29; 32], &owner_sk, hpk(&rc_sk));
+    let child_z = mk_child(ds_z, 0, [0x33; 32], &owner_sk, hpk(&rc_sk));
+    // ob=1: s1 holds min1, s2 holds max1 (single entry) -> import puts max1 in LOCK_ENTRIES.
+    let child_min1 = mk_child(ds1_min, 1, [0x41; 32], &p2_sk, hpk(&ra_sk));
+    let child_max1 = mk_child(ds1_max, 1, [0x42; 32], &p2_sk, hpk(&rb_sk));
+    let child_max1_conf = mk_child(ds1_max, 1, [0x48; 32], &p2_sk, hpk(&rc_sk));
 
-    seed_and_import_non_qc_branch(
+    let imported = seed_and_import_non_qc_branch(
         now,
         quarter,
         &creator_mig_sk,
         &rev1,
         &root,
-        [
-            (&s1, &a1_sk, &e_s1, &child_min),
-            (&s2, &a2_sk, &e_s2, &child_max),
+        &[
+            (&s1, &a1_sk, &e_s1, vec![&child_min, &child_min1]),
+            (&s2, &a2_sk, &e_s2, vec![&child_max, &child_max1]),
+            (&s4, &a4_sk, &e_s4, vec![&child_max_conf]),
         ],
         (&s3, &e_s3),
     )
     .await;
+    assert_eq!(
+        imported, 5,
+        "root + min0 + max0(conflict) + min1 + max1 must all import"
+    );
 
     let bkt3 = humoco_proto::derive_bucket(&aid, &e_s3.lock_pub);
     let post_to_s3 = |entry: &humoco_proto::LockEntry| {
@@ -6396,30 +6391,36 @@ async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_
             .process_lock_batch(&s3.state.config, req, now + 5)
             .unwrap()
     };
-    let (rx_code, rx_val) = post_to_s3(&child_max);
+    let (rx_code, rx_val) = post_to_s3(&child_max1);
     assert_eq!(
         rx_code, 200,
-        "idempotent retry on non-min slot_max must return FirstWrite, not 409"
+        "idempotent retry on non-min slot_max1 in LOCK_ENTRIES must return FirstWrite, not 409"
     );
     assert_eq!(rx_val["status"], "ok");
 
-    let (ry_code, ry_val) = post_to_s3(&child_max_conf);
+    let (ry1_code, ry1_val) = post_to_s3(&child_max1_conf);
     assert_eq!(
-        ry_code, 200,
-        "conflicting spend on non-min slot_max must return ConflictSeen, not 409"
+        ry1_code, 200,
+        "conflicting spend on non-min slot_max1 in LOCK_ENTRIES must return ConflictSeen"
     );
-    assert_eq!(ry_val["status"], "conflict");
-    assert_eq!(
-        ry_val["conflict"]["receipt"]["child_lock"],
-        hex::encode(child_max.child_lock)
-    );
+    assert_eq!(ry1_val["status"], "conflict");
 
     let (ry2_code, ry2_val) = post_to_s3(&child_max_conf2);
     assert_eq!(
         ry2_code, 200,
-        "2nd conflict hitting LOCK_CONFLICTS on non-min slot_max must return ConflictSeen"
+        "conflict hitting LOCK_CONFLICTS directly on non-min slot_max must return ConflictSeen, not 409"
     );
     assert_eq!(ry2_val["status"], "conflict");
+    let expected_group0 = if child_max.entry_hash().unwrap() <= child_max_conf.entry_hash().unwrap()
+    {
+        &child_max
+    } else {
+        &child_max_conf
+    };
+    assert_eq!(
+        ry2_val["conflict"]["receipt"]["child_lock"],
+        hex::encode(expected_group0.child_lock)
+    );
 
     let (rz_code, rz_val) = post_to_s3(&child_z);
     assert_eq!(
@@ -6472,15 +6473,73 @@ async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_dr
             &s1.state.config,
             humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
                 proposal: prop_collapse,
-                current_manifest: Some(m2),
+                current_manifest: Some(m2.clone()),
             },
             now,
         )
         .unwrap_err();
-    assert!(matches!(
-        err_col,
-        humoco_sync_server::db::DbError::Http { status: 400, .. }
-    ));
+    match err_col {
+        humoco_sync_server::db::DbError::Http {
+            status: 400,
+            message,
+        } => {
+            assert!(
+                message.contains("cannot shrink multi-server committee below threshold 2"),
+                "unexpected #8a collapse error: {message}"
+            );
+        }
+        other => panic!("expected 400 error on threshold collapse, got {other:?}"),
+    }
+
+    let prop_keep_q2 = humoco_proto::MigrationProposal {
+        anchor_id: aid2,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 2,
+        new_servers: vec![e_s1.clone(), e_s2.clone()],
+        new_successors: Vec::new(),
+        retain_until_quarter: quarter,
+        proposed_at: now - 8,
+        initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
+        proposer_sig: Some(
+            cosigner_sk
+                .sign(
+                    &humoco_proto::MigrationProposal {
+                        anchor_id: aid2,
+                        from_rev: 1,
+                        to_rev: 2,
+                        new_threshold: 2,
+                        new_servers: vec![e_s1.clone(), e_s2.clone()],
+                        new_successors: Vec::new(),
+                        retain_until_quarter: quarter,
+                        proposed_at: now - 8,
+                        initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
+                        proposer_sig: None,
+                        cosigner_cosigs: Vec::new(),
+                    }
+                    .core_digest()
+                    .unwrap(),
+                )
+                .to_bytes(),
+        ),
+        cosigner_cosigs: Vec::new(),
+    };
+    let (keep_q2_c, _) = s2
+        .state
+        .db
+        .process_lock_freeze(
+            &s2.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop_keep_q2,
+                current_manifest: Some(m2),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        keep_q2_c, 200,
+        "positive control: 2-of-2 -> 2-of-2 cosigner proposal must succeed"
+    );
 
     let m3 = build_multi_server_manifest(
         vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
@@ -6522,10 +6581,20 @@ async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_dr
             now,
         )
         .unwrap_err();
-    assert!(matches!(
-        err_cos_drop,
-        humoco_sync_server::db::DbError::Http { status: 400, .. }
-    ));
+    match err_cos_drop {
+        humoco_sync_server::db::DbError::Http {
+            status: 400,
+            message,
+        } => {
+            assert!(
+                message.contains(
+                    "cannot reduce committee threshold without creator and all cosigners signing"
+                ),
+                "unexpected #8a cosigner threshold-drop error: {message}"
+            );
+        }
+        other => panic!("expected 400 error on non-unanimous threshold drop, got {other:?}"),
+    }
 
     let prop_unan_drop = build_signed_proposal(
         aid3,

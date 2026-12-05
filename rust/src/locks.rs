@@ -1438,8 +1438,7 @@ impl SyncDb {
             // idempotent retry or FirstWrite/ConflictSeen on a preserved pre-rotation slot.)
             let e_key = bucket_slot_key(bucket_hex, &slot_hex);
             let slot_already_exists = entries_tbl.get(e_key.as_str())?.is_some()
-                || conflicts_tbl.get(e_key.as_str())?.is_some()
-                || batch_accepted.contains_key(&entry.slot);
+                || conflicts_tbl.get(e_key.as_str())?.is_some();
             let parent_slot_hex = hex::encode(entry.parent_slot);
             if !slot_already_exists {
                 if let Some(parent_entry_hash) = matched_parent_hash {
