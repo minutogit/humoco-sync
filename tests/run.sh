@@ -567,11 +567,37 @@ run_blackbox_protocol_suite() {
     -H "X-Drop-Signature: $sig" \
     --data-binary "@$TMP_ROOT/members.json" \
     "${endpoint}?members&channel=card_delta")"
-  if [[ "$bad_mem_code" == "400" || "$bad_mem_code" == "404" ]]; then
-    ok "PUT ?members&channel=card_delta rejected ($bad_mem_code)"
-  else
-    fail "Expected 400/404 for PUT ?members&channel=card_delta, got $bad_mem_code"
-  fi
+  assert_eq "$bad_mem_code" "400" "PUT ?members&channel=card_delta rejected (400)"
+
+  # Invalid/unknown X-Channel on PUT ? and DELETE ? must uniformly return 400 Bad Request
+  local bad_ch bad_method bad_ch_code
+  for bad_ch in "../card" "unknown_ch"; do
+    for bad_method in "PUT" "DELETE"; do
+      ts="$(date +%s)"
+      nonce="$(rand_nonce)"
+      if [[ "$bad_method" == "PUT" ]]; then
+        sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel "$bad_ch" --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/card_delta.bin")"
+        bad_ch_code="$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+          -H "X-Drop-Pubkey: $friend_pk" \
+          -H "X-Channel: $bad_ch" \
+          -H "X-Drop-Timestamp: $ts" \
+          -H "X-Drop-Nonce: $nonce" \
+          -H "X-Drop-Signature: $sig" \
+          --data-binary "@$TMP_ROOT/card_delta.bin" \
+          "$endpoint")"
+      else
+        sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method DELETE --channel "$bad_ch" --ts "$ts" --nonce "$nonce")"
+        bad_ch_code="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+          -H "X-Drop-Pubkey: $friend_pk" \
+          -H "X-Channel: $bad_ch" \
+          -H "X-Drop-Timestamp: $ts" \
+          -H "X-Drop-Nonce: $nonce" \
+          -H "X-Drop-Signature: $sig" \
+          "$endpoint")"
+      fi
+      assert_eq "$bad_ch_code" "400" "$label $bad_method X-Channel=$bad_ch rejected with 400"
+    done
+  done
 
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' --path-as-is "${data_url}/../config.toml")" "404" "Path traversal blocked (404)"
 
@@ -2023,6 +2049,37 @@ EOF
 
   kill "$rl6_pid" 2>/dev/null || true
   wait "$rl6_pid" 2>/dev/null || true
+
+  # SYNC-S06-13 (FIND-01): empty channels config emits JSON object {} for channel_counts (never [])
+  local empty_ch_dir="$s06_dir/empty_ch"
+  mkdir -p "$empty_ch_dir"
+  cp "${ROOT_DIR}/php/sync.php" "${ROOT_DIR}/php/lock_handler.php" "${ROOT_DIR}/php/lock_rotation.php" "${ROOT_DIR}/php/index.html" "${ROOT_DIR}/php/robots.txt" "$empty_ch_dir/"
+  cat > "$empty_ch_dir/config.php" <<EOF
+<?php
+return [
+    'admin_pubkey' => '${s_admin_pk}',
+    'data_dir' => 'humoco_sync_data',
+    'max_members' => 300,
+    'max_total_storage_mb' => 64,
+    'disable_rate_limit' => true,
+    'channels' => [],
+];
+EOF
+  local empty_ch_port
+  empty_ch_port="$(pick_free_port 18990)"
+  PHP_CLI_SERVER_WORKERS=1 php -d opcache.enable=0 -S "127.0.0.1:${empty_ch_port}" -t "$empty_ch_dir" "$empty_ch_dir/sync.php" > "$s06_dir/empty_ch.log" 2>&1 &
+  local empty_ch_pid=$!
+  for _ in $(seq 1 40); do
+    if curl -sf "http://127.0.0.1:${empty_ch_port}/sync.php?info" >/dev/null 2>&1; then break; fi
+    sleep 0.1
+  done
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-admin --sk "$s_admin_sk" --action STATUS --ts "$ts" --nonce "$nonce")"
+  local empty_ch_status
+  empty_ch_status="$(curl -sf -H "X-Drop-Pubkey: $s_admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" "http://127.0.0.1:${empty_ch_port}/sync.php?status")"
+  kill "$empty_ch_pid" 2>/dev/null || true
+  wait "$empty_ch_pid" 2>/dev/null || true
+  assert_contains "$empty_ch_status" '"channel_counts":{}' "SYNC-S06-13 (FIND-01): GET ?status emits JSON object {} for empty channels"
 }
 
 echo "Building humoco-sync-server binary (offline)..."

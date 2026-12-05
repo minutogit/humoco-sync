@@ -1001,7 +1001,7 @@ function build_admin_status_payload($dataDir, array $channels, array $state, $ma
         'soft_limit_bytes' => $softLimitBytes,
         'soft_warning'     => ($state['used_bytes'] >= $softLimitBytes),
         'slot_count'       => $totalSlotCount,
-        'channel_counts'   => $slotCounts,
+        'channel_counts'   => (object)$slotCounts,
         'admin_pubkey'     => $state['admin_pubkey'],
         'max_members'      => $maxMembers,
         'max_user_bytes'   => $maxUserBytesLimit,
@@ -1286,7 +1286,7 @@ if ($method === 'PUT' && isset($_GET['members']) && empty(array_diff(array_keys(
         ? $_GET['channel']
         : (isset($_SERVER['HTTP_X_CHANNEL']) ? (string)$_SERVER['HTTP_X_CHANNEL'] : '');
     if (!in_array($channel, HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS, true) || (!isset($channels[$channel]) && $channel !== 'lock')) {
-        sync_respond(404, $lockFp, 'Not Found', $commonHeaders);
+        sync_respond(400, $lockFp, 'Bad Request: Missing or invalid channel', $commonHeaders);
     }
 
     $adminPub = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';
@@ -1705,7 +1705,7 @@ if ($method === 'PUT' && empty($_GET)) {
     respond_if_revoked($state, $now, $lockFp, $commonHeaders);
     $channel = isset($_SERVER['HTTP_X_CHANNEL']) ? trim((string)$_SERVER['HTTP_X_CHANNEL']) : '';
     if (!preg_match('/\A[a-z0-9_]{1,32}\z/', $channel) || !isset($channels[$channel])) {
-        sync_respond(404, $lockFp, 'Not Found', $commonHeaders);
+        sync_respond(400, $lockFp, 'Bad Request: Missing or invalid X-Channel', $commonHeaders);
     }
 
     if ($channel !== 'media' && isset($_SERVER['HTTP_X_MEDIA_ID']) && trim((string)$_SERVER['HTTP_X_MEDIA_ID']) !== '') {
@@ -2118,7 +2118,7 @@ if ($method === 'DELETE' && empty($_GET)) {
     respond_if_revoked($state, $now, $lockFp, $commonHeaders);
     $channel = isset($_SERVER['HTTP_X_CHANNEL']) ? trim((string)$_SERVER['HTTP_X_CHANNEL']) : '';
     if (!preg_match('/\A[a-z0-9_]{1,32}\z/', $channel) || !isset($channels[$channel])) {
-        sync_respond(404, $lockFp, 'Not Found', $commonHeaders);
+        sync_respond(400, $lockFp, 'Bad Request: Missing or invalid X-Channel', $commonHeaders);
     }
 
     $pubkey = isset($_SERVER['HTTP_X_DROP_PUBKEY']) ? strtolower(trim((string)$_SERVER['HTTP_X_DROP_PUBKEY'])) : '';

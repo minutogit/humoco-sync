@@ -56,6 +56,7 @@ php/
 return [
     'admin_pubkey'         => '0000000000000000000000000000000000000000000000000000000000000000', // 64-hex Ed25519 VerifyingKey (D_ed)
     'data_dir'             => 'd-0000000000000000', // deterministic directory name, part of read_url
+    'public_base_url'      => null,                 // optional canonical https:// sync URL for browser landing deep-link (never inferred from HTTP_HOST)
     'register_url'         => null,                 // optional registration URL for public sync services
     'max_members'          => 300,                  // max pubkeys per channel list
     'max_total_storage_mb' => 2048,                 // total quota across all channels (soft warning at 80%, hard 507 at 100%)
@@ -83,13 +84,15 @@ return [
 
     // Lock channel settings (SPEC.md Section 6)
     'lock' => [
-        'enabled'               => true,
-        'max_retention_quarter' => 8159,  // 2039-Q4
-        'max_inodes'            => 50000, // 80% soft warning in ?info, hard 507 on new tickets at 100%
-        'max_buckets'           => 50000, // hard cap on tracked rotation/lock buckets
-        'pow_base_bits'         => 0,
-        'allow_pow_tickets'     => false,
-        'ticket_pow_bits'       => 16,
+        'enabled'                      => true,
+        'max_retention_quarter'        => 8159,  // 2039-Q4
+        'max_inodes'                   => 50000, // 80% soft warning in ?info, hard 507 on new tickets at 100%
+        'max_buckets'                  => 50000, // hard cap on tracked rotation/lock buckets
+        'max_entries_per_bucket'       => 1024,  // max slots per unbound series bucket
+        'max_entries_per_bound_bucket' => 512,   // max slots per single-voucher bound bucket
+        'pow_base_bits'                => 0,
+        'allow_pow_tickets'            => false,
+        'ticket_pow_bits'              => 16,
     ],
 ];
 ```
@@ -102,15 +105,15 @@ All mutating requests must use custom HTTP headers:
 
 | Method & Route | Required Headers | Description |
 |---|---|---|
-| `GET sync.php?info` | – | Self-description: returns `drop_pub`, `read_url`, `register_url`, `channels`, `revocation`, and `lock` metadata. |
+| `GET sync.php?info` | – | Self-description: returns `protocol_version`, `drop_pub`, `read_url`, `register_url`, `channels`, `revocation`, and `lock` metadata. |
 | `HEAD sync.php` | `X-Drop-Pubkey` *(optional: `X-Channel`, `X-Media-Id`)* | Capability check: returns `200 OK` with `X-Drop-Authorized: true\|false`, `X-Drop-Channels`, `X-Channel-Max-Bytes`, `X-Channel-Ttl-Days`, `X-Slot-Occupied`, `ETag`, and `X-Media-*` headers (`400` on invalid header syntax). |
 | `PUT sync.php` | `X-Drop-Pubkey`, `X-Channel`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, optional `If-Match`, optional `X-Media-Id` | Raw binary slot or media upload. Enforces content length, replay nonce, `If-Match` concurrency, and quota/LRU eviction. |
 | `DELETE sync.php` | `X-Drop-Pubkey`, `X-Channel`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Member slot or media deletion (`X-Media-Id`). |
 | `DELETE sync.php?account` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Wipes caller slots, media blobs, and memberships (Lock Channel entries stay immune until `retain_until_quarter + 30d`). |
-| `PUT sync.php?members&channel=<name>` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"pubkeys": [...]}` | Admin updates member list (`card`, `wot`, `backup`, `post`, `media`, `lock`). |
+| `PUT sync.php?members&channel=<name>` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"pubkeys": [...]}` | Admin updates member list (`card`, `wot`, `backup`, `post`, `media`, `lock`; `card_delta` and `backup_delta` inherit membership and pruning from `card` and `backup`). |
 | `PUT sync.php?admin_config` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: `{"max_total_storage_mb": ..., "max_members": ..., "max_user_storage_mb": ...}` | Admin updates storage and member limits live and returns updated status JSON. |
 | `PUT sync.php?revoke` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature`, Body: signed `SyncRevocationNotice` or clear JSON | Admin publishes or clears `<read_url>/revocation.json` (`410 Gone` enforcement on locks). |
-| `GET sync.php?status` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Admin dashboard status (used bytes, quotas, slot counts). |
+| `GET sync.php?status` | `X-Drop-Pubkey`, `X-Drop-Timestamp`, `X-Drop-Nonce`, `X-Drop-Signature` | Admin dashboard status (`protocol_version`, `server_version`, `runtime`, used bytes, quotas, slot counts). |
 | `GET/POST sync.php?lock_selftest` | *(POST requires Admin headers)* | Runs / returns signed PHP 8.1+ lock readiness report (`ext-sodium`, `sha3-256`, `link()`, `fsync()`, inode budget). |
 | `PUT sync.php?lock_delegate` | Admin headers + `HUMOCO-LOCK-DELEGATE-V1` JSON | Persists admin delegation binding `S.lock_pub` to `admin_pubkey`. |
 | `POST sync.php?lock_ticket` | Member `lock` headers or PoW | Issues signed offline `GenesisTicket` for `anchor_id`. |
