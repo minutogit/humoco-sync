@@ -1292,7 +1292,10 @@ impl SyncDb {
                 }
 
                 if rotations_tbl.get(anchor_hex.as_str())?.is_none() {
-                    let init_activity = (manifest.issued_at_ms / 1_000).min(now_secs);
+                    let init_activity = manifest
+                        .latest_creator_activity_secs()
+                        .map_err(|e| DbError::http(400, e))?
+                        .min(now_secs);
                     let rot = AnchorRotationRecord::new(manifest.clone(), init_activity);
                     let rot_bytes = serde_json::to_vec(&rot)?;
                     rotations_tbl.insert(anchor_hex.as_str(), rot_bytes.as_slice())?;
@@ -1653,7 +1656,7 @@ impl SyncDb {
                             entries_tbl.remove(e_key.as_str())?;
                             let file_hex = hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
                             let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
-                            file_idx.remove(f_key.as_str())?;
+                            file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
 
                             let mut group = vec![stored_entry, entry.clone()];
                             group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
@@ -1729,8 +1732,23 @@ impl SyncDb {
         };
         let slot_key = std::str::from_utf8(slot_key_guard.value())
             .map_err(|_| DbError::Backend("Corrupted LOCK_FILE_INDEX UTF-8".to_string()))?;
-        match entries_tbl.get(slot_key)? {
-            Some(g) => Ok(Some(g.value().to_vec())),
+        if let Some(g) = entries_tbl.get(slot_key)? {
+            return Ok(Some(g.value().to_vec()));
+        }
+        let conflicts_tbl = read_txn.open_table(LOCK_CONFLICTS)?;
+        match conflicts_tbl.get(slot_key)? {
+            Some(g) => {
+                let grp = LockEntryStorageExt::decode_conflict_group(g.value())?;
+                let first = grp
+                    .first()
+                    .ok_or_else(|| DbError::Backend("Empty LOCK_CONFLICTS entry".to_string()))?;
+                Ok(Some(
+                    first
+                        .to_wire_bytes()
+                        .map_err(|e| DbError::Backend(e.to_string()))?
+                        .to_vec(),
+                ))
+            }
             None => Ok(None),
         }
     }
@@ -1839,6 +1857,7 @@ impl SyncDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use humoco_proto::derive_slot;
     use tempfile::TempDir;
 
     #[test]
@@ -2271,8 +2290,11 @@ mod tests {
                 let mut rots = wtxn.open_table(LOCK_ROTATIONS).unwrap();
                 let mut bkts = wtxn.open_table(LOCK_BUCKETS).unwrap();
                 let rec = AnchorRotationRecord::new(rev2.clone(), now);
-                rots.insert(hex::encode(aid).as_str(), serde_json::to_vec(&rec).unwrap().as_slice())
-                    .unwrap();
+                rots.insert(
+                    hex::encode(aid).as_str(),
+                    serde_json::to_vec(&rec).unwrap().as_slice(),
+                )
+                .unwrap();
                 let brec = LockBucketRecord {
                     anchor_id: aid,
                     retain_until_quarter: quarter,
@@ -2284,8 +2306,11 @@ mod tests {
                     entry_count: 0,
                     freeze_state: BucketFreezeState::Active,
                 };
-                bkts.insert(hex::encode(bkt).as_str(), serde_json::to_vec(&brec).unwrap().as_slice())
-                    .unwrap();
+                bkts.insert(
+                    hex::encode(bkt).as_str(),
+                    serde_json::to_vec(&brec).unwrap().as_slice(),
+                )
+                .unwrap();
             }
             wtxn.commit().unwrap();
         }
@@ -2343,7 +2368,10 @@ mod tests {
                     anchor_id: aid,
                     bucket: bkt3,
                     recipient_nonce: [0x12; 32],
-                    entries: vec![root_b.to_wire_hex().unwrap(), child_b.to_wire_hex().unwrap()],
+                    entries: vec![
+                        root_b.to_wire_hex().unwrap(),
+                        child_b.to_wire_hex().unwrap(),
+                    ],
                     manifest: None,
                     genesis_ticket: None,
                     known_head_receipt: None,
@@ -2393,7 +2421,10 @@ mod tests {
                     anchor_id: aid,
                     bucket: bkt3,
                     recipient_nonce: [0x14; 32],
-                    entries: vec![root_b.to_wire_hex().unwrap(), child_b.to_wire_hex().unwrap()],
+                    entries: vec![
+                        root_b.to_wire_hex().unwrap(),
+                        child_b.to_wire_hex().unwrap(),
+                    ],
                     manifest: None,
                     genesis_ticket: None,
                     known_head_receipt: None,
@@ -2406,5 +2437,253 @@ mod tests {
         assert_eq!(v_ok["status"], "ok");
         assert_eq!(v_ok["receipts"][1]["kind"], "first_write");
         assert_eq!(v_ok["receipts"][1]["manifest_revision"], 2);
+    }
+
+    #[test]
+    fn test_10a_static_lock_entry_serves_group0_after_qc_conflict_healing() {
+        let dir1 = TempDir::new().unwrap();
+        let dir2 = TempDir::new().unwrap();
+        let dir3 = TempDir::new().unwrap();
+        let db1 = SyncDb::open(&dir1.path().join("sync.redb"), "").unwrap();
+        let db2 = SyncDb::open(&dir2.path().join("sync.redb"), "").unwrap();
+        let db3 = SyncDb::open(&dir3.path().join("sync.redb"), "").unwrap();
+        let cfg = Config::default();
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let q_str = humoco_proto::format_quarter(quarter).unwrap();
+        let now = 1_795_000_000u64;
+        let load_sk = |db: &SyncDb| {
+            let rt = db.raw_db().begin_read().unwrap();
+            let meta = rt.open_table(SERVER_META).unwrap();
+            load_lock_signing_key_read(&meta).unwrap()
+        };
+        let (sk1, sk2, sk3) = (load_sk(&db1), load_sk(&db2), load_sk(&db3));
+        let mk_entry = |seed: u8, lock_sk: &SigningKey, port: u16| {
+            let adm_sk = SigningKey::from_bytes(&[seed; 32]);
+            let adm_pub = adm_sk.verifying_key().to_bytes();
+            let lp = lock_sk.verifying_key().to_bytes();
+            let wu = format!("https://sync{port}.example/sync.php");
+            let ru = format!("https://sync{port}.example/locks");
+            let msg = format_lock_delegate_signature_message(
+                &hex::encode(adm_pub),
+                &hex::encode(lp),
+                &wu,
+                &ru,
+                now,
+            );
+            humoco_proto::ServerEntry {
+                write_url: wu,
+                read_url: ru,
+                admin_pub: adm_pub,
+                lock_pub: lp,
+                nominated_by: humoco_proto::NominatedBy::Creator,
+                locator_issued_at: now,
+                locator_sig: adm_sk.sign(msg.as_bytes()).to_bytes(),
+            }
+        };
+        let (se1, se2, se3) = (
+            mk_entry(111, &sk1, 1),
+            mk_entry(112, &sk2, 2),
+            mk_entry(113, &sk3, 3),
+        );
+        let creator_mig_sk = SigningKey::from_bytes(&[114u8; 32]);
+        let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
+        let r0_sk = SigningKey::from_bytes(&[115u8; 32]);
+        let bob_sk = SigningKey::from_bytes(&[116u8; 32]);
+        let manifest = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![se1.clone(), se2.clone(), se3.clone()],
+            successors: Vec::new(),
+            authority: humoco_proto::AnchorAuthority {
+                creator_mig_pub,
+                cosigner_mig_pubs: Vec::new(),
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: now * 1_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = manifest.rev1_anchor_id().unwrap();
+        let mk_root = |child_b: u8, r_hash: [u8; 32]| {
+            let slot = derive_slot(&aid, &[0x91; 32]);
+            let causal = humoco_proto::CausalOutputProof {
+                anchor_id: aid,
+                slot,
+                parent_slot: [0; 32],
+                output_branch: 0,
+                depth: 0,
+                child_lock: [child_b; 32],
+                sender_pubkey: r0_sk.verifying_key().to_bytes(),
+                receiver_pubkey_hash: r_hash,
+                change_pubkey_hash: None,
+                causal_sig: [0; 64],
+            };
+            let rm_dig = humoco_proto::compute_root_mig_auth_digest(
+                &aid,
+                &slot,
+                &r0_sk.verifying_key().to_bytes(),
+            );
+            humoco_proto::LockEntry {
+                slot,
+                parent_slot: [0; 32],
+                output_branch: 0,
+                depth: 0,
+                child_lock: [child_b; 32],
+                sender_pubkey: r0_sk.verifying_key().to_bytes(),
+                receiver_pubkey_hash: r_hash,
+                change_pubkey_hash: None,
+                causal_sig: r0_sk.sign(&causal.digest().unwrap()).to_bytes(),
+                root_mig_sig: Some(creator_mig_sk.sign(&rm_dig).to_bytes()),
+                encrypted_payload: [0x11; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                pow_nonce: 0,
+            }
+        };
+        let alice_sk = SigningKey::from_bytes(&[117u8; 32]);
+        let root_a = mk_root(
+            0xA1,
+            humoco_proto::hash_pubkey_sha3(alice_sk.verifying_key().as_bytes()),
+        );
+        let root_b = mk_root(
+            0xB1,
+            humoco_proto::hash_pubkey_sha3(bob_sk.verifying_key().as_bytes()),
+        );
+        let mk_child = |tag_b: u8, parent_slot: [u8; 32], child_b: u8, sk: &SigningKey| {
+            let slot = derive_slot(&aid, &[tag_b; 32]);
+            let causal = humoco_proto::CausalOutputProof {
+                anchor_id: aid,
+                slot,
+                parent_slot,
+                output_branch: 0,
+                depth: 1,
+                child_lock: [child_b; 32],
+                sender_pubkey: sk.verifying_key().to_bytes(),
+                receiver_pubkey_hash: [0x94; 32],
+                change_pubkey_hash: None,
+                causal_sig: [0; 64],
+            };
+            humoco_proto::LockEntry {
+                slot,
+                parent_slot,
+                output_branch: 0,
+                depth: 1,
+                child_lock: [child_b; 32],
+                sender_pubkey: sk.verifying_key().to_bytes(),
+                receiver_pubkey_hash: [0x94; 32],
+                change_pubkey_hash: None,
+                causal_sig: sk.sign(&causal.digest().unwrap()).to_bytes(),
+                root_mig_sig: None,
+                encrypted_payload: [0x12; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                pow_nonce: 0,
+            }
+        };
+        let child_a = mk_child(0x93, root_a.slot, 0xA2, &alice_sk);
+        let child_b = mk_child(0x95, root_b.slot, 0xB2, &bob_sk);
+        let (larger_root, smaller_root, smaller_child) =
+            if root_a.entry_hash().unwrap() > root_b.entry_hash().unwrap() {
+                (root_a, root_b, child_b)
+            } else {
+                (root_b, root_a, child_a)
+            };
+        let ticket_for = |db: &SyncDb| {
+            let sk = load_sk(db);
+            let mut t = humoco_proto::GenesisTicket {
+                anchor_id: aid,
+                retain_until_quarter: quarter,
+                issued_at: now,
+                lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
+                sig: [0; 64],
+            };
+            t.sig = sk.sign(&t.digest()).to_bytes();
+            t
+        };
+        let bkt3 = derive_bucket(&aid, &se3.lock_pub);
+        let (c3a, _) = db3
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt3,
+                    recipient_nonce: [0x21; 32],
+                    entries: vec![larger_root.to_wire_hex().unwrap()],
+                    manifest: Some(manifest.clone()),
+                    genesis_ticket: Some(ticket_for(&db3)),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c3a, 200);
+        let file3_hex = hex::encode(derive_slot_file_id(&larger_root.slot, &se3.lock_pub));
+        let pre_static = db3
+            .get_static_lock_entry(&q_str, &hex::encode(bkt3), &file3_hex)
+            .unwrap();
+        assert_eq!(
+            pre_static,
+            Some(larger_root.to_wire_bytes().unwrap().to_vec())
+        );
+
+        let mut qc_recs = Vec::new();
+        for (db, se) in [(&db1, &se1), (&db2, &se2)] {
+            let bkt = derive_bucket(&aid, &se.lock_pub);
+            let (c, v) = db
+                .process_lock_batch(
+                    &cfg,
+                    LockBatchRequest {
+                        anchor_id: aid,
+                        bucket: bkt,
+                        recipient_nonce: [0x22; 32],
+                        entries: vec![smaller_root.to_wire_hex().unwrap()],
+                        manifest: Some(manifest.clone()),
+                        genesis_ticket: Some(ticket_for(db)),
+                        known_head_receipt: None,
+                        quorum_certificates: Vec::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(c, 200);
+            qc_recs.push(serde_json::from_value::<LockReceipt>(v["receipts"][0].clone()).unwrap());
+        }
+        let qc = QuorumCertificate {
+            slot: smaller_root.slot,
+            child_lock: smaller_root.child_lock,
+            receipts: qc_recs,
+        };
+        let (c_heal, v_heal) = db3
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt3,
+                    recipient_nonce: [0x23; 32],
+                    entries: vec![
+                        smaller_root.to_wire_hex().unwrap(),
+                        smaller_child.to_wire_hex().unwrap(),
+                    ],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(c_heal, 200);
+        assert_eq!(v_heal["status"], "ok");
+
+        let post_static = db3
+            .get_static_lock_entry(&q_str, &hex::encode(bkt3), &file3_hex)
+            .unwrap();
+        assert_ne!(
+            post_static.as_deref(),
+            Some(larger_root.to_wire_bytes().unwrap().as_slice()),
+            "#10a: static lock endpoint must switch from larger stored entry to smaller group[0]"
+        );
+        assert_eq!(
+            post_static.as_deref(),
+            Some(smaller_root.to_wire_bytes().unwrap().as_slice()),
+            "#10a: static lock endpoint must serve canonical 701B group[0] after QC conflict promotion"
+        );
     }
 }

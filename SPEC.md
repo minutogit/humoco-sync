@@ -538,6 +538,7 @@ The Lock Channel provides a blind, write-once, voucher-pinned collision registry
         - **Present (in `slots` or `conflicts`) with differing `wire_bytes[0..693]`:**
           - If `quorum_certificates` includes a valid `QuorumCertificate` for the **active committee revision** (`manifest_revision == current_rev`) specifically proving the incoming `entry` (`slot`, `child_lock`, every receipt `entry_hash == entry.entry_hash()`), promote `(stored, entry)` into `LOCK_CONFLICTS` and ALWAYS persist `(parent_entry_hash, output_branch) -> entry.slot` (leaving `write_seq`/`bucket_head` unchanged and **never** signing a second `FirstWrite`). If further entries remain (`idx + 1 < entries.len()`), append `ConflictSeen`, accept `entry` in batch memory as causal parent for subsequent hops, and continue processing `idx + 1..`.
           - Otherwise: **Partial-batch conflict!** Commit all earlier entries `< idx`, do **not** write `idx` or any `> idx`, sign `ConflictSeen` `LockReceipt` carrying the **stored existing** `child_lock` and `entry_hash`, include `competing_entry_hex` (the stored 701 bytes), and stop processing the batch (`conflict_index = idx`).
+      - Static `.lock` serving on conflicts: For `GET <read_url>/locks/<YYYY-QN>/<bucket_hex64>/<file_hex64>.lock`, slots promoted or imported into `conflicts` continue serving the deterministic canonical 701-byte first entry (`group[0]` sorted by ascending `entry_hash`).
 
 5. **Batch Response JSON (`200 OK`):**
    ```json

@@ -420,7 +420,10 @@ fn bootstrap_bucket_and_rotation_if_supplied(
     let rot = match rot_raw {
         Some(bytes) => serde_json::from_slice::<AnchorRotationRecord>(&bytes)?,
         None => {
-            let init_activity = (manifest.issued_at_ms / 1_000).min(now_secs);
+            let init_activity = manifest
+                .latest_creator_activity_secs()
+                .map_err(|e| DbError::http(400, e))?
+                .min(now_secs);
             let nr = AnchorRotationRecord::new(manifest.clone(), init_activity);
             let nr_bytes = serde_json::to_vec(&nr)?;
             rotations_tbl.insert(anchor_hex.as_str(), nr_bytes.as_slice())?;
@@ -1042,9 +1045,14 @@ impl SyncDb {
             let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
             let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
 
+            let incoming_creator_activity = req
+                .active_manifest
+                .latest_creator_activity_secs()
+                .map_err(|e| DbError::http(400, e))?
+                .min(now_secs);
             let mut rot: AnchorRotationRecord = match rotations_tbl.get(anchor_hex.as_str())? {
                 Some(g) => {
-                    let existing: AnchorRotationRecord = serde_json::from_slice(g.value())?;
+                    let mut existing: AnchorRotationRecord = serde_json::from_slice(g.value())?;
                     if req.proposal.to_rev <= existing.active_manifest.revision {
                         return Err(DbError::http(
                             409,
@@ -1060,11 +1068,14 @@ impl SyncDb {
                             "Active manifest conflicts with finalized history on this server",
                         ));
                     }
+                    existing.last_creator_activity_secs = existing
+                        .last_creator_activity_secs
+                        .max(incoming_creator_activity);
                     existing
                 }
                 None => AnchorRotationRecord::new(
                     req.active_manifest.clone(),
-                    (req.active_manifest.issued_at_ms / 1_000).min(now_secs),
+                    incoming_creator_activity,
                 ),
             };
 
@@ -1179,6 +1190,9 @@ impl SyncDb {
                     ResolvedSlot::Conflict(group) => {
                         let encoded = LockEntryStorageExt::encode_conflict_group(group)?;
                         conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
+                        let file_hex = hex::encode(derive_slot_file_id(slot, &lock_pub));
+                        let f_key = file_index_key(&quarter_str, &bucket_hex, &file_hex);
+                        file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
                     }
                 }
             }
@@ -1456,11 +1470,16 @@ impl SyncDb {
                     let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
                     let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
 
+                    let incoming_creator_activity = new_manifest
+                        .latest_creator_activity_secs()
+                        .map_err(|e| DbError::http(400, e))?
+                        .min(now_secs);
                     let mut rot: AnchorRotationRecord = match rotations_tbl
                         .get(anchor_hex.as_str())?
                     {
                         Some(g) => {
-                            let existing: AnchorRotationRecord = serde_json::from_slice(g.value())?;
+                            let mut existing: AnchorRotationRecord =
+                                serde_json::from_slice(g.value())?;
                             if new_manifest.revision < existing.active_manifest.revision {
                                 return Err(DbError::http(
                                     409,
@@ -1489,11 +1508,14 @@ impl SyncDb {
                                     ));
                                 }
                             }
+                            existing.last_creator_activity_secs = existing
+                                .last_creator_activity_secs
+                                .max(incoming_creator_activity);
                             existing
                         }
                         None => AnchorRotationRecord::new(
                             new_manifest.clone(),
-                            (new_manifest.issued_at_ms / 1_000).min(now_secs),
+                            incoming_creator_activity,
                         ),
                     };
 

@@ -783,7 +783,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
         }
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
-        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $toUnlink = [];
+        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $conflictRewrite = [];
 
         foreach ($entries as $idx => $e) {
             $slotHex = bin2hex($e['slot']); $pSlotHex = bin2hex($e['parentSlot']); $parents = [];
@@ -826,6 +826,8 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         $parsedGroup[] = $e;
                         usort($parsedGroup, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                         $b['conflicts'][$slotHex] = array_map(static fn($x) => $x['hex'], $parsedGroup);
+                        $fileHexC = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                        $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexC}.lock", $parsedGroup[0]['wire']];
                         $bucketDirty = true;
                     }
                     if ($matchedParentHashHex !== null) {
@@ -877,7 +879,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         usort($grp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                         $b['conflicts'][$slotHex] = array_map(static fn($x) => $x['hex'], $grp);
                         unset($b['slots'][$slotHex]);
-                        if (is_file($slotPath)) $toUnlink[] = $slotPath;
+                        $conflictRewrite[$slotHex] = [$slotPath, $grp[0]['wire']];
                         $bucketDirty = true;
                         if ($matchedParentHashHex !== null) {
                             $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
@@ -936,6 +938,12 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     if ($disk === false || strlen($disk) !== LOCK_ENTRY_WIRE_LEN) lock_fail(500, 'Read-back verification failed');
                 }
             }
+            if (!empty($conflictRewrite)) {
+                if (!is_dir($slotDir) && !mkdir($slotDir, 0755, true) && !is_dir($slotDir)) lock_fail(500, 'Failed to create slot dir');
+                foreach ($conflictRewrite as [$cPath, $cWire]) {
+                    if (!lock_atomic_write($cPath, $cWire)) lock_fail(500, 'Failed to update static conflict slot');
+                }
+            }
             if (!$bExisted) {
                 lock_write_json($bFile, $b);
                 if (!file_exists($rFile)) lock_write_json($rFile, ['active_manifest' => $newManifest, 'last_creator_activity_secs' => min($now, intdiv((int)$newManifest['issued_at_ms'], 1000)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'imported_proposal' => null]);
@@ -943,7 +951,6 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             } elseif ($addedInodes > 0 || $bucketDirty) {
                 lock_write_json($bFile, $b);
             }
-            foreach ($toUnlink as $up) @unlink($up);
         } catch (\Throwable $t) {
             foreach ($linkedPaths as $lp) @unlink($lp);
             throw $t;
