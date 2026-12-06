@@ -761,20 +761,31 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
 
     usort($postQc, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
 
-    // Stage 2b (#7a/#7c): collect QC-backed (parent_eh, output_branch) -> min(slot) across ALL sorted postQc entries
-    $qcBranchSlot = [];
+    // Stage 2b (#7a/#7c/R1-F3): collect highest-rev valid QC per (parent_eh, output_branch).
+    // Only an unambiguous single slot at that highest QC revision wins and prunes rivals.
+    $qcBranchCandidates = [];
     foreach ($postQc as $e) {
         if ($e['depth'] === 0) continue;
         $oRev = $slotOriginRevs[$e['slot']] ?? $activeRev;
-        $hasQc = false;
+        $bestQcRev = null;
         for ($r = $activeRev; $r >= $oRev; $r--) {
-            if ($entryHasQcAtRev($e, $r)) { $hasQc = true; break; }
+            if ($entryHasQcAtRev($e, $r)) { $bestQcRev = $r; break; }
         }
-        if ($hasQc) {
+        if ($bestQcRev !== null) {
             foreach ($matchedParents[$e['entryHash']] ?? [] as $candPar) {
                 $qcK = $candPar . ':' . $e['ob'];
-                if (!isset($qcBranchSlot[$qcK])) $qcBranchSlot[$qcK] = $e['slot'];
+                if (!isset($qcBranchCandidates[$qcK]) || $bestQcRev > $qcBranchCandidates[$qcK][0]) {
+                    $qcBranchCandidates[$qcK] = [$bestQcRev, [$e['slot'] => true]];
+                } elseif ($bestQcRev === $qcBranchCandidates[$qcK][0]) {
+                    $qcBranchCandidates[$qcK][1][$e['slot']] = true;
+                }
             }
+        }
+    }
+    $qcBranchSlot = [];
+    foreach ($qcBranchCandidates as $qcK => [$bestRev, $slotSet]) {
+        if (count($slotSet) === 1) {
+            $qcBranchSlot[$qcK] = (string)array_key_first($slotSet);
         }
     }
 
@@ -797,14 +808,38 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         $survivingInTopoOrder[] = [$e['depth'], $e['slot'], $eh];
     }
 
-    // Seed unresolved-conflict quarantine on slots with >=2 competing entries and propagate
-    // causally to every descendant so children cannot become clean Single slots without a QC.
+    // Seed unresolved-conflict quarantine on slots with >=2 competing entries AND distinct
+    // competing child slots sharing (parent_eh, output_branch), then propagate causally.
     $quarantinedEntryHashes = [];
     foreach ($liveBySlot as $slot32 => $list) {
         if (count($list) >= 2) {
             $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
             foreach ($list as $e) {
                 $quarantinedEntryHashes[$e['entryHash']] = $oRev;
+            }
+        }
+    }
+    $byOutputBranch = [];
+    foreach ($liveBySlot as $slot32 => $list) {
+        foreach ($list as $e) {
+            if ($e['depth'] === 0) continue;
+            $pEh = $liveParents[$e['entryHash']] ?? null;
+            if ($pEh === null) continue;
+            $byOutputBranch[$pEh . ':' . $e['ob']][$slot32][] = $e['entryHash'];
+        }
+    }
+    foreach ($byOutputBranch as $slotMap) {
+        if (count($slotMap) >= 2) {
+            $groupOrigin = $activeRev;
+            foreach (array_keys($slotMap) as $compSlot) {
+                $groupOrigin = min($groupOrigin, $slotOriginRevs[$compSlot] ?? $activeRev);
+            }
+            foreach ($slotMap as $ehList) {
+                foreach ($ehList as $eh) {
+                    if (!isset($quarantinedEntryHashes[$eh]) || $groupOrigin < $quarantinedEntryHashes[$eh]) {
+                        $quarantinedEntryHashes[$eh] = $groupOrigin;
+                    }
+                }
             }
         }
     }

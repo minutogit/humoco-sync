@@ -3000,8 +3000,8 @@ assert_contains "$W2_OUT" '"c8a_cosig_drop_err":"Proposal validation failed"' "#
 assert_contains "$W2_OUT" '"c8a_unan_drop":200' "#8a PHP: allows unanimous creator+cosigner 3/3 -> 2/3 drop with 200"
 assert_contains "$W2_OUT" '"c7a_imp":200' "#7a PHP: lock_import preserves competing non-QC child slots (200)"
 assert_contains "$W2_OUT" '"c7a_imp_slots":5' "#7a PHP: root + min0 + max0(conflict) + min1 + max1 imported cleanly"
-assert_contains "$W2_OUT" '"c7a_rmax":[200,"ok"]' "#7a PHP: retry on max1 slot in slots returns 200 ok"
-assert_contains "$W2_OUT" '"c7a_cmax":[200,"conflict"]' "#7a PHP: conflict on max1 slot in slots returns 200 conflict"
+assert_contains "$W2_OUT" '"c7a_rmax":[200,"conflict"]' "R1-F3 PHP: un-QC'd retry on max1 slot stays quarantined as 200 conflict"
+assert_contains "$W2_OUT" '"c7a_cmax":[200,"conflict"]' "#7a PHP: conflict on max1 slot in conflicts returns 200 conflict"
 assert_contains "$W2_OUT" '"c7a_cmax2":[200,"conflict"]' "#7a PHP: conflict hitting conflicts directly on max0 slot returns 200 conflict"
 assert_contains "$W2_OUT" '"c7a_cz":[409,"output_branch_already_claimed"]' "#7a PHP: new 3rd slot_Z still blocked with 409 output_branch_already_claimed"
 assert_contains "$W2_OUT" '"c_s2b_imp":200' "Stage 2b PHP: cross-slot QC pruning lock_import succeeds (200)"
@@ -3311,7 +3311,9 @@ K1_OUT="$(php -r '
   $qcBA1 = ["slot" => bin2hex($ba1["slot"]), "child_lock" => str_repeat("a1", 32), "receipts" => [$rb1["receipts"][1], $rb3["receipts"][1]]];
   $qcBA2 = ["slot" => bin2hex($ba2["slot"]), "child_lock" => str_repeat("a2", 32), "receipts" => [$rb1["receipts"][2], $rb3["receipts"][2]]];
   $mB2 = $rotateNoQc($aidB, $q, $mB1, $s4, $cSk, $now);
-  [$cSubA3, $vSubA3] = $postLockOnly($u4, $pk4, $aidB, $mB2, [$ba3["hex"]], [$qcBA2]);
+  // R1-F5 PHP: [A3] with ONLY QC_rev1(A2) must fail 422 while slot_1 is unresolved in conflicts!
+  [$cSubA3Blocked, ] = $req("POST", "$u4/sync.php?lock", json_encode(["anchor_id" => $aidB, "bucket" => hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidB) . hex2bin($s4["lock_pub"])), "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$ba3["hex"]], "quorum_certificates" => [$qcBA2]]), ["Content-Type: application/json"]);
+  [$cSubA3, $vSubA3] = $postLockOnly($u4, $pk4, $aidB, $mB2, [$ba3["hex"]], [$qcBA1, $qcBA2]);
   [$cSubA2, $vSubA2] = $postLockOnly($u4, $pk4, $aidB, $mB2, [$ba2["hex"]], [$qcBA1]);
 
   // Scenario 3: Dual QCs at Rev 1 (N=3, threshold=2 via cloned S3 key) rejected on both slots and conflicts
@@ -3353,6 +3355,7 @@ K1_OUT="$(php -r '
       isset($b4Post["slots"][bin2hex($a2V["slot"])]) && !isset($b4Post["conflicts"][bin2hex($a2V["slot"])]),
       isset($b4Post["slots"][bin2hex($a3["slot"])]) && !isset($b4Post["conflicts"][bin2hex($a3["slot"])]),
     ],
+    "sub_a3_blocked" => $cSubA3Blocked,
     "sub_a3" => [$cSubA3, $vSubA3["status"] ?? "", $vSubA3["receipts"][0]["kind"] ?? ""],
     "sub_a2" => [$cSubA2, $vSubA2["status"] ?? "", $vSubA2["receipts"][0]["kind"] ?? ""],
     "dual_ent" => [$cDualEnt, $vDualEnt["status"] ?? "", $vDualEnt["conflict"]["receipt"]["kind"] ?? ""],
@@ -3366,7 +3369,8 @@ assert_contains "$K1_OUT" '"evil":[200,"conflict",1,"conflict_seen",true]' "K1 P
 assert_contains "$K1_OUT" '"evil_diff":[409,"output_branch_already_claimed"]' "K1 PHP: [A1, A2_evil_diff_slot] rejected with 409 output_branch_already_claimed"
 assert_contains "$K1_OUT" '"heal":[200,"ok","conflict_seen","first_write","first_write"]' "K1 PHP: [A1, A2_victim, A3] with QC(A1) promotes A2_victim & A3 to first_write"
 assert_contains "$K1_OUT" '"post_promoted":[true,true]' "K1 PHP: A2_victim and A3 moved cleanly into slots"
-assert_contains "$K1_OUT" '"sub_a3":[200,"ok","first_write"]' "K1 PHP: [A3] with QC(A2_victim) heals and promotes cleanly"
+assert_contains "$K1_OUT" '"sub_a3_blocked":422' "R1-F5 PHP: [A3] with only QC(A2_victim) fails 422 while ancestor slot_1 is unresolved"
+assert_contains "$K1_OUT" '"sub_a3":[200,"ok","first_write"]' "K1 PHP: [A3] with [QC(A1), QC(A2_victim)] heals and promotes cleanly"
 assert_contains "$K1_OUT" '"sub_a2":[200,"ok","first_write"]' "K1 PHP: retrying [A2_victim] with QC(A1) promotes cleanly"
 assert_contains "$K1_OUT" '"dual_ent":[200,"conflict","conflict_seen"]' "K1 PHP: dual QCs on LOCK_ENTRIES rejected with conflict_seen"
 assert_contains "$K1_OUT" '"dual_con":[200,"conflict",0,"conflict_seen"]' "K1 PHP: dual QCs on LOCK_CONFLICTS rejected with conflict_seen"

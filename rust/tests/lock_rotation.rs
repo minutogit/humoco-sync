@@ -6446,12 +6446,15 @@ async fn test_7a_import_preserves_competing_non_qc_child_slots_and_allows_retry_
             .process_lock_batch(&s3.state.config, req, now + 5)
             .unwrap()
     };
+    // R1-F3 (supersedes old #7a retry FirstWrite): un-QC'd retry on competing slot_max1 must stay
+    // quarantined (`ConflictSeen`), never auto-promoting to `FirstWrite`.
     let (rx_code, rx_val) = post_to_s3(&child_max1);
     assert_eq!(
         rx_code, 200,
-        "idempotent retry on non-min slot_max1 in LOCK_ENTRIES must return FirstWrite, not 409"
+        "R1-F3: un-QC'd retry on quarantined competing slot_max1 must return 200 ConflictSeen, not 409"
     );
-    assert_eq!(rx_val["status"], "ok");
+    assert_eq!(rx_val["status"], "conflict");
+    assert_eq!(rx_val["conflict"]["receipt"]["kind"], "conflict_seen");
 
     let (ry1_code, ry1_val) = post_to_s3(&child_max1_conf);
     assert_eq!(
@@ -7100,14 +7103,38 @@ async fn test_k1_honest_victim_heals_with_qc_and_promotes_quarantined_descendant
     assert!(!conflicts.contains_key(&hex::encode(fx.a2_victim.slot)));
     assert!(!conflicts.contains_key(&hex::encode(fx.a3.slot)));
 
-    // Sub-case B: QC_rev1(A2_victim) heals [A3] directly; retrying [A2_victim] also promotes it cleanly
+    // Sub-case B (R1-F5): QC_rev1(A2_victim) alone MUST be rejected (422) when ancestor slot_1
+    // is still unresolved in LOCK_CONFLICTS; passing [QC_rev1(A1), QC_rev1(A2_victim)] resolves the
+    // full causal conflict chain and promotes [A3] cleanly, and retrying [A2_victim] also promotes it.
     let fx_b = setup_rev1_split_quarantine_fixture(true).await;
+    let qc_rev1_a2 = fx_b.qc_rev1_a2.expect("qc_rev1_a2");
+    let err_a3_missing_anc = post_lock_batch_simple(
+        &fx_b.s4,
+        fx_b.aid,
+        &[&fx_b.a3],
+        vec![qc_rev1_a2.clone()],
+        fx_b.now,
+    )
+    .unwrap_err();
+    match err_a3_missing_anc {
+        humoco_sync_server::db::DbError::Http {
+            status: 422,
+            message,
+        } => {
+            assert!(
+                message.contains("Causal validation failed against parent"),
+                "R1-F5: unexpected 422 message: {message}"
+            );
+        }
+        other => panic!("R1-F5: expected 422 when ancestor slot_1 is unresolved, got {other:?}"),
+    }
+
     let (code_a3, val_a3) = post_lock_batch_simple(
         &fx_b.s4,
         fx_b.aid,
         &[&fx_b.a3],
-        vec![fx_b.qc_rev1_a2.expect("qc_rev1_a2")],
-        fx_b.now,
+        vec![fx_b.qc_rev1_a1.clone(), qc_rev1_a2],
+        fx_b.now + 1,
     )
     .unwrap();
     assert_eq!(code_a3, 200);
@@ -7119,7 +7146,7 @@ async fn test_k1_honest_victim_heals_with_qc_and_promotes_quarantined_descendant
         fx_b.aid,
         &[&fx_b.a2_victim],
         vec![fx_b.qc_rev1_a1],
-        fx_b.now + 1,
+        fx_b.now + 2,
     )
     .unwrap();
     assert_eq!(code_a2, 200);
@@ -7385,4 +7412,200 @@ async fn test_k1_dual_qcs_same_rev_rejected_in_conflicts_and_entries() {
     assert_eq!(v_con["status"], "conflict");
     assert_eq!(v_con["conflict"]["entry_index"], 0);
     assert_eq!(v_con["conflict"]["receipt"]["kind"], "conflict_seen");
+}
+
+async fn seed_two_entry_chain_and_receipt(
+    srv: &TestServer,
+    ask: &SigningKey,
+    rev1: &humoco_proto::AnchorManifest,
+    root: &humoco_proto::LockEntry,
+    child: &humoco_proto::LockEntry,
+    now: u64,
+) -> humoco_proto::LockReceipt {
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let (_, tkt) = fetch_ticket_signed(srv, ask, aid, rev1.retain_until_quarter).await;
+    let ticket: humoco_proto::GenesisTicket =
+        serde_json::from_value(tkt["ticket"].clone()).unwrap();
+    let lp = srv.state.db.lock_pubkey_bytes().unwrap();
+    let bkt = humoco_proto::derive_bucket(&aid, &lp);
+    let req = humoco_sync_server::locks::LockBatchRequest {
+        anchor_id: aid,
+        bucket: bkt,
+        recipient_nonce: [0x22; 32],
+        entries: vec![root.to_wire_hex().unwrap(), child.to_wire_hex().unwrap()],
+        manifest: Some(rev1.clone()),
+        genesis_ticket: Some(ticket),
+        known_head_receipt: None,
+        quorum_certificates: Vec::new(),
+    };
+    let (code, val) = srv
+        .state
+        .db
+        .process_lock_batch(&srv.state.config, req, now)
+        .unwrap();
+    assert_eq!(code, 200);
+    serde_json::from_value::<humoco_proto::LockReceipt>(val["receipts"][1].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn f3_distinct_competing_slots_block_unqcd_promotion_and_rival_after_qc_win() {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[191u8; 32]);
+    let owner_sk = SigningKey::from_bytes(&[192u8; 32]);
+    let r_sk = SigningKey::from_bytes(&[193u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2035, 4).unwrap();
+    let now = unix_now();
+    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
+    let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
+    let rev1 = build_multi_server_manifest(
+        vec![e_s1.clone(), e_s2.clone(), e_s4.clone()],
+        vec![e_s3.clone()],
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        now.saturating_sub(60).saturating_mul(1_000),
+        quarter,
+    );
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let hpk = |sk: &SigningKey| humoco_proto::hash_pubkey_sha3(&sk.verifying_key().to_bytes());
+    let root = sign_lock_entry_helper(
+        aid,
+        [0x11; 32],
+        [0; 32],
+        0,
+        0,
+        [0x01; 32],
+        &creator_mig_sk,
+        hpk(&owner_sk),
+        None,
+        Some(&creator_mig_sk),
+        0,
+    );
+    let child_a = sign_lock_entry_helper(
+        aid,
+        [0x21; 32],
+        root.slot,
+        0,
+        1,
+        [0xA1; 32],
+        &owner_sk,
+        hpk(&r_sk),
+        None,
+        None,
+        0,
+    );
+    let child_b = sign_lock_entry_helper(
+        aid,
+        [0x31; 32],
+        root.slot,
+        0,
+        1,
+        [0xB1; 32],
+        &owner_sk,
+        hpk(&r_sk),
+        None,
+        None,
+        0,
+    );
+    let r_a1 = seed_two_entry_chain_and_receipt(&s1, &a1_sk, &rev1, &root, &child_a, now).await;
+    let r_a4 = seed_two_entry_chain_and_receipt(&s4, &a4_sk, &rev1, &root, &child_a, now).await;
+    let r_b2 = seed_two_entry_chain_and_receipt(&s2, &a2_sk, &rev1, &root, &child_b, now).await;
+    assert_eq!(r_b2.slot, child_b.slot);
+    let qc_a = humoco_proto::QuorumCertificate {
+        slot: child_a.slot,
+        child_lock: child_a.child_lock,
+        receipts: vec![r_a1, r_a4],
+    };
+
+    let imported = seed_and_import_non_qc_branch_snaps(
+        now,
+        &creator_mig_sk,
+        &rev1,
+        &[&s1, &s2, &s4],
+        (&s3, &e_s3),
+        vec![e_s1, e_s2, e_s4, e_s3.clone()],
+    )
+    .await;
+    assert_eq!(imported, 3);
+
+    // 1. Retrying child_b without QC MUST stay ConflictSeen (never FirstWrite).
+    let (cb_noqc, vb_noqc) =
+        post_lock_batch_simple(&s3, aid, &[&child_b], Vec::new(), now + 5).unwrap();
+    assert_eq!(cb_noqc, 200);
+    assert_eq!(vb_noqc["status"], "conflict");
+
+    // 2. Retrying child_a WITH QC(child_a) promotes child_a to FirstWrite cleanly.
+    let (ca_qc, va_qc) =
+        post_lock_batch_simple(&s3, aid, &[&child_a], vec![qc_a.clone()], now + 6).unwrap();
+    assert_eq!(ca_qc, 200);
+    assert_eq!(va_qc["status"], "ok");
+    assert_eq!(va_qc["receipts"][0]["kind"], "first_write");
+
+    // 3. Rival child_b retrying afterward must be blocked by 409 output_branch_already_claimed!
+    let (cb_after, vb_after) =
+        post_lock_batch_simple(&s3, aid, &[&child_b], vec![qc_a], now + 7).unwrap();
+    assert_eq!(cb_after, 409);
+    assert_eq!(vb_after["error"], "output_branch_already_claimed");
+}
+
+async fn seed_and_import_non_qc_branch_snaps(
+    now: u64,
+    creator_mig_sk: &SigningKey,
+    rev1: &humoco_proto::AnchorManifest,
+    from: &[&TestServer],
+    target: (&TestServer, &humoco_proto::ServerEntry),
+    new_servers: Vec<humoco_proto::ServerEntry>,
+) -> usize {
+    let aid = rev1.rev1_anchor_id().unwrap();
+    let mut prop = humoco_proto::MigrationProposal {
+        anchor_id: aid,
+        from_rev: 1,
+        to_rev: 2,
+        new_threshold: 3,
+        new_servers,
+        new_successors: Vec::new(),
+        retain_until_quarter: rev1.retain_until_quarter,
+        proposed_at: now - 10,
+        initiator: humoco_proto::ProposalInitiator::Creator,
+        proposer_sig: None,
+        cosigner_cosigs: Vec::new(),
+    };
+    prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+    let mut snaps = Vec::new();
+    for srv in from {
+        let req = humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+            proposal: prop.clone(),
+            current_manifest: Some(rev1.clone()),
+        };
+        let (pc, pv) = srv
+            .state
+            .db
+            .process_lock_freeze(&srv.state.config, req, now)
+            .unwrap();
+        assert_eq!(pc, 200);
+        snaps.push(
+            serde_json::from_value::<humoco_proto::SnapshotExport>(pv["snapshot_export"].clone())
+                .unwrap(),
+        );
+    }
+    let imp_req = humoco_sync_server::lock_rotation::LockImportRequest {
+        anchor_id: aid,
+        active_manifest: rev1.clone(),
+        proposal: prop,
+        snapshots: snaps,
+        quorum_certificates: Vec::new(),
+    };
+    let (ic, iv) = target
+        .0
+        .state
+        .db
+        .process_lock_import(&target.0.state.config, imp_req, now)
+        .unwrap();
+    assert_eq!(ic, 200);
+    iv["imported_slots"].as_u64().unwrap() as usize
 }

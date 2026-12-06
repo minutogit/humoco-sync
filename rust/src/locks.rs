@@ -1408,6 +1408,8 @@ impl SyncDb {
         let mut used_inodes = read_used_inodes(&meta)?;
         let mut batch_accepted: HashMap<[u8; 32], LockEntry> =
             HashMap::with_capacity(parsed_entries.len());
+        let mut batch_promoted_from_conflict: std::collections::HashSet<[u8; 32]> =
+            std::collections::HashSet::new();
         let mut batch_claims: HashMap<([u8; 32], u8), [u8; 32]> =
             HashMap::with_capacity(parsed_entries.len());
         let mut pending_receipts = Vec::with_capacity(parsed_entries.len());
@@ -1438,10 +1440,13 @@ impl SyncDb {
             }
 
             // Load parent if depth >= 1 (batch prefix, LOCK_ENTRIES, or surviving LOCK_CONFLICTS)
-            let mut parent_conflict_to_resolve: Option<(String, u64, Vec<LockEntry>)> = None;
+            type ConflictWinnerUpdate = (String, u64, [u8; 32], Vec<LockEntry>);
+            let mut conflicts_to_resolve: Vec<ConflictWinnerUpdate> = Vec::new();
+            let mut parent_from_conflict = false;
             let parent_candidates: Vec<LockEntry> = if entry.depth == 0 {
                 Vec::new()
             } else if let Some(p) = batch_accepted.get(&entry.parent_slot) {
+                parent_from_conflict = batch_promoted_from_conflict.contains(&entry.parent_slot);
                 vec![p.clone()]
             } else {
                 let p_key = bucket_slot_key(bucket_hex, &hex::encode(entry.parent_slot));
@@ -1450,46 +1455,185 @@ impl SyncDb {
                         DbError::Backend(format!("Corrupted stored parent lock entry: {}", e))
                     })?]
                 } else if let Some(cg) = conflicts_tbl.get(p_key.as_str())? {
+                    parent_from_conflict = true;
                     let decoded = LockEntryStorageExt::decode_conflict_group(cg.value())?;
-                    if let Some(win_eh) = decoded.resolved_winner {
-                        decoded
-                            .entries
-                            .into_iter()
-                            .filter(|p| p.entry_hash().ok() == Some(win_eh))
-                            .collect()
-                    } else if !req.quorum_certificates.is_empty() {
-                        let scope = ConflictQcScope {
-                            active_manifest: active_manifest.as_ref(),
-                            anchor_id: &bucket.anchor_id,
-                            retain_until_quarter: bucket.retain_until_quarter,
-                            origin_rev: decoded.origin_rev,
-                            current_revision,
-                        };
-                        let qc_matches: Vec<LockEntry> = decoded
-                            .entries
-                            .iter()
-                            .filter(|p| {
-                                p.entry_hash().ok().is_some_and(|eh| {
-                                    has_valid_qc_for_conflict(
-                                        p,
-                                        eh,
-                                        &req.quorum_certificates,
-                                        &scope,
-                                    )
+                    let direct_candidates: Vec<(LockEntry, Option<ConflictWinnerUpdate>)> =
+                        if let Some(win_eh) = decoded.resolved_winner {
+                            decoded
+                                .entries
+                                .into_iter()
+                                .filter(|p| p.entry_hash().ok() == Some(win_eh))
+                                .map(|p| (p, None))
+                                .collect()
+                        } else if !req.quorum_certificates.is_empty() {
+                            let scope = ConflictQcScope {
+                                active_manifest: active_manifest.as_ref(),
+                                anchor_id: &bucket.anchor_id,
+                                retain_until_quarter: bucket.retain_until_quarter,
+                                origin_rev: decoded.origin_rev,
+                                current_revision,
+                            };
+                            let qc_matches: Vec<LockEntry> = decoded
+                                .entries
+                                .iter()
+                                .filter(|p| {
+                                    p.entry_hash().ok().is_some_and(|eh| {
+                                        has_valid_qc_for_conflict(
+                                            p,
+                                            eh,
+                                            &req.quorum_certificates,
+                                            &scope,
+                                        )
+                                    })
                                 })
-                            })
-                            .cloned()
-                            .collect();
-                        if qc_matches.len() == 1 {
-                            parent_conflict_to_resolve =
-                                Some((p_key, decoded.origin_rev, decoded.entries));
-                            qc_matches
+                                .cloned()
+                                .collect();
+                            if qc_matches.len() == 1 {
+                                let cand = qc_matches.into_iter().next().unwrap();
+                                let win_eh = cand
+                                    .entry_hash()
+                                    .map_err(|e| DbError::Backend(e.to_string()))?;
+                                vec![(
+                                    cand,
+                                    Some((p_key, decoded.origin_rev, win_eh, decoded.entries)),
+                                )]
+                            } else {
+                                Vec::new()
+                            }
                         } else {
                             Vec::new()
+                        };
+                    // R1-F5: Never heal or use a LOCK_CONFLICTS parent unless every ancestor conflict
+                    // up to a clean LOCK_ENTRIES / depth-0 node is already resolved or QC-resolved here.
+                    let mut verified = Vec::new();
+                    for (cand, own_res) in direct_candidates {
+                        if let Some(item) = own_res {
+                            conflicts_to_resolve.push(item);
                         }
-                    } else {
-                        Vec::new()
+                        let mut cur = cand.clone();
+                        let mut chain_ok = true;
+                        for _ in 0..=256 {
+                            if cur.depth == 0 {
+                                break;
+                            }
+                            if let Some(anc) = batch_accepted.get(&cur.parent_slot) {
+                                chain_ok = cur
+                                    .verify_entry(
+                                        &bucket.anchor_id,
+                                        &bucket.creator_mig_pub,
+                                        cfg.lock.pow_base_bits,
+                                        Some(anc),
+                                    )
+                                    .is_ok();
+                                break;
+                            }
+                            let a_key = bucket_slot_key(bucket_hex, &hex::encode(cur.parent_slot));
+                            if let Some(ag) = entries_tbl.get(a_key.as_str())? {
+                                let anc = LockEntry::from_wire_bytes(ag.value()).map_err(|e| {
+                                    DbError::Backend(format!(
+                                        "Corrupted stored parent lock entry: {}",
+                                        e
+                                    ))
+                                })?;
+                                chain_ok = cur
+                                    .verify_entry(
+                                        &bucket.anchor_id,
+                                        &bucket.creator_mig_pub,
+                                        cfg.lock.pow_base_bits,
+                                        Some(&anc),
+                                    )
+                                    .is_ok();
+                                break;
+                            } else if let Some(acg) = conflicts_tbl.get(a_key.as_str())? {
+                                let adec = LockEntryStorageExt::decode_conflict_group(acg.value())?;
+                                if let Some(anc_win_eh) = adec.resolved_winner {
+                                    let Some(anc) = adec
+                                        .entries
+                                        .into_iter()
+                                        .find(|p| p.entry_hash().ok() == Some(anc_win_eh))
+                                    else {
+                                        chain_ok = false;
+                                        break;
+                                    };
+                                    if cur
+                                        .verify_entry(
+                                            &bucket.anchor_id,
+                                            &bucket.creator_mig_pub,
+                                            cfg.lock.pow_base_bits,
+                                            Some(&anc),
+                                        )
+                                        .is_err()
+                                    {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                    cur = anc;
+                                } else if !req.quorum_certificates.is_empty() {
+                                    let ascope = ConflictQcScope {
+                                        active_manifest: active_manifest.as_ref(),
+                                        anchor_id: &bucket.anchor_id,
+                                        retain_until_quarter: bucket.retain_until_quarter,
+                                        origin_rev: adec.origin_rev,
+                                        current_revision,
+                                    };
+                                    let aqc_matches: Vec<LockEntry> = adec
+                                        .entries
+                                        .iter()
+                                        .filter(|p| {
+                                            p.entry_hash().ok().is_some_and(|eh| {
+                                                has_valid_qc_for_conflict(
+                                                    p,
+                                                    eh,
+                                                    &req.quorum_certificates,
+                                                    &ascope,
+                                                )
+                                            })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if aqc_matches.len() != 1 {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                    let anc = aqc_matches.into_iter().next().unwrap();
+                                    if cur
+                                        .verify_entry(
+                                            &bucket.anchor_id,
+                                            &bucket.creator_mig_pub,
+                                            cfg.lock.pow_base_bits,
+                                            Some(&anc),
+                                        )
+                                        .is_err()
+                                    {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                    let anc_eh = anc
+                                        .entry_hash()
+                                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                                    conflicts_to_resolve.push((
+                                        a_key,
+                                        adec.origin_rev,
+                                        anc_eh,
+                                        adec.entries,
+                                    ));
+                                    cur = anc;
+                                } else {
+                                    chain_ok = false;
+                                    break;
+                                }
+                            } else {
+                                chain_ok = false;
+                                break;
+                            }
+                        }
+                        if chain_ok {
+                            verified.push(cand);
+                        } else {
+                            conflicts_to_resolve.clear();
+                        }
                     }
+                    verified
                 } else {
                     return Ok(LockBatchTxOutcome::MissingParent);
                 }
@@ -1524,13 +1668,13 @@ impl SyncDb {
                 let parent_eh = matched_parent
                     .entry_hash()
                     .map_err(|e| DbError::Backend(e.to_string()))?;
-                if let Some((p_key, p_orig_rev, p_entries)) = parent_conflict_to_resolve.take() {
+                for (c_key, c_orig_rev, c_win_eh, c_entries) in conflicts_to_resolve.drain(..) {
                     let encoded = LockEntryStorageExt::encode_conflict_group(
-                        p_orig_rev,
-                        Some(parent_eh),
-                        &p_entries,
+                        c_orig_rev,
+                        Some(c_win_eh),
+                        &c_entries,
                     )?;
-                    conflicts_tbl.insert(p_key.as_str(), encoded.as_slice())?;
+                    conflicts_tbl.insert(c_key.as_str(), encoded.as_slice())?;
                 }
                 Some(parent_eh)
             };
@@ -1542,17 +1686,11 @@ impl SyncDb {
             let slot_already_exists = entries_tbl.get(e_key.as_str())?.is_some()
                 || conflicts_tbl.get(e_key.as_str())?.is_some();
             let parent_slot_hex = hex::encode(entry.parent_slot);
-            if !slot_already_exists {
-                if let Some(parent_entry_hash) = matched_parent_hash {
-                    if let Some(existing_slot) =
-                        batch_claims.get(&(parent_entry_hash, entry.output_branch))
-                    {
-                        if *existing_slot != entry.slot {
-                            return Ok(LockBatchTxOutcome::OutputBranchClaimed {
-                                parent_slot: parent_slot_hex,
-                                output_branch: entry.output_branch,
-                            });
-                        }
+            let mut rival_slot_in_entries = false;
+            if let Some(parent_entry_hash) = matched_parent_hash {
+                let claimed_slot_opt: Option<[u8; 32]> =
+                    if let Some(s) = batch_claims.get(&(parent_entry_hash, entry.output_branch)) {
+                        Some(*s)
                     } else {
                         let claim_k = output_claim_key(
                             bucket_hex,
@@ -1560,20 +1698,36 @@ impl SyncDb {
                             entry.output_branch,
                         );
                         if let Some(g) = claims_tbl.get(claim_k.as_str())? {
-                            if g.value().len() != 32 {
-                                return Err(DbError::Backend(
-                                    "Corrupted output claim length".to_string(),
-                                ));
-                            }
-                            if g.value() != entry.slot {
-                                return Ok(LockBatchTxOutcome::OutputBranchClaimed {
-                                    parent_slot: parent_slot_hex,
-                                    output_branch: entry.output_branch,
-                                });
-                            }
+                            let bytes: [u8; 32] = g.value().try_into().map_err(|_| {
+                                DbError::Backend("Corrupted output claim length".to_string())
+                            })?;
+                            Some(bytes)
+                        } else {
+                            None
+                        }
+                    };
+                if let Some(claimed_slot) = claimed_slot_opt {
+                    if claimed_slot != entry.slot {
+                        if !slot_already_exists {
+                            return Ok(LockBatchTxOutcome::OutputBranchClaimed {
+                                parent_slot: parent_slot_hex,
+                                output_branch: entry.output_branch,
+                            });
+                        }
+                        let c_key = bucket_slot_key(bucket_hex, &hex::encode(claimed_slot));
+                        if batch_accepted.contains_key(&claimed_slot)
+                            || entries_tbl.get(c_key.as_str())?.is_some()
+                        {
+                            rival_slot_in_entries = true;
                         }
                     }
                 }
+            }
+            if rival_slot_in_entries {
+                return Ok(LockBatchTxOutcome::OutputBranchClaimed {
+                    parent_slot: parent_slot_hex,
+                    output_branch: entry.output_branch,
+                });
             }
 
             // Write-Once check on entry.slot (check LOCK_CONFLICTS first!)
@@ -1596,12 +1750,28 @@ impl SyncDb {
                         })
                         .unwrap_or(false)
                 });
+                let scope = ConflictQcScope {
+                    active_manifest: active_manifest.as_ref(),
+                    anchor_id: &bucket.anchor_id,
+                    retain_until_quarter: bucket.retain_until_quarter,
+                    origin_rev,
+                    current_revision,
+                };
+                let entry_has_qc = !req.quorum_certificates.is_empty()
+                    && has_valid_qc_for_conflict(
+                        entry,
+                        incoming_entry_hash,
+                        &req.quorum_certificates,
+                        &scope,
+                    );
                 if resolved_winner.is_none_or(|win_eh| win_eh == incoming_entry_hash)
                     && group.len() == 1
                     && already_present
                     && matched_parent_hash.is_some()
+                    && (parent_from_conflict || entry_has_qc)
                 {
-                    // Promote 1-entry rotation-quarantined descendant once its ancestor resolved cleanly.
+                    // Promote 1-entry rotation-quarantined descendant once its ancestor resolved
+                    // or this slot carries a valid QC (never promote root-cause distinct slots un-QC'd).
                     conflicts_tbl.remove(e_key.as_str())?;
                     entries_tbl.insert(e_key.as_str(), incoming_wire.as_slice())?;
                     if let Some(parent_entry_hash) = matched_parent_hash {
@@ -1629,6 +1799,7 @@ impl SyncDb {
                         bucket_head: bucket.bucket_head,
                     });
                     batch_accepted.insert(entry.slot, entry.clone());
+                    batch_promoted_from_conflict.insert(entry.slot);
                     continue;
                 }
                 let competing = group
@@ -1714,6 +1885,7 @@ impl SyncDb {
                     if idx + 1 < parsed_entries.len() {
                         pending_receipts.push(c_pending);
                         batch_accepted.insert(entry.slot, entry.clone());
+                        batch_promoted_from_conflict.insert(entry.slot);
                         continue;
                     }
                 }
