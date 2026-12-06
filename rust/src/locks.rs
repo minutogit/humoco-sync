@@ -214,6 +214,54 @@ pub(crate) fn is_quarter_retention_expired(retain_until_quarter: u16, now_secs: 
         .unwrap_or(true)
 }
 
+struct ConflictQcScope<'a> {
+    active_manifest: Option<&'a AnchorManifest>,
+    anchor_id: &'a [u8; 32],
+    retain_until_quarter: u16,
+    origin_rev: u64,
+    current_revision: u64,
+}
+
+fn has_valid_qc_for_conflict(
+    entry: &LockEntry,
+    entry_hash: [u8; 32],
+    qcs: &[QuorumCertificate],
+    scope: &ConflictQcScope<'_>,
+) -> bool {
+    let Some(manifest) = scope.active_manifest else {
+        return false;
+    };
+    let min_rev = scope.origin_rev.max(1);
+    if min_rev > scope.current_revision {
+        return false;
+    }
+    for r in (min_rev..=scope.current_revision).rev() {
+        let Ok(comm_r) = manifest.committee_for_revision(r) else {
+            continue;
+        };
+        if r < scope.current_revision && comm_r.threshold < 2 {
+            continue;
+        }
+        let matched = qcs.iter().any(|qc| {
+            qc.slot == entry.slot
+                && qc.child_lock == entry.child_lock
+                && qc.receipts.iter().all(|rcpt| rcpt.entry_hash == entry_hash)
+                && qc
+                    .verify_with_anchor_and_revision(
+                        &comm_r,
+                        scope.anchor_id,
+                        scope.retain_until_quarter,
+                        r,
+                    )
+                    .is_ok()
+        });
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_valid_qc_for_entry(
     entry: &LockEntry,
     entry_hash: [u8; 32],
@@ -1334,22 +1382,29 @@ impl SyncDb {
         } else {
             cfg.lock.max_entries_per_bucket
         };
-        let (current_revision, active_committee): (u64, Option<LockCommittee>) =
-            if let Some(rot_g) = rotations_tbl.get(anchor_hex.as_str())? {
-                let rot: AnchorRotationRecord = serde_json::from_slice(rot_g.value())?;
-                let comm = rot
-                    .active_manifest
-                    .committee()
-                    .map_err(|e| DbError::Backend(e.to_string()))?;
-                (rot.active_manifest.revision, Some(comm))
-            } else if let Some(ref m) = req.manifest {
-                m.verify_anchor_id(&bucket.anchor_id)
-                    .map_err(|e| DbError::http(400, e))?;
-                let comm = m.committee().map_err(|e| DbError::http(400, e))?;
-                (m.revision, Some(comm))
-            } else {
-                (1, None)
-            };
+        let (current_revision, active_committee, active_manifest): (
+            u64,
+            Option<LockCommittee>,
+            Option<AnchorManifest>,
+        ) = if let Some(rot_g) = rotations_tbl.get(anchor_hex.as_str())? {
+            let rot: AnchorRotationRecord = serde_json::from_slice(rot_g.value())?;
+            let comm = rot
+                .active_manifest
+                .committee()
+                .map_err(|e| DbError::Backend(e.to_string()))?;
+            (
+                rot.active_manifest.revision,
+                Some(comm),
+                Some(rot.active_manifest),
+            )
+        } else if let Some(ref m) = req.manifest {
+            m.verify_anchor_id(&bucket.anchor_id)
+                .map_err(|e| DbError::http(400, e))?;
+            let comm = m.committee().map_err(|e| DbError::http(400, e))?;
+            (m.revision, Some(comm), Some(m.clone()))
+        } else {
+            (1, None, None)
+        };
         let mut used_inodes = read_used_inodes(&meta)?;
         let mut batch_accepted: HashMap<[u8; 32], LockEntry> =
             HashMap::with_capacity(parsed_entries.len());
@@ -1394,7 +1449,43 @@ impl SyncDb {
                         DbError::Backend(format!("Corrupted stored parent lock entry: {}", e))
                     })?]
                 } else if let Some(cg) = conflicts_tbl.get(p_key.as_str())? {
-                    LockEntryStorageExt::decode_conflict_group(cg.value())?
+                    let decoded = LockEntryStorageExt::decode_conflict_group(cg.value())?;
+                    if let Some(win_eh) = decoded.resolved_winner {
+                        decoded
+                            .entries
+                            .into_iter()
+                            .filter(|p| p.entry_hash().ok() == Some(win_eh))
+                            .collect()
+                    } else if !req.quorum_certificates.is_empty() {
+                        let scope = ConflictQcScope {
+                            active_manifest: active_manifest.as_ref(),
+                            anchor_id: &bucket.anchor_id,
+                            retain_until_quarter: bucket.retain_until_quarter,
+                            origin_rev: decoded.origin_rev,
+                            current_revision,
+                        };
+                        let qc_matches: Vec<LockEntry> = decoded
+                            .entries
+                            .into_iter()
+                            .filter(|p| {
+                                p.entry_hash().ok().is_some_and(|eh| {
+                                    has_valid_qc_for_conflict(
+                                        p,
+                                        eh,
+                                        &req.quorum_certificates,
+                                        &scope,
+                                    )
+                                })
+                            })
+                            .collect();
+                        if qc_matches.len() == 1 {
+                            qc_matches
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     return Ok(LockBatchTxOutcome::MissingParent);
                 }
@@ -1482,7 +1573,10 @@ impl SyncDb {
                 .get(e_key.as_str())?
                 .map(|cg| cg.value().to_vec());
             if let Some(cg_bytes) = existing_conflict {
-                let mut group = LockEntryStorageExt::decode_conflict_group(&cg_bytes)?;
+                let decoded = LockEntryStorageExt::decode_conflict_group(&cg_bytes)?;
+                let origin_rev = decoded.origin_rev;
+                let resolved_winner = decoded.resolved_winner;
+                let mut group = decoded.entries;
                 let competing = group
                     .iter()
                     .find(|stored| {
@@ -1511,15 +1605,21 @@ impl SyncDb {
                     write_seq: bucket.write_seq,
                     bucket_head: bucket.bucket_head,
                 };
-                let incoming_has_qc = has_valid_qc_for_entry(
-                    entry,
-                    incoming_entry_hash,
-                    &req.quorum_certificates,
-                    active_committee.as_ref(),
-                    &bucket.anchor_id,
-                    bucket.retain_until_quarter,
+                let scope = ConflictQcScope {
+                    active_manifest: active_manifest.as_ref(),
+                    anchor_id: &bucket.anchor_id,
+                    retain_until_quarter: bucket.retain_until_quarter,
+                    origin_rev,
                     current_revision,
-                );
+                };
+                let incoming_has_qc = resolved_winner
+                    .is_none_or(|win_eh| win_eh == incoming_entry_hash)
+                    && has_valid_qc_for_conflict(
+                        entry,
+                        incoming_entry_hash,
+                        &req.quorum_certificates,
+                        &scope,
+                    );
                 if incoming_has_qc {
                     let already_present = group.iter().any(|stored| {
                         stored
@@ -1533,7 +1633,13 @@ impl SyncDb {
                     if !already_present {
                         group.push(entry.clone());
                         group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
-                        let encoded = LockEntryStorageExt::encode_conflict_group(&group)?;
+                    }
+                    if !already_present || resolved_winner.is_none() {
+                        let encoded = LockEntryStorageExt::encode_conflict_group(
+                            origin_rev,
+                            Some(incoming_entry_hash),
+                            &group,
+                        )?;
                         conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
                     }
                     if let Some(parent_entry_hash) = matched_parent_hash {
@@ -1666,7 +1772,11 @@ impl SyncDb {
 
                             let mut group = vec![stored_entry, entry.clone()];
                             group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
-                            let encoded = LockEntryStorageExt::encode_conflict_group(&group)?;
+                            let encoded = LockEntryStorageExt::encode_conflict_group(
+                                current_revision,
+                                Some(incoming_entry_hash),
+                                &group,
+                            )?;
                             conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
 
                             if let Some(parent_entry_hash) = matched_parent_hash {
@@ -1744,8 +1854,9 @@ impl SyncDb {
         let conflicts_tbl = read_txn.open_table(LOCK_CONFLICTS)?;
         match conflicts_tbl.get(slot_key)? {
             Some(g) => {
-                let grp = LockEntryStorageExt::decode_conflict_group(g.value())?;
-                let first = grp
+                let decoded = LockEntryStorageExt::decode_conflict_group(g.value())?;
+                let first = decoded
+                    .entries
                     .first()
                     .ok_or_else(|| DbError::Backend("Empty LOCK_CONFLICTS entry".to_string()))?;
                 Ok(Some(
@@ -2691,5 +2802,788 @@ mod tests {
             Some(smaller_root.to_wire_bytes().unwrap().as_slice()),
             "#10a: static lock endpoint must serve canonical 701B group[0] after QC conflict promotion"
         );
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_two_rev_outage_fixture(
+        now: u64,
+        quarter: u16,
+    ) -> (
+        TempDir,
+        TempDir,
+        TempDir,
+        SyncDb,
+        SyncDb,
+        SyncDb,
+        [u8; 32],
+        AnchorManifest,
+        AnchorManifest,
+        SigningKey,
+        SigningKey,
+        SigningKey,
+        SigningKey,
+        SigningKey,
+        Vec<u8>,
+    ) {
+        let dir1 = TempDir::new().unwrap();
+        let dir2 = TempDir::new().unwrap();
+        let dir3 = TempDir::new().unwrap();
+        let db1 = SyncDb::open(&dir1.path().join("sync.redb"), "").unwrap();
+        let db2 = SyncDb::open(&dir2.path().join("sync.redb"), "").unwrap();
+        let db3 = SyncDb::open(&dir3.path().join("sync.redb"), "").unwrap();
+        let load_sk = |db: &SyncDb| {
+            let rt = db.raw_db().begin_read().unwrap();
+            let meta = rt.open_table(SERVER_META).unwrap();
+            load_lock_signing_key_read(&meta).unwrap()
+        };
+        let (sk1, sk2, sk3) = (load_sk(&db1), load_sk(&db2), load_sk(&db3));
+        let mk_entry = |seed: u8, lock_sk: &SigningKey, port: u16| {
+            let adm_sk = SigningKey::from_bytes(&[seed; 32]);
+            let adm_pub = adm_sk.verifying_key().to_bytes();
+            let lp = lock_sk.verifying_key().to_bytes();
+            let wu = format!("https://sync{port}.example/sync.php");
+            let ru = format!("https://sync{port}.example/locks");
+            let msg = format_lock_delegate_signature_message(
+                &hex::encode(adm_pub),
+                &hex::encode(lp),
+                &wu,
+                &ru,
+                now,
+            );
+            humoco_proto::ServerEntry {
+                write_url: wu,
+                read_url: ru,
+                admin_pub: adm_pub,
+                lock_pub: lp,
+                nominated_by: humoco_proto::NominatedBy::Creator,
+                locator_issued_at: now,
+                locator_sig: adm_sk.sign(msg.as_bytes()).to_bytes(),
+            }
+        };
+        let (se1, se2, se3) = (
+            mk_entry(121, &sk1, 1),
+            mk_entry(122, &sk2, 2),
+            mk_entry(123, &sk3, 3),
+        );
+        let creator_mig_sk = SigningKey::from_bytes(&[124u8; 32]);
+        let r0_sk = SigningKey::from_bytes(&[125u8; 32]);
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![se1.clone(), se2.clone(), se3.clone()],
+            successors: Vec::new(),
+            authority: humoco_proto::AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: Vec::new(),
+            },
+            migration_chain: Vec::new(),
+            issued_at_ms: (now - 10) * 1_000,
+            retain_until_quarter: quarter,
+        };
+        let aid = rev1.rev1_anchor_id().unwrap();
+        let mut cfg = Config::default();
+        cfg.lock.ticket_pow_bits = 0;
+        cfg.lock.proposal_timelock_secs = 0;
+        let mk_root = |tag: u8, cb: u8, recv: &SigningKey| -> humoco_proto::LockEntry {
+            let slot = derive_slot(&aid, &[tag; 32]);
+            let mut causal = humoco_proto::CausalOutputProof {
+                anchor_id: aid,
+                slot,
+                parent_slot: [0; 32],
+                output_branch: 0,
+                depth: 0,
+                child_lock: [cb; 32],
+                sender_pubkey: r0_sk.verifying_key().to_bytes(),
+                receiver_pubkey_hash: humoco_proto::hash_pubkey_sha3(
+                    &recv.verifying_key().to_bytes(),
+                ),
+                change_pubkey_hash: None,
+                causal_sig: [0; 64],
+            };
+            let rm_dig = humoco_proto::compute_root_mig_auth_digest(
+                &aid,
+                &slot,
+                &r0_sk.verifying_key().to_bytes(),
+            );
+            causal.causal_sig = r0_sk.sign(&causal.digest().unwrap()).to_bytes();
+            let pow_nonce = humoco_proto::solve_lock_pow(
+                &slot,
+                &causal.child_lock,
+                0,
+                cfg.lock.pow_base_bits,
+                0,
+                500_000,
+            )
+            .unwrap();
+            humoco_proto::LockEntry {
+                slot,
+                parent_slot: [0; 32],
+                output_branch: 0,
+                depth: 0,
+                child_lock: causal.child_lock,
+                sender_pubkey: causal.sender_pubkey,
+                receiver_pubkey_hash: causal.receiver_pubkey_hash,
+                change_pubkey_hash: None,
+                causal_sig: causal.causal_sig,
+                root_mig_sig: Some(creator_mig_sk.sign(&rm_dig).to_bytes()),
+                encrypted_payload: [0x21; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                pow_nonce,
+            }
+        };
+        let alice_sk = SigningKey::from_bytes(&[126u8; 32]);
+        let mallory_sk = SigningKey::from_bytes(&[127u8; 32]);
+        let entry_a = mk_root(0xA1, 0x11, &alice_sk);
+        let entry_b = mk_root(0xA1, 0x22, &mallory_sk);
+        let entry_clean = mk_root(0xB1, 0x31, &alice_sk);
+
+        let issue_and_write = |db: &SyncDb, lp: [u8; 32], entries: Vec<humoco_proto::LockEntry>| {
+            let sk = load_sk(db);
+            let mut tkt = humoco_proto::GenesisTicket {
+                anchor_id: aid,
+                retain_until_quarter: quarter,
+                issued_at: now,
+                lock_pub: sk.verifying_key().to_bytes(),
+                bound_root_slot: None,
+                sig: [0; 64],
+            };
+            tkt.sig = sk.sign(&tkt.digest()).to_bytes();
+            let bkt = derive_bucket(&aid, &lp);
+            let (_, val) = db
+                .process_lock_batch(
+                    &cfg,
+                    LockBatchRequest {
+                        anchor_id: aid,
+                        bucket: bkt,
+                        recipient_nonce: [0x44; 32],
+                        entries: entries
+                            .into_iter()
+                            .map(|e| e.to_wire_hex().unwrap())
+                            .collect(),
+                        manifest: Some(rev1.clone()),
+                        genesis_ticket: Some(tkt),
+                        known_head_receipt: None,
+                        quorum_certificates: Vec::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            serde_json::from_value::<Vec<LockReceipt>>(val["receipts"].clone()).unwrap()
+        };
+
+        let r1 = issue_and_write(
+            &db1,
+            se1.lock_pub,
+            vec![entry_a.clone(), entry_clean.clone()],
+        );
+        let r2 = issue_and_write(
+            &db2,
+            se2.lock_pub,
+            vec![entry_a.clone(), entry_clean.clone()],
+        );
+        let _r3 = issue_and_write(&db3, se3.lock_pub, vec![entry_b.clone(), entry_clean]);
+        let qc_rev1_a = QuorumCertificate {
+            slot: entry_a.slot,
+            child_lock: entry_a.child_lock,
+            receipts: vec![r1[0].clone(), r2[0].clone()],
+        };
+
+        // Rotate Rev 1 -> Rev 2 WITHOUT QC so [entry_a, entry_b] lands in LOCK_CONFLICTS (origin_rev=1)
+        let mut prop = humoco_proto::MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![se1.clone(), se2.clone(), se3.clone()],
+            new_successors: Vec::new(),
+            retain_until_quarter: quarter,
+            proposed_at: now - 1,
+            initiator: humoco_proto::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        let mut snaps = Vec::new();
+        for db in [&db1, &db2, &db3] {
+            let (code, v) = db
+                .process_lock_freeze(
+                    &cfg,
+                    crate::lock_rotation::LockFreezeRequest::Propose {
+                        proposal: prop.clone(),
+                        current_manifest: Some(rev1.clone()),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(code, 200);
+            snaps.push(
+                serde_json::from_value::<humoco_proto::SnapshotExport>(
+                    v["snapshot_export"].clone(),
+                )
+                .unwrap(),
+            );
+        }
+        let mut acks = Vec::new();
+        let mut ish = [0u8; 32];
+        for db in [&db1, &db2, &db3] {
+            let (code, v) = db
+                .process_lock_import(
+                    &cfg,
+                    crate::lock_rotation::LockImportRequest {
+                        anchor_id: aid,
+                        active_manifest: rev1.clone(),
+                        proposal: prop.clone(),
+                        snapshots: snaps.clone(),
+                        quorum_certificates: Vec::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(code, 200);
+            let ack: humoco_proto::ImportAck =
+                serde_json::from_value(v["import_ack"].clone()).unwrap();
+            ish = ack.imported_state_hash;
+            acks.push(ack);
+        }
+        let mut csigs = Vec::new();
+        for db in [&db1, &db2] {
+            let (code, v) = db
+                .process_lock_commit(
+                    &cfg,
+                    crate::lock_rotation::LockCommitRequest::SignCommit {
+                        anchor_id: aid,
+                        proposal: prop.clone(),
+                        imported_state_hash: ish,
+                        import_acks: acks.clone(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(code, 200);
+            csigs.push(
+                serde_json::from_value::<humoco_proto::CommitteeSignature>(
+                    v["committee_signature"].clone(),
+                )
+                .unwrap(),
+            );
+        }
+        let cert = humoco_proto::MigrationCert {
+            anchor_id: aid,
+            genesis_manifest: Some(Box::new(rev1.clone())),
+            proposal: prop.clone(),
+            imported_state_hash: ish,
+            import_acks: acks,
+            commit_sigs: csigs,
+        };
+        let rev2 = AnchorManifest {
+            revision: 2,
+            threshold: 2,
+            servers: vec![se1, se2, se3],
+            successors: Vec::new(),
+            authority: rev1.authority.clone(),
+            migration_chain: vec![cert],
+            issued_at_ms: prop.proposed_at * 1_000,
+            retain_until_quarter: quarter,
+        };
+        for db in [&db1, &db2, &db3] {
+            let (code, _) = db
+                .process_lock_commit(
+                    &cfg,
+                    crate::lock_rotation::LockCommitRequest::Finalize {
+                        anchor_id: aid,
+                        new_manifest: rev2.clone(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(code, 200);
+        }
+        (
+            dir1,
+            dir2,
+            dir3,
+            db1,
+            db2,
+            db3,
+            aid,
+            rev1,
+            rev2,
+            creator_mig_sk,
+            alice_sk,
+            mallory_sk,
+            sk1,
+            sk2,
+            serde_json::to_vec(&qc_rev1_a).unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_outage_healing_blocks_mallory_child_b_and_heals_origin_rev1_with_qc_rev1() {
+        let now = 1_795_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let (
+            _d1,
+            _d2,
+            _d3,
+            db1,
+            _db2,
+            _db3,
+            aid,
+            _rev1,
+            rev2,
+            _cmig,
+            alice_sk,
+            mallory_sk,
+            _sk1,
+            _sk2,
+            qc_bytes,
+        ) = build_two_rev_outage_fixture(now, quarter);
+        let qc_rev1_a: QuorumCertificate = serde_json::from_slice(&qc_bytes).unwrap();
+        let leaf_sk = SigningKey::from_bytes(&[129u8; 32]);
+        let bkt1 = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+
+        let rt = db1.raw_db().begin_read().unwrap();
+        let ctbl = rt.open_table(LOCK_CONFLICTS).unwrap();
+        let slot_a1 = derive_slot(&aid, &[0xA1; 32]);
+        let key_a1 = bucket_slot_key(&hex::encode(bkt1), &hex::encode(slot_a1));
+        let decoded = crate::lock_rotation::LockEntryStorageExt::decode_conflict_group(
+            ctbl.get(key_a1.as_str()).unwrap().unwrap().value(),
+        )
+        .unwrap();
+        assert_eq!(decoded.origin_rev, 1);
+        assert_eq!(decoded.resolved_winner, None);
+        let grp = decoded.entries;
+        drop(ctbl);
+        drop(rt);
+        let (entry_a, entry_b) = if grp[0].child_lock == [0x11; 32] {
+            (grp[0].clone(), grp[1].clone())
+        } else {
+            (grp[1].clone(), grp[0].clone())
+        };
+
+        let mk_child = |tag: u8, cb: u8, sender: &SigningKey| -> humoco_proto::LockEntry {
+            let slot = derive_slot(&aid, &[tag; 32]);
+            let mut causal = humoco_proto::CausalOutputProof {
+                anchor_id: aid,
+                slot,
+                parent_slot: entry_a.slot,
+                output_branch: 0,
+                depth: 1,
+                child_lock: [cb; 32],
+                sender_pubkey: sender.verifying_key().to_bytes(),
+                receiver_pubkey_hash: humoco_proto::hash_pubkey_sha3(
+                    &leaf_sk.verifying_key().to_bytes(),
+                ),
+                change_pubkey_hash: None,
+                causal_sig: [0; 64],
+            };
+            causal.causal_sig = sender.sign(&causal.digest().unwrap()).to_bytes();
+            let pow_nonce = humoco_proto::solve_lock_pow(
+                &slot,
+                &causal.child_lock,
+                1,
+                cfg.lock.pow_base_bits,
+                0,
+                500_000,
+            )
+            .unwrap();
+            humoco_proto::LockEntry {
+                slot,
+                parent_slot: entry_a.slot,
+                output_branch: 0,
+                depth: 1,
+                child_lock: causal.child_lock,
+                sender_pubkey: causal.sender_pubkey,
+                receiver_pubkey_hash: causal.receiver_pubkey_hash,
+                change_pubkey_hash: None,
+                causal_sig: causal.causal_sig,
+                root_mig_sig: None,
+                encrypted_payload: [0x22; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                pow_nonce,
+            }
+        };
+        let child_a = mk_child(0xC1, 0x51, &alice_sk);
+        let child_b = mk_child(0xC2, 0x52, &mallory_sk);
+
+        // 1. Mallory tries to launder unhealed LOCK_CONFLICTS [child_B] without any QC -> MUST FAIL 422!
+        let err_pre = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt1,
+                    recipient_nonce: [0x51; 32],
+                    entries: vec![child_b.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err_pre, DbError::Http { status: 422, .. }));
+
+        // 2. Honest outage recovery submits [entry_a, child_a] + QC_rev1(entry_a) -> MUST HEAL (200 ok)
+        let (code_heal, val_heal) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt1,
+                    recipient_nonce: [0x52; 32],
+                    entries: vec![
+                        entry_a.to_wire_hex().unwrap(),
+                        child_a.to_wire_hex().unwrap(),
+                    ],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![qc_rev1_a],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(code_heal, 200);
+        assert_eq!(val_heal["status"], "ok");
+
+        // 3. Even after healing, Mallory's losing child_b (against entry_b) MUST STILL FAIL 422!
+        let _ = entry_b;
+        let err_post = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt1,
+                    recipient_nonce: [0x53; 32],
+                    entries: vec![child_b.to_wire_hex().unwrap()],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err_post, DbError::Http { status: 422, .. }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_test_entry_at_depth(
+        aid: [u8; 32],
+        slot: [u8; 32],
+        parent_slot: [u8; 32],
+        depth: u32,
+        cb: u8,
+        sender: &SigningKey,
+        recv: &SigningKey,
+        creator_mig_sk: Option<&SigningKey>,
+        pow_bits: u32,
+    ) -> humoco_proto::LockEntry {
+        let mut causal = humoco_proto::CausalOutputProof {
+            anchor_id: aid,
+            slot,
+            parent_slot,
+            output_branch: 0,
+            depth,
+            child_lock: [cb; 32],
+            sender_pubkey: sender.verifying_key().to_bytes(),
+            receiver_pubkey_hash: humoco_proto::hash_pubkey_sha3(&recv.verifying_key().to_bytes()),
+            change_pubkey_hash: None,
+            causal_sig: [0; 64],
+        };
+        causal.causal_sig = sender.sign(&causal.digest().unwrap()).to_bytes();
+        let root_mig_sig = creator_mig_sk.map(|cm| {
+            let dig = humoco_proto::compute_root_mig_auth_digest(
+                &aid,
+                &slot,
+                &sender.verifying_key().to_bytes(),
+            );
+            cm.sign(&dig).to_bytes()
+        });
+        humoco_proto::LockEntry {
+            slot,
+            parent_slot,
+            output_branch: 0,
+            depth,
+            child_lock: causal.child_lock,
+            sender_pubkey: causal.sender_pubkey,
+            receiver_pubkey_hash: causal.receiver_pubkey_hash,
+            change_pubkey_hash: None,
+            causal_sig: causal.causal_sig,
+            root_mig_sig,
+            encrypted_payload: [0x22; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+            pow_nonce: humoco_proto::solve_lock_pow(
+                &slot,
+                &causal.child_lock,
+                depth,
+                pow_bits,
+                0,
+                500_000,
+            )
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn test_rogue_qc_rev1_rejected_on_clean_slot_and_fresh_rev2_conflict() {
+        let now = 1_795_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let (
+            _d1,
+            _d2,
+            _d3,
+            db1,
+            _db2,
+            _db3,
+            aid,
+            _rev1,
+            rev2,
+            creator_mig_sk,
+            _alice_sk,
+            mallory_sk,
+            sk1,
+            sk2,
+            _,
+        ) = build_two_rev_outage_fixture(now, quarter);
+        let leaf_sk = SigningKey::from_bytes(&[131u8; 32]);
+        let r0_sk = SigningKey::from_bytes(&[125u8; 32]);
+        let bkt1 = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+        let slot_clean = derive_slot(&aid, &[0xB1; 32]);
+
+        // Clean LOCK_ENTRIES slot[0xB1]: rogue_rev1 QC MUST NOT promote/heal in Rev 2!
+        let alt_clean = mk_test_entry_at_depth(
+            aid,
+            slot_clean,
+            [0; 32],
+            0,
+            0x39,
+            &r0_sk,
+            &mallory_sk,
+            Some(&creator_mig_sk),
+            cfg.lock.pow_base_bits,
+        );
+        let child_clean = mk_test_entry_at_depth(
+            aid,
+            derive_slot(&aid, &[0xD1; 32]),
+            slot_clean,
+            1,
+            0x40,
+            &mallory_sk,
+            &leaf_sk,
+            None,
+            cfg.lock.pow_base_bits,
+        );
+        let eh = alt_clean.entry_hash().unwrap();
+        let mk_r = |sk: &SigningKey| -> LockReceipt {
+            let lp = sk.verifying_key().to_bytes();
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub: lp,
+                bucket: derive_bucket(&aid, &lp),
+                slot: alt_clean.slot,
+                child_lock: alt_clean.child_lock,
+                entry_hash: eh,
+                retain_until_quarter: quarter,
+                manifest_revision: 1,
+                write_seq: 1,
+                bucket_head: [0x11; 32],
+                recipient_nonce: [0x12; 32],
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            r
+        };
+        let rogue_clean_qc = QuorumCertificate {
+            slot: alt_clean.slot,
+            child_lock: alt_clean.child_lock,
+            receipts: vec![mk_r(&sk1), mk_r(&sk2)],
+        };
+        let (code_clean, val_clean) = db1
+            .process_lock_batch(
+                &cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt1,
+                    recipient_nonce: [0x61; 32],
+                    entries: vec![
+                        alt_clean.to_wire_hex().unwrap(),
+                        child_clean.to_wire_hex().unwrap(),
+                    ],
+                    manifest: None,
+                    genesis_ticket: None,
+                    known_head_receipt: None,
+                    quorum_certificates: vec![rogue_clean_qc],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(code_clean, 200);
+        assert_eq!(val_clean["status"], "conflict");
+    }
+
+    #[test]
+    fn test_fresh_rev2_conflict_origin_rev2_blocks_rogue_qc_rev1() {
+        let now = 1_795_000_000u64;
+        let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+        let cfg = Config::default();
+        let mut cfg_fast = cfg.clone();
+        cfg_fast.lock.proposal_timelock_secs = 0;
+        let (
+            _d1,
+            _d2,
+            _d3,
+            db1,
+            db2,
+            db3,
+            aid,
+            _rev1,
+            rev2,
+            creator_mig_sk,
+            alice_sk,
+            mallory_sk,
+            sk1,
+            sk2,
+            _,
+        ) = build_two_rev_outage_fixture(now, quarter);
+        let r0_sk = SigningKey::from_bytes(&[125u8; 32]);
+        let bkt1 = derive_bucket(&aid, &rev2.servers[0].lock_pub);
+        let bkt2 = derive_bucket(&aid, &rev2.servers[1].lock_pub);
+        let bkt3 = derive_bucket(&aid, &rev2.servers[2].lock_pub);
+
+        let slot_e1 = derive_slot(&aid, &[0xE1; 32]);
+        let fresh_a = mk_test_entry_at_depth(
+            aid,
+            slot_e1,
+            [0; 32],
+            0,
+            0x71,
+            &r0_sk,
+            &alice_sk,
+            Some(&creator_mig_sk),
+            cfg_fast.lock.pow_base_bits,
+        );
+        let fresh_b = mk_test_entry_at_depth(
+            aid,
+            slot_e1,
+            [0; 32],
+            0,
+            0x72,
+            &r0_sk,
+            &mallory_sk,
+            Some(&creator_mig_sk),
+            cfg_fast.lock.pow_base_bits,
+        );
+        for (db, bkt, entry) in [
+            (&db1, bkt1, &fresh_a),
+            (&db2, bkt2, &fresh_b),
+            (&db3, bkt3, &fresh_b),
+        ] {
+            let (code, _) = db
+                .process_lock_batch(
+                    &cfg_fast,
+                    LockBatchRequest {
+                        anchor_id: aid,
+                        bucket: bkt,
+                        recipient_nonce: [0x63; 32],
+                        entries: vec![entry.to_wire_hex().unwrap()],
+                        manifest: None,
+                        genesis_ticket: None,
+                        known_head_receipt: None,
+                        quorum_certificates: Vec::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(code, 200);
+        }
+
+        let mut prop_2_3 = humoco_proto::MigrationProposal {
+            anchor_id: aid,
+            from_rev: 2,
+            to_rev: 3,
+            new_threshold: 2,
+            new_servers: rev2.servers.clone(),
+            new_successors: Vec::new(),
+            retain_until_quarter: quarter,
+            proposed_at: now + 1,
+            initiator: humoco_proto::ProposalInitiator::Creator,
+            proposer_sig: None,
+            cosigner_cosigs: Vec::new(),
+        };
+        prop_2_3.proposer_sig = Some(
+            creator_mig_sk
+                .sign(&prop_2_3.core_digest().unwrap())
+                .to_bytes(),
+        );
+        let mut snaps = Vec::new();
+        for db in [&db1, &db2, &db3] {
+            let (_, v) = db
+                .process_lock_freeze(
+                    &cfg_fast,
+                    crate::lock_rotation::LockFreezeRequest::Propose {
+                        proposal: prop_2_3.clone(),
+                        current_manifest: Some(rev2.clone()),
+                    },
+                    now + 2,
+                )
+                .unwrap();
+            snaps.push(
+                serde_json::from_value::<humoco_proto::SnapshotExport>(
+                    v["snapshot_export"].clone(),
+                )
+                .unwrap(),
+            );
+        }
+        let eh_a = fresh_a.entry_hash().unwrap();
+        let mk_r1 = |sk: &SigningKey| -> LockReceipt {
+            let lp = sk.verifying_key().to_bytes();
+            let mut r = LockReceipt {
+                kind: LockReceiptKind::FirstWrite,
+                lock_pub: lp,
+                bucket: derive_bucket(&aid, &lp),
+                slot: fresh_a.slot,
+                child_lock: fresh_a.child_lock,
+                entry_hash: eh_a,
+                retain_until_quarter: quarter,
+                manifest_revision: 1,
+                write_seq: 1,
+                bucket_head: [0x11; 32],
+                recipient_nonce: [0x12; 32],
+                sig: [0; 64],
+            };
+            r.sig = sk.sign(&r.digest()).to_bytes();
+            r
+        };
+        let rogue_rev1_qc = QuorumCertificate {
+            slot: fresh_a.slot,
+            child_lock: fresh_a.child_lock,
+            receipts: vec![mk_r1(&sk1), mk_r1(&sk2)],
+        };
+        let (imp_code, _) = db1
+            .process_lock_import(
+                &cfg_fast,
+                crate::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: rev2.clone(),
+                    proposal: prop_2_3,
+                    snapshots: snaps,
+                    quorum_certificates: vec![rogue_rev1_qc],
+                },
+                now + 3,
+            )
+            .unwrap();
+        assert_eq!(imp_code, 200);
+        let rt = db1.raw_db().begin_read().unwrap();
+        let ctbl = rt.open_table(LOCK_CONFLICTS).unwrap();
+        let kf = bucket_slot_key(&hex::encode(bkt1), &hex::encode(fresh_a.slot));
+        let fresh_decoded = crate::lock_rotation::LockEntryStorageExt::decode_conflict_group(
+            ctbl.get(kf.as_str()).unwrap().unwrap().value(),
+        )
+        .unwrap();
+        assert_eq!(fresh_decoded.origin_rev, 2);
+        assert_eq!(fresh_decoded.resolved_winner, None);
+        assert_eq!(fresh_decoded.entries.len(), 2);
     }
 }

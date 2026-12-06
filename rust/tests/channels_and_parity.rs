@@ -258,8 +258,7 @@ async fn test_1_wire_parity_and_delete_account() {
     let media_id = sha256_hex(b"blob-1");
     let media_bytes = b"encrypted-webp-payload".to_vec();
     let mut req_m = srv.client.put(format!("{}/sync", srv.base_url));
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &media_id, now, &media_bytes)
-    {
+    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &media_id, now, &media_bytes) {
         req_m = req_m.header(k, v);
     }
     assert_eq!(
@@ -830,11 +829,8 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let empty_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message("PUT", "card", now,
-                    &reused_nonce_empty,
-                    &sha256_hex(b""),
-                )
-                .as_bytes(),
+                parse_member_message("PUT", "card", now, &reused_nonce_empty, &sha256_hex(b""))
+                    .as_bytes(),
             )
             .to_bytes(),
     );
@@ -860,7 +856,10 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let ok_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message("PUT", "card", now,
+                parse_member_message(
+                    "PUT",
+                    "card",
+                    now,
                     &reused_nonce_empty,
                     &sha256_hex(&ok_payload),
                 )
@@ -893,7 +892,10 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let big_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message("PUT", "wot", now,
+                parse_member_message(
+                    "PUT",
+                    "wot",
+                    now,
                     &reused_nonce_big,
                     &sha256_hex(&too_big_wot),
                 )
@@ -923,7 +925,10 @@ async fn test_s04_auth_rate_limit_ordering_and_put_streaming_validation() {
     let small_sig = hex::encode(
         friend_sk
             .sign(
-                parse_member_message("PUT", "wot", now,
+                parse_member_message(
+                    "PUT",
+                    "wot",
+                    now,
                     &reused_nonce_big,
                     &sha256_hex(&small_wot),
                 )
@@ -1973,8 +1978,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
     // 3. SYNC-S03-08: Unauthorized DELETE media (single & bulk) returns 403
     let del_media_id = sha256_hex(b"missing-blob");
     let mut r_del_unauth_single = srv.client.delete(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&stranger_sk, "DELETE", "media", &del_media_id, now, b"")
-    {
+    for (k, v) in sign_member_headers(&stranger_sk, "DELETE", "media", &del_media_id, now, b"") {
         r_del_unauth_single = r_del_unauth_single.header(k, v);
     }
     assert_eq!(
@@ -2010,8 +2014,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
 
     let b_mid = sha256_hex(b"backup-only-media");
     let mut r_backup_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&backup_sk, "PUT", "media", &b_mid, now, b"backup-media")
-    {
+    for (k, v) in sign_member_headers(&backup_sk, "PUT", "media", &b_mid, now, b"backup-media") {
         r_backup_media = r_backup_media.header(k, v);
     }
     assert_eq!(
@@ -2073,10 +2076,7 @@ async fn test_audit_decisions_cluster2_auth_permissions_and_ttl() {
 
     let m_mid = sha256_hex(b"explicit-media-blob");
     let mut r_exp_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&media_sk, "PUT", "media", &m_mid,
-        now,
-        b"explicit-media",
-    ) {
+    for (k, v) in sign_member_headers(&media_sk, "PUT", "media", &m_mid, now, b"explicit-media") {
         r_exp_media = r_exp_media.header(k, v);
     }
     assert_eq!(
@@ -2528,7 +2528,11 @@ async fn test_audit_decisions_cluster4_revoke_and_delete_account_parity() {
 
     let parity_media_id = sha256_hex(b"parity-media-01");
     let mut req_media = srv.client.put(format!("{}/sync.php", srv.base_url));
-    for (k, v) in sign_member_headers(&user_sk, "PUT", "media", &parity_media_id,
+    for (k, v) in sign_member_headers(
+        &user_sk,
+        "PUT",
+        "media",
+        &parity_media_id,
         now,
         b"media-blob",
     ) {
@@ -2619,7 +2623,11 @@ async fn test_parity_zero_media_caps_and_zero_rotation_timestamps() {
         .unwrap();
     let existing_media_id = sha256_hex(b"existing-media-blob");
     let existing_bytes = vec![0xABu8; 64];
-    let put_existing_hdrs = sign_member_headers(&user_sk, "PUT", "media", &existing_media_id,
+    let put_existing_hdrs = sign_member_headers(
+        &user_sk,
+        "PUT",
+        "media",
+        &existing_media_id,
         now,
         &existing_bytes,
     );
@@ -2759,7 +2767,10 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
         let sig = hex::encode(admin_sk.sign(msg.as_bytes()).to_bytes());
         let resp = srv
             .client
-            .put(format!("{}/sync.php?members&channel={}", srv.base_url, delta_ch))
+            .put(format!(
+                "{}/sync.php?members&channel={}",
+                srv.base_url, delta_ch
+            ))
             .header("X-Drop-Pubkey", &admin_pk)
             .header("X-Drop-Timestamp", now.to_string())
             .header("X-Drop-Nonce", &nonce)
@@ -2806,7 +2817,12 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
         .unwrap();
     assert_eq!(head_resp.status().as_u16(), 200);
     assert_eq!(
-        head_resp.headers().get("X-Drop-Authorized").unwrap().to_str().unwrap(),
+        head_resp
+            .headers()
+            .get("X-Drop-Authorized")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "true"
     );
     let drop_channels = head_resp
@@ -2829,13 +2845,21 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
             req = req.header(k, v);
         }
         assert_eq!(
-            req.body(body.to_vec()).send().await.unwrap().status().as_u16(),
+            req.body(body.to_vec())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
             200,
             "PUT {ch} must succeed via inheritance"
         );
         let static_get = srv
             .client
-            .get(format!("{}/humoco_sync_data/{}.{}.bin", srv.base_url, member_pk, ch))
+            .get(format!(
+                "{}/humoco_sync_data/{}.{}.bin",
+                srv.base_url, member_pk, ch
+            ))
             .send()
             .await
             .unwrap();

@@ -180,13 +180,21 @@ function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool 
     if ((int)($prev['threshold'] ?? 0) >= 2 && (int)($prop['new_threshold'] ?? 0) < 2) {
         return false;
     }
-    if ($gCnt > 0 && (int)$prop['new_threshold'] < (int)$prev['threshold'] && ($init['kind'] !== 'creator' || count($signedG) < $gCnt)) {
-        return false;
-    }
-    if (count($signedG) < $gCnt && $gCnt > 0) {
+    if ($gCnt > 0 && ($init['kind'] !== 'creator' || count($signedG) < $gCnt)) {
+        if ((int)$prop['new_threshold'] !== (int)$prev['threshold']) return false;
         $pCnt = count(array_filter($prev['servers'], static fn($s) => $s['nominated_by'] === 'creator'));
         $nCnt = count(array_filter($newSrvs, static fn($s) => $s['nominated_by'] === 'creator'));
         if ($nCnt > $pCnt) return false;
+        $emergencyTakeover = $init['kind'] !== 'creator'
+            && count($signedG) === $gCnt
+            && $nCnt === 0
+            && count($newSrvs) === (int)$prev['threshold']
+            && count($newSrvs) <= count($prev['servers']);
+        for ($gi = 0; $gi < $gCnt; $gi++) {
+            $pGCnt = count(array_filter($prev['servers'], static fn($s) => ($s['nominated_by']['cosigner'] ?? -1) === $gi));
+            $nGCnt = count(array_filter($newSrvs, static fn($s) => ($s['nominated_by']['cosigner'] ?? -1) === $gi));
+            if ($nGCnt > $pGCnt && !$emergencyTakeover) return false;
+        }
     }
     return true;
 }
@@ -298,7 +306,10 @@ function lock_freeze_state_hash(string $a32, int $fromRev, array $entries, array
     foreach ($entries as $e) $sItems[] = [$e['slot'], $e['entryHash']];
     usort($sItems, static fn($a, $b) => strcmp($a[0], $b[0]) ?: strcmp($a[1], $b[1]));
     $cItems = [];
-    foreach ($conflicts as $grp) {
+    foreach ($conflicts as $grpObj) {
+        $oRev = $grpObj['origin_rev'] ?? 0;
+        $grp = $grpObj['entries'] ?? [];
+        if (!is_int($oRev) || $oRev < 1 || $oRev > $fromRev) lock_fail(400, 'Conflict group origin_rev out of bounds');
         $hs = []; $sl32 = null;
         foreach ($grp as $e) {
             $sl32 = $sl32 ?? $e['slot'];
@@ -307,14 +318,17 @@ function lock_freeze_state_hash(string $a32, int $fromRev, array $entries, array
         }
         if ($sl32 === null) lock_fail(400, 'Empty conflict group');
         usort($hs, 'strcmp');
-        $cItems[] = [$sl32, array_values(array_unique($hs))];
+        $cItems[] = [$sl32, $oRev, array_values(array_unique($hs))];
     }
-    usort($cItems, static fn($a, $b) => strcmp($a[0], $b[0]));
+    usort($cItems, static fn($a, $b) => strcmp($a[0], $b[0]) ?: ($a[1] <=> $b[1]));
+    for ($ci = 1; $ci < count($cItems); $ci++) {
+        if ($cItems[$ci - 1][0] === $cItems[$ci][0]) lock_fail(400, 'Duplicate conflict slot in freeze state');
+    }
     $pre = 'HUMOCO_FREEZE_STATE_V1' . $a32 . pack('P', $fromRev) . pack('P', count($sItems));
     foreach ($sItems as [$s, $eh]) $pre .= $s . $eh;
     $pre .= pack('P', count($cItems));
-    foreach ($cItems as [$s, $hs]) {
-        $pre .= $s . pack('P', count($hs));
+    foreach ($cItems as [$s, $oRev, $hs]) {
+        $pre .= $s . pack('P', $oRev) . pack('P', count($hs));
         foreach ($hs as $h) $pre .= $h;
     }
     return hash('sha256', $pre, true);
@@ -330,8 +344,14 @@ function lock_export_snapshot(array $keys, array $p, array $b, string $bucketHex
         $entriesHex[] = $h;
         $entries[] = lock_parse_entry($h);
     }
-    $confGroupsHex = array_values($b['conflicts'] ?? []);
-    $conflicts = array_map(static fn($g) => array_map('lock_parse_entry', $g), $confGroupsHex);
+    $confExports = [];
+    $conflicts = [];
+    foreach (array_values($b['conflicts'] ?? []) as $cg) {
+        $oRev = (int)($cg['origin_rev'] ?? $fromRev);
+        $cHexes = $cg['entries'] ?? [];
+        $confExports[] = ['origin_rev' => $oRev, 'entries' => $cHexes];
+        $conflicts[] = ['origin_rev' => $oRev, 'entries' => array_map('lock_parse_entry', $cHexes)];
+    }
     $a32 = hex2bin($b['anchor_id']);
     $stHash = lock_freeze_state_hash($a32, $fromRev, $entries, $conflicts);
     $brsHex = $b['bound_root_slot'] ?? null;
@@ -346,7 +366,7 @@ function lock_export_snapshot(array $keys, array $p, array $b, string $bucketHex
             'proposal_hash' => $propHash32 !== null ? bin2hex($propHash32) : null, 'frozen_at' => $frozenAt, 'expires_at' => $expiresAt,
             'lock_pub' => $keys['pkHex'], 'sig' => bin2hex(lock_sign($keys['sk64'], hash('sha256', $snapPre, true))),
         ],
-        'entries' => $entriesHex, 'conflicts' => $confGroupsHex,
+        'entries' => $entriesHex, 'conflicts' => $confExports,
     ];
 }
 
@@ -623,7 +643,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     $oldC = $histComms[count($histComms) - 1];
     if (count($snaps) < $oldC['threshold']) lock_fail(400, 'Fewer than Q_old freeze snapshots supplied');
     $pHash32 = lock_proposal_digest($prop); $pHashHex = bin2hex($pHash32);
-    $seenSrv = []; $matured = 0; $candBySlot = []; $boundRootHex = null;
+    $seenSrv = []; $matured = 0; $candBySlot = []; $exportOrigins = []; $boundRootHex = null;
 
     foreach ($snaps as $exp) {
         if (!is_array($exp)) lock_fail(400, 'Invalid FreezeSnapshot');
@@ -656,7 +676,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         if (!array_key_exists('entries', $exp) || !array_key_exists('conflicts', $exp)) lock_fail(400, 'Invalid FreezeSnapshot entry lists');
         $expEntries = $exp['entries']; $expConflicts = $exp['conflicts'];
         if (!is_array($expEntries) || !is_array($expConflicts) || !array_is_list($expEntries) || !array_is_list($expConflicts)) lock_fail(400, 'Invalid FreezeSnapshot entry lists');
-        $parsedE = []; $parsedC = [];
+        $parsedE = []; $parsedC = []; $slotOrigins = [];
         $addCand = static function (array $e) use (&$candBySlot, $cfg): void {
             $eh = $e['entryHash'];
             if (!isset($candBySlot[$eh])) {
@@ -669,12 +689,14 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         };
         foreach ($expEntries as $h) { $e = is_string($h) ? lock_parse_entry($h) : null; if ($e === null) lock_fail(400, 'Corrupted snapshot entry'); $parsedE[] = $e; $addCand($e); }
         foreach ($expConflicts as $grp) {
-            if (!is_array($grp) || !array_is_list($grp)) lock_fail(400, 'Corrupted snapshot conflict group');
+            if (!is_array($grp) || !isset($grp['origin_rev'], $grp['entries']) || !is_int($grp['origin_rev']) || !is_array($grp['entries']) || !array_is_list($grp['entries'])) lock_fail(400, 'Corrupted snapshot conflict group');
             $pg = [];
-            foreach ($grp as $h) { $e = is_string($h) ? lock_parse_entry($h) : null; if ($e === null) lock_fail(400, 'Corrupted conflict entry'); $pg[] = $e; $addCand($e); }
-            $parsedC[] = $pg;
+            foreach ($grp['entries'] as $h) { $e = is_string($h) ? lock_parse_entry($h) : null; if ($e === null) lock_fail(400, 'Corrupted conflict entry'); $pg[] = $e; $addCand($e); }
+            if (isset($pg[0])) $slotOrigins[$pg[0]['slot']] = $grp['origin_rev'];
+            $parsedC[] = ['origin_rev' => $grp['origin_rev'], 'entries' => $pg];
         }
         if (lock_freeze_state_hash($a32, (int)$sn['from_rev'], $parsedE, $parsedC) !== $ssh) lock_fail(400, 'FreezeSnapshot state_hash mismatch');
+        $exportOrigins[] = $slotOrigins;
     }
     if ($matured < $oldC['threshold']) lock_fail(409, 'Proposal 72h timelock has not elapsed across Q_old freeze snapshots');
 
@@ -699,21 +721,41 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     }
     if ($hasRootEntry && $boundRootHex === null && !empty($m['authority']['cosigner_mig_pubs'])) lock_fail(400, 'Cosigner import with root entries requires bound_root_slot');
 
-    $qcs = $req['quorum_certificates']; $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision']; $activeComm = $histComms[count($histComms) - 1] ?? null;
+    $qcs = $req['quorum_certificates']; $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision'];
+    $oldN = count($oldC['members']); $oldQ = (int)$oldC['threshold'];
+    $fBoth = min(max(0, 2 * $oldQ - $oldN - 1), max(0, $oldN - $oldQ));
+    $slotOriginRevs = [];
+    foreach (array_keys($verified) as $slot32) {
+        $votes = [];
+        foreach ($exportOrigins as $so) { $votes[] = $so[$slot32] ?? $activeRev; }
+        sort($votes, SORT_NUMERIC);
+        $slotOriginRevs[$slot32] = $votes[max(0, count($votes) - 1 - $fBoth)];
+    }
+    $entryHasQcAtRev = static function (array $e, int $rev) use ($histComms, $qcs, $a32, $q, $activeRev): bool {
+        $commR = $histComms[$rev - 1] ?? null;
+        if ($commR === null || ($rev < $activeRev && (int)$commR['threshold'] < 2)) return false;
+        $slotHex = bin2hex($e['slot']); $clHex = bin2hex($e['childLock']);
+        foreach ($qcs as $qc) {
+            if (!is_array($qc)) lock_fail(400, 'Invalid QuorumCertificate');
+            if (($qc['slot'] ?? '') === $slotHex && ($qc['child_lock'] ?? '') === $clHex && lock_qc_matches_entry($qc, $e, $commR, $a32, $q, $rev)) return true;
+        }
+        return false;
+    };
     $postQc = [];
     foreach ($verified as $slot32 => $list) {
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
         if (count($list) === 1) { $postQc[] = $list[0]; continue; }
-        $winner = null; $slotHex = bin2hex($slot32);
-        foreach ($list as $e) {
-            $clHex = bin2hex($e['childLock']);
-            foreach ($qcs as $qc) {
-                if (!is_array($qc)) lock_fail(400, 'Invalid QuorumCertificate');
-                if (($qc['slot'] ?? '') !== $slotHex || ($qc['child_lock'] ?? '') !== $clHex) continue;
-                if ($activeComm !== null && lock_qc_matches_entry($qc, $e, $activeComm, $a32, $q, $activeRev)) { $winner = $e; break 2; }
+        $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
+        $winner = null; $ambig = false;
+        for ($r = $activeRev; $r >= $oRev; $r--) {
+            $matches = [];
+            foreach ($list as $e) {
+                if ($entryHasQcAtRev($e, $r)) $matches[] = $e;
             }
+            if (count($matches) === 1) { $winner = $matches[0]; break; }
+            if (count($matches) >= 2) { $ambig = true; break; }
         }
-        if ($winner !== null) $postQc[] = $winner;
+        if ($winner !== null && !$ambig) $postQc[] = $winner;
         else foreach ($list as $e) $postQc[] = $e;
     }
 
@@ -721,23 +763,17 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
 
     // Stage 2b (#7a/#7c): collect QC-backed (parent_eh, output_branch) -> min(slot) across ALL sorted postQc entries
     $qcBranchSlot = [];
-    if ($activeComm !== null) {
-        foreach ($postQc as $e) {
-            if ($e['depth'] === 0) continue;
-            $slotHex = bin2hex($e['slot']); $clHex = bin2hex($e['childLock']);
-            $hasQc = false;
-            foreach ($qcs as $qc) {
-                if (!is_array($qc)) lock_fail(400, 'Invalid QuorumCertificate');
-                if (($qc['slot'] ?? '') === $slotHex && ($qc['child_lock'] ?? '') === $clHex
-                    && lock_qc_matches_entry($qc, $e, $activeComm, $a32, $q, $activeRev)) {
-                    $hasQc = true; break;
-                }
-            }
-            if ($hasQc) {
-                foreach ($matchedParents[$e['entryHash']] ?? [] as $candPar) {
-                    $qcK = $candPar . ':' . $e['ob'];
-                    if (!isset($qcBranchSlot[$qcK])) $qcBranchSlot[$qcK] = $e['slot'];
-                }
+    foreach ($postQc as $e) {
+        if ($e['depth'] === 0) continue;
+        $oRev = $slotOriginRevs[$e['slot']] ?? $activeRev;
+        $hasQc = false;
+        for ($r = $activeRev; $r >= $oRev; $r--) {
+            if ($entryHasQcAtRev($e, $r)) { $hasQc = true; break; }
+        }
+        if ($hasQc) {
+            foreach ($matchedParents[$e['entryHash']] ?? [] as $candPar) {
+                $qcK = $candPar . ':' . $e['ob'];
+                if (!isset($qcBranchSlot[$qcK])) $qcBranchSlot[$qcK] = $e['slot'];
             }
         }
     }
@@ -773,7 +809,8 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             // while keeping all surviving non-QC slots in $slotsResolved.
             if (!isset($outClaims[$k])) $outClaims[$k] = $sH;
         }
-        $slotsResolved[$slot32] = (count($list) === 1) ? ['single', $list[0]] : ['conflict', $list];
+        $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
+        $slotsResolved[$slot32] = (count($list) === 1) ? ['single', $list[0]] : ['conflict', $oRev, $list];
     }
 
     $impBrsBytes = $boundRootHex !== null ? ("\x01" . hex2bin($boundRootHex)) : "\x00";
@@ -781,7 +818,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     foreach ($slotsResolved as $s32 => $item) {
         $impPre .= $s32;
         if ($item[0] === 'single') $impPre .= "\x01" . $item[1]['entryHash'];
-        else { $impPre .= "\x02" . pack('P', count($item[1])); foreach ($item[1] as $e) $impPre .= $e['entryHash']; }
+        else { $impPre .= "\x02" . pack('P', $item[1]) . pack('P', count($item[2])); foreach ($item[2] as $e) $impPre .= $e['entryHash']; }
     }
     $impHash32 = hash('sha256', $impPre, true); $impHashHex = bin2hex($impHash32); $aHex = $req['anchor_id'];
     $b32 = hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $keys['pk32'], true); $bHex = bin2hex($b32); $qStr = lock_format_quarter($q);
@@ -839,10 +876,14 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
                     $bh = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . $bh . pack('P', $ws) . $s32 . $e['entryHash'], true);
                 }
             } else {
-                $e0 = $item[1][0]; $fHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $s32 . $keys['pk32']);
+                $e0 = $item[2][0]; $fHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $s32 . $keys['pk32']);
                 if (!lock_atomic_write("{$slotDir}/{$fHex}.lock", $e0['wire'])) lock_fail(500, 'Failed to persist conflict slot');
                 $keptFiles["{$fHex}.lock"] = true;
-                $newConflicts[$sHex] = array_map(static fn($e) => $e['hex'], $item[1]);
+                $newConflicts[$sHex] = [
+                    'origin_rev' => $item[1],
+                    'resolved_winner' => null,
+                    'entries' => array_map(static fn($e) => $e['hex'], $item[2]),
+                ];
             }
         }
         $fState = 'active';

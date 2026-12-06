@@ -1515,7 +1515,8 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
 
     let bkt1 = humoco_proto::derive_bucket(&aid, &s1.state.db.lock_pubkey_bytes().unwrap());
     let tkt1 = issue_pow_ticket_db(&s1, aid, quarter, t0);
-    s1.state
+    let (_, v_s1) = s1
+        .state
         .db
         .process_lock_batch(
             &s1.state.config,
@@ -1532,6 +1533,37 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
             t0,
         )
         .unwrap();
+
+    let bkt2 = humoco_proto::derive_bucket(&aid, &s2.state.db.lock_pubkey_bytes().unwrap());
+    let tkt2 = issue_pow_ticket_db(&s2, aid, quarter, t0);
+    let (_, v_s2) = s2
+        .state
+        .db
+        .process_lock_batch(
+            &s2.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: bkt2,
+                recipient_nonce: [0x53; 32],
+                entries: vec![e0.to_wire_hex().unwrap(), e1_a.to_wire_hex().unwrap()],
+                manifest: Some(man.clone()),
+                genesis_ticket: Some(tkt2),
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            t0,
+        )
+        .unwrap();
+    let qc_e1_a = humoco_proto::QuorumCertificate {
+        slot: e1_a.slot,
+        child_lock: e1_a.child_lock,
+        receipts: vec![
+            serde_json::from_value::<humoco_proto::LockReceipt>(v_s1["receipts"][1].clone())
+                .unwrap(),
+            serde_json::from_value::<humoco_proto::LockReceipt>(v_s2["receipts"][1].clone())
+                .unwrap(),
+        ],
+    };
 
     let bkt3 = humoco_proto::derive_bucket(&aid, &s3.state.db.lock_pubkey_bytes().unwrap());
     let tkt3 = issue_pow_ticket_db(&s3, aid, quarter, t0);
@@ -1667,8 +1699,31 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
         .unwrap();
     assert_eq!(conflicts.get(&hex::encode(e1_a.slot)).unwrap().len(), 2);
 
-    // Partial-batch POST ?lock: [e2_child_of_a (causal parent is in LOCK_CONFLICTS!), e1_c (hits LOCK_CONFLICTS)]
-    // -> e2_child_of_a commits (inode 3) while e1_c triggers ConflictSeen!
+    // Unhealed LOCK_CONFLICTS MUST reject child without QC (Mallory [child_B] guard -> 422),
+    // while supplying qc_e1_a heals e1_a cleanly: e2_child_of_a commits (inode 3) and e1_c triggers ConflictSeen!
+    let err_unhealed = s5
+        .state
+        .db
+        .process_lock_batch(
+            &s5.state.config,
+            humoco_sync_server::locks::LockBatchRequest {
+                anchor_id: aid,
+                bucket: bkt5,
+                recipient_nonce: [0x54; 32],
+                entries: vec![e2_child_of_a.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: Vec::new(),
+            },
+            t_mature + 9,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_unhealed,
+        humoco_sync_server::db::DbError::Http { status: 422, .. }
+    ));
+
     let (batch_code, batch_val) = s5
         .state
         .db
@@ -1685,7 +1740,7 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
                 manifest: None,
                 genesis_ticket: None,
                 known_head_receipt: None,
-                quorum_certificates: Vec::new(),
+                quorum_certificates: vec![qc_e1_a],
             },
             t_mature + 10,
         )

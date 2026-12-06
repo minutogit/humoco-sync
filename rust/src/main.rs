@@ -1348,13 +1348,16 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 .map(|h| LockEntry::from_wire_hex(h))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            let conflicts: Vec<Vec<LockEntry>> = exp
+            let conflicts: Vec<(u64, Vec<LockEntry>)> = exp
                 .conflicts
                 .iter()
                 .map(|g| {
-                    g.iter()
+                    let entries = g
+                        .entries
+                        .iter()
                         .map(|h| LockEntry::from_wire_hex(h))
-                        .collect::<Result<Vec<_>, _>>()
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok::<_, &'static str>((g.origin_rev, entries))
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;

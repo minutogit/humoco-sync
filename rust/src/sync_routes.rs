@@ -362,9 +362,9 @@ async fn handle_head(state: &AppState, headers: &HeaderMap) -> Response {
     }
 
     let channel = match optional_header_str(headers, "x-channel") {
-        Ok(Some(raw)) => match validate_channel(raw)
-            .or_else(|| (raw.trim() == "lock" && state.config.lock.enabled).then(|| "lock".to_string()))
-        {
+        Ok(Some(raw)) => match validate_channel(raw).or_else(|| {
+            (raw.trim() == "lock" && state.config.lock.enabled).then(|| "lock".to_string())
+        }) {
             Some(ch) => Some(ch),
             None => return json_error(StatusCode::BAD_REQUEST, "Invalid X-Channel"),
         },

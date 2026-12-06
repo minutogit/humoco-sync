@@ -4,9 +4,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use humoco_proto::{
     compute_bucket_init_head, compute_bucket_step_head, compute_freeze_state_hash,
     decode_hex_fixed, derive_bucket, derive_slot_file_id, format_quarter, resolve_import_union,
-    AnchorManifest, CommitteeSignature, CreatorHeartbeat, FreezeSnapshot, ImportAck, LockEntry,
-    LockPubKey, MigrationCert, MigrationProposal, MigrationVeto, ProposalInitiator,
-    QuorumCertificate, ResolvedSlot, SnapshotExport, LOCK_ENTRY_WIRE_LEN,
+    AnchorManifest, CommitteeSignature, ConflictGroupExport, CreatorHeartbeat, FreezeSnapshot,
+    ImportAck, LockEntry, LockPubKey, MigrationCert, MigrationProposal, MigrationVeto,
+    ProposalInitiator, QuorumCertificate, ResolvedSlot, SnapshotExport, LOCK_ENTRY_WIRE_LEN,
 };
 use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -51,22 +51,62 @@ pub(crate) fn effective_proposal_timelock_secs(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StoredConflictGroup {
+    pub(crate) origin_rev: u64,
+    #[serde(default)]
+    pub(crate) resolved_winner: Option<String>,
+    pub(crate) entries: Vec<String>,
+}
+
+pub(crate) struct DecodedConflictGroup {
+    pub(crate) origin_rev: u64,
+    pub(crate) resolved_winner: Option<[u8; 32]>,
+    pub(crate) entries: Vec<LockEntry>,
+}
+
+pub(crate) type ExportedBucketEntries = (Vec<LockEntry>, Vec<(u64, Vec<LockEntry>)>);
+
 pub(crate) struct LockEntryStorageExt;
 
 impl LockEntryStorageExt {
-    pub(crate) fn decode_conflict_group(raw: &[u8]) -> Result<Vec<LockEntry>, DbError> {
-        let hex_entries: Vec<String> = serde_json::from_slice(raw)?;
-        let mut out = Vec::with_capacity(hex_entries.len());
-        for hex_s in hex_entries {
+    pub(crate) fn decode_conflict_group(raw: &[u8]) -> Result<DecodedConflictGroup, DbError> {
+        let stored: StoredConflictGroup = serde_json::from_slice(raw)?;
+        if stored.origin_rev == 0 {
+            return Err(DbError::Backend(
+                "Corrupted LOCK_CONFLICTS origin_rev == 0".to_string(),
+            ));
+        }
+        let resolved_winner = match stored.resolved_winner.as_deref() {
+            Some(hex_s) => Some(decode_hex_fixed::<32>(hex_s).map_err(|err| {
+                DbError::Backend(format!("Corrupted LOCK_CONFLICTS resolved_winner: {err}"))
+            })?),
+            None => None,
+        };
+        let mut out = Vec::with_capacity(stored.entries.len());
+        for hex_s in stored.entries {
             let e = LockEntry::from_wire_hex(&hex_s).map_err(|err| {
                 DbError::Backend(format!("Corrupted LOCK_CONFLICTS entry: {err}"))
             })?;
             out.push(e);
         }
-        Ok(out)
+        Ok(DecodedConflictGroup {
+            origin_rev: stored.origin_rev,
+            resolved_winner,
+            entries: out,
+        })
     }
 
-    pub(crate) fn encode_conflict_group(entries: &[LockEntry]) -> Result<Vec<u8>, DbError> {
+    pub(crate) fn encode_conflict_group(
+        origin_rev: u64,
+        resolved_winner: Option<[u8; 32]>,
+        entries: &[LockEntry],
+    ) -> Result<Vec<u8>, DbError> {
+        if origin_rev == 0 {
+            return Err(DbError::Backend(
+                "Conflict group origin_rev must be >= 1".to_string(),
+            ));
+        }
         let mut hexes = Vec::with_capacity(entries.len());
         for entry in entries {
             hexes.push(
@@ -75,7 +115,12 @@ impl LockEntryStorageExt {
                     .map_err(|err| DbError::Backend(format!("Encode LockEntry failed: {err}")))?,
             );
         }
-        Ok(serde_json::to_vec(&hexes)?)
+        let stored = StoredConflictGroup {
+            origin_rev,
+            resolved_winner: resolved_winner.map(hex::encode),
+            entries: hexes,
+        };
+        Ok(serde_json::to_vec(&stored)?)
     }
 }
 
@@ -211,7 +256,7 @@ fn export_bucket_entries(
     entries_tbl: &impl ReadableTable<&'static str, &'static [u8]>,
     conflicts_tbl: &impl ReadableTable<&'static str, &'static [u8]>,
     bucket_hex: &str,
-) -> Result<(Vec<LockEntry>, Vec<Vec<LockEntry>>), DbError> {
+) -> Result<ExportedBucketEntries, DbError> {
     let prefix = bucket_entry_prefix(bucket_hex);
     let mut entries = Vec::new();
     for item in entries_tbl.iter()? {
@@ -233,7 +278,8 @@ fn export_bucket_entries(
     for item in conflicts_tbl.iter()? {
         let (k, v) = item?;
         if k.value().starts_with(&prefix) {
-            conflicts.push(LockEntryStorageExt::decode_conflict_group(v.value())?);
+            let cg = LockEntryStorageExt::decode_conflict_group(v.value())?;
+            conflicts.push((cg.origin_rev, cg.entries));
         }
     }
 
@@ -289,7 +335,7 @@ fn build_signed_snapshot_export(
         );
     }
     let mut hex_conflicts = Vec::with_capacity(conflicts.len());
-    for group in conflicts {
+    for (origin_rev, group) in conflicts {
         let mut g_hex = Vec::with_capacity(group.len());
         for e in group {
             g_hex.push(
@@ -297,7 +343,10 @@ fn build_signed_snapshot_export(
                     .map_err(|err| DbError::Backend(err.to_string()))?,
             );
         }
-        hex_conflicts.push(g_hex);
+        hex_conflicts.push(ConflictGroupExport {
+            origin_rev,
+            entries: g_hex,
+        });
     }
 
     Ok(SnapshotExport {
@@ -1187,8 +1236,12 @@ impl SyncDb {
                                 compute_bucket_step_head(&bucket_head, write_seq, slot, &eh);
                         }
                     }
-                    ResolvedSlot::Conflict(group) => {
-                        let encoded = LockEntryStorageExt::encode_conflict_group(group)?;
+                    ResolvedSlot::Conflict {
+                        origin_rev,
+                        entries: group,
+                    } => {
+                        let encoded =
+                            LockEntryStorageExt::encode_conflict_group(*origin_rev, None, group)?;
                         conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
                         let file_hex = hex::encode(derive_slot_file_id(slot, &lock_pub));
                         let f_key = file_index_key(&quarter_str, &bucket_hex, &file_hex);
@@ -1638,10 +1691,8 @@ impl SyncDb {
         for item in conflicts_tbl.iter()? {
             let (k, v) = item?;
             if let Some(slot_hex) = k.value().strip_prefix(&prefix) {
-                out.insert(
-                    slot_hex.to_string(),
-                    LockEntryStorageExt::decode_conflict_group(v.value())?,
-                );
+                let cg = LockEntryStorageExt::decode_conflict_group(v.value())?;
+                out.insert(slot_hex.to_string(), cg.entries);
             }
         }
         Ok(out)

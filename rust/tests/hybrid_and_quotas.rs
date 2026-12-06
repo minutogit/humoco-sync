@@ -628,10 +628,8 @@ async fn test_s03_nonce_boundary_and_public_account_integrity() {
         now,
     )
     .unwrap();
-    let mut victim_slot = sign_member_headers(&victim_sk, "PUT", "card", "",
-        now as i64,
-        b"secret-card",
-    );
+    let mut victim_slot =
+        sign_member_headers(&victim_sk, "PUT", "card", "", now as i64, b"secret-card");
     let mut put_req = srv.client.put(format!("{}/sync.php", srv.base_url));
     for (k, v) in victim_slot.drain(..) {
         put_req = put_req.header(k, v);
@@ -1288,13 +1286,7 @@ async fn test_s03_suspended_media_ttl_enforcement() {
     assert_eq!(cap_free.media_used_bytes, 0);
 
     let cap_obs_free = db
-        .head_capability(
-            base_cfg,
-            &observer_pk,
-            Some("media"),
-            Some(&m_free),
-            now,
-        )
+        .head_capability(base_cfg, &observer_pk, Some("media"), Some(&m_free), now)
         .unwrap();
     assert_eq!(
         cap_obs_free.slot_occupied,
@@ -1303,13 +1295,7 @@ async fn test_s03_suspended_media_ttl_enforcement() {
     );
 
     let cap_obs_pro = db
-        .head_capability(
-            base_cfg,
-            &observer_pk,
-            Some("media"),
-            Some(&m_pro),
-            now,
-        )
+        .head_capability(base_cfg, &observer_pk, Some("media"), Some(&m_pro), now)
         .unwrap();
     assert_eq!(
         cap_obs_pro.slot_occupied,
@@ -1662,7 +1648,11 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(friend_media_blob.clone());
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &friend_media_id,
+    for (k, v) in sign_member_headers(
+        &friend_sk,
+        "PUT",
+        "media",
+        &friend_media_id,
         ts,
         &friend_media_blob,
     ) {
@@ -1691,7 +1681,11 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(free_media_blob.clone());
-    for (k, v) in sign_member_headers(&free_sk, "PUT", "media", &free_media_id,
+    for (k, v) in sign_member_headers(
+        &free_sk,
+        "PUT",
+        "media",
+        &free_media_id,
         ts,
         &free_media_blob,
     ) {
@@ -1772,7 +1766,11 @@ async fn test_s09_f4_hybrid_admin_vs_registered_media_and_index_json() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(friend_media_blob.clone());
-    for (k, v) in sign_member_headers(&friend_sk, "PUT", "media", &friend_media_id,
+    for (k, v) in sign_member_headers(
+        &friend_sk,
+        "PUT",
+        "media",
+        &friend_media_id,
         ts,
         &friend_media_blob,
     ) {
@@ -1966,7 +1964,11 @@ async fn test_s09_f4_suspended_http_matrix_and_self_delete() {
         .client
         .put(format!("{}/sync.php", srv.base_url))
         .body(susp_media_blob.clone());
-    for (k, v) in sign_member_headers(&susp_sk, "PUT", "media", &susp_media_id,
+    for (k, v) in sign_member_headers(
+        &susp_sk,
+        "PUT",
+        "media",
+        &susp_media_id,
         ts,
         &susp_media_blob,
     ) {
@@ -2240,10 +2242,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         .client
         .put(format!("{}/sync.php", srv_pool.base_url))
         .body(free_blob1.clone());
-    for (k, v) in sign_member_headers(&pool_free_sk, "PUT", "media", &free_id1,
-        ts,
-        &free_blob1,
-    ) {
+    for (k, v) in sign_member_headers(&pool_free_sk, "PUT", "media", &free_id1, ts, &free_blob1) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 200);
@@ -2312,10 +2311,7 @@ async fn test_s09_f4_tight_global_storage_and_free_pool_eviction() {
         .client
         .put(format!("{}/sync.php", srv_pool.base_url))
         .body(free_blob2.clone());
-    for (k, v) in sign_member_headers(&pool_free_sk, "PUT", "media", &free_id2,
-        ts,
-        &free_blob2,
-    ) {
+    for (k, v) in sign_member_headers(&pool_free_sk, "PUT", "media", &free_id2, ts, &free_blob2) {
         req = req.header(k, v);
     }
     assert_eq!(req.send().await.unwrap().status().as_u16(), 507);
