@@ -801,10 +801,10 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
         }
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
-        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $conflictRewrite = [];
+        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $conflictRewrite = []; $bucketDirty = false;
 
         foreach ($entries as $idx => $e) {
-            $slotHex = bin2hex($e['slot']); $pSlotHex = bin2hex($e['parentSlot']); $parents = [];
+            $slotHex = bin2hex($e['slot']); $pSlotHex = bin2hex($e['parentSlot']); $parents = []; $parentConflictToResolve = false;
             if ($e['depth'] === 0 && ($b['bound_root_slot'] ?? null) !== null && $slotHex !== $b['bound_root_slot']) {
                 return ['code' => 403, 'body' => ['error' => 'Bucket restricted to bound_root_slot']];
             }
@@ -831,7 +831,10 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                                 $qcMatches[] = $pe;
                             }
                         }
-                        if (count($qcMatches) === 1) $parents = $qcMatches;
+                        if (count($qcMatches) === 1) {
+                            $parents = $qcMatches;
+                            $parentConflictToResolve = true;
+                        }
                     }
                 }
                 else return ['code' => 422, 'body' => ['error' => 'missing_parent', 'detail' => 'Missing causal parent lock entry']];
@@ -845,6 +848,10 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 foreach ($parents as $cand) { if ($cand !== null && lock_verify_entry($e, $a32, $cMig32, $cfg['pow_base_bits'], $cand) === null) { $matchedParent = $cand; break; } }
                 if ($matchedParent === null) return ['code' => 422, 'body' => ['error' => 'Causal validation failed against parent']];
                 $matchedParentHashHex = bin2hex($matchedParent['entryHash']);
+                if ($parentConflictToResolve) {
+                    $b['conflicts'][$pSlotHex]['resolved_winner'] = $matchedParentHashHex;
+                    $bucketDirty = true;
+                }
                 $claimK = "{$matchedParentHashHex}:{$e['ob']}"; $claimed = $batchClaims[$claimK] ?? ($b['output_claims'][$claimK] ?? null);
                 $slotExists = isset($b['slots'][$slotHex]) || isset($b['conflicts'][$slotHex]);
                 if (!$slotExists && $claimed !== null && $claimed !== $slotHex) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
@@ -865,9 +872,33 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if ($comp === null && isset($parsedGroup[0])) $comp = $parsedGroup[0];
                 if ($comp === null) lock_fail(500, 'Empty or corrupted conflict group');
                 $eEhHex = bin2hex($e['entryHash']);
+                if (($resolvedWinner === null || $resolvedWinner === $eEhHex) && count($parsedGroup) === 1 && $alreadyPresent && $matchedParentHashHex !== null) {
+                    unset($b['conflicts'][$slotHex]);
+                    $fileHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                    $slotPath = "{$slotDir}/{$fileHex}.lock";
+                    $conflictRewrite[$slotHex] = [$slotPath, $e['wire']];
+                    $b['slots'][$slotHex] = $fileHex;
+                    $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                    $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                    $b['write_seq'] = (int)$b['write_seq'] + 1;
+                    $b['bucket_head'] = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . hex2bin($b['bucket_head']) . pack('P', (int)$b['write_seq']) . $e['slot'] . $e['entryHash']);
+                    $bucketDirty = true;
+                    $batchAcc[$slotHex] = $e;
+                    $pending[] = ['kind' => 'first_write', 'slot' => $e['slot'], 'childLock' => $e['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
+                    continue;
+                }
                 $cPending = ['kind' => 'conflict_seen', 'slot' => $comp['slot'], 'childLock' => $comp['childLock'], 'entryHash' => $comp['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
+                $rivalHasQc = false;
+                if (!empty($qcs)) {
+                    foreach ($parsedGroup as $cand) {
+                        if ($cand['entryHash'] !== $e['entryHash'] && lock_has_valid_qc_for_conflict($cand, $qcs, $histComms, $a32, $q, $originRev, $currentRev)) {
+                            $rivalHasQc = true;
+                            break;
+                        }
+                    }
+                }
                 $winnerCompatible = ($resolvedWinner === null || $resolvedWinner === $eEhHex);
-                if ($winnerCompatible && !empty($qcs) && lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev)) {
+                if ($winnerCompatible && !$rivalHasQc && !empty($qcs) && lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev)) {
                     if (!$alreadyPresent) {
                         $parsedGroup[] = $e;
                         usort($parsedGroup, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
@@ -926,7 +957,8 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     $pending[] = ['kind' => 'first_write', 'slot' => $stored['slot'], 'childLock' => $stored['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
                 } else {
                     $cPending = ['kind' => 'conflict_seen', 'slot' => $stored['slot'], 'childLock' => $stored['childLock'], 'entryHash' => $stored['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
-                    if (!empty($qcs) && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev)) {
+                    $storedHasQc = !empty($qcs) && lock_has_valid_qc($stored, $qcs, $activeComm, $a32, $q, $currentRev);
+                    if (!$storedHasQc && !empty($qcs) && lock_has_valid_qc($e, $qcs, $activeComm, $a32, $q, $currentRev)) {
                         $grp = [$stored, $e];
                         usort($grp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                         $b['conflicts'][$slotHex] = [
@@ -967,7 +999,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             $pending[] = ['kind' => 'first_write', 'slot' => $e['slot'], 'childLock' => $e['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
         }
 
-        if ($bExisted && $addedInodes > 0) {
+        if ($bExisted && ($addedInodes > 0 || (int)$b['write_seq'] !== $preSeq)) {
             $curB = lock_read_json($bFile);
             if ($curB === null || (int)$curB['write_seq'] !== $preSeq || (string)$curB['bucket_head'] !== $preHead) {
                 $freezeTarget = $curB ?? $b;
@@ -1012,14 +1044,14 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             throw $t;
         }
 
-        if ($addedInodes > 0) {
+        if ($addedInodes > 0 || (int)$b['write_seq'] !== $preSeq) {
             $rb = lock_read_json($bFile);
             if ($rb === null || (int)$rb['write_seq'] !== (int)$b['write_seq'] || $rb['bucket_head'] !== $b['bucket_head']) {
                 $b['freeze_state'] = ['self_frozen' => ['frozen_at' => $now, 'reason' => 'Bucket metadata read-back divergence (self-freeze)']];
                 lock_write_json($bFile, $b);
                 return ['code' => 409, 'body' => ['error' => 'bucket_self_frozen', 'bucket' => $bHex]];
             }
-            lock_used_inodes_add($p, $addedInodes);
+            if ($addedInodes > 0) lock_used_inodes_add($p, $addedInodes);
         }
         return ['code' => 200, 'retain' => $q, 'rev' => $currentRev, 'pending' => $pending, 'conflict' => $conflict];
     });

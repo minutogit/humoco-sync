@@ -778,7 +778,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         }
     }
 
-    $liveHashes = []; $liveParents = []; $liveBySlot = [];
+    $liveHashes = []; $liveParents = []; $liveBySlot = []; $survivingInTopoOrder = [];
     foreach ($postQc as $e) {
         $eh = $e['entryHash'];
         if ($e['depth'] > 0) {
@@ -794,13 +794,46 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         }
         $liveHashes[$eh] = true;
         $liveBySlot[$e['slot']][] = $e;
+        $survivingInTopoOrder[] = [$e['depth'], $e['slot'], $eh];
+    }
+
+    // Seed unresolved-conflict quarantine on slots with >=2 competing entries and propagate
+    // causally to every descendant so children cannot become clean Single slots without a QC.
+    $quarantinedEntryHashes = [];
+    foreach ($liveBySlot as $slot32 => $list) {
+        if (count($list) >= 2) {
+            $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
+            foreach ($list as $e) {
+                $quarantinedEntryHashes[$e['entryHash']] = $oRev;
+            }
+        }
+    }
+    foreach ($survivingInTopoOrder as [$eDepth, $slot32, $eh]) {
+        if ($eDepth === 0) continue;
+        $pEh = $liveParents[$eh] ?? null;
+        if ($pEh === null) continue;
+        $parentRev = $quarantinedEntryHashes[$pEh] ?? null;
+        if ($parentRev === null) continue;
+        $slotOrigin = $slotOriginRevs[$slot32] ?? $activeRev;
+        $propRev = min($parentRev, $slotOrigin);
+        foreach ($liveBySlot[$slot32] ?? [] as $sib) {
+            $sibEh = $sib['entryHash'];
+            if (!isset($quarantinedEntryHashes[$sibEh]) || $propRev < $quarantinedEntryHashes[$sibEh]) {
+                $quarantinedEntryHashes[$sibEh] = $propRev;
+            }
+        }
     }
 
     $slotsResolved = []; $outClaims = [];
     ksort($liveBySlot, SORT_STRING);
     foreach ($liveBySlot as $slot32 => $list) {
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
+        $slotQuarantineRev = null;
         foreach ($list as $e) {
+            $qRev = $quarantinedEntryHashes[$e['entryHash']] ?? null;
+            if ($qRev !== null && ($slotQuarantineRev === null || $qRev < $slotQuarantineRev)) {
+                $slotQuarantineRev = $qRev;
+            }
             if ($e['depth'] === 0) continue;
             $pEh = $liveParents[$e['entryHash']] ?? null;
             if ($pEh === null) lock_fail(400, 'Imported entry parent mismatch');
@@ -809,8 +842,12 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             // while keeping all surviving non-QC slots in $slotsResolved.
             if (!isset($outClaims[$k])) $outClaims[$k] = $sH;
         }
-        $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
-        $slotsResolved[$slot32] = (count($list) === 1) ? ['single', $list[0]] : ['conflict', $oRev, $list];
+        if (count($list) === 1 && $slotQuarantineRev === null) {
+            $slotsResolved[$slot32] = ['single', $list[0]];
+        } else {
+            $oRev = $slotQuarantineRev ?? ($slotOriginRevs[$slot32] ?? $activeRev);
+            $slotsResolved[$slot32] = ['conflict', $oRev, $list];
+        }
     }
 
     $impBrsBytes = $boundRootHex !== null ? ("\x01" . hex2bin($boundRootHex)) : "\x00";

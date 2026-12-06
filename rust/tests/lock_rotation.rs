@@ -6677,3 +6677,712 @@ async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_dr
         .unwrap();
     assert_eq!(ok_c, 200);
 }
+
+struct QuarantineSplitFixture {
+    aid: [u8; 32],
+    now: u64,
+    _keepalive: [TestServer; 3],
+    s4: TestServer,
+    a1: humoco_proto::LockEntry,
+    a2_victim: humoco_proto::LockEntry,
+    a2_evil: humoco_proto::LockEntry,
+    a2_evil_diff_slot: humoco_proto::LockEntry,
+    a3: humoco_proto::LockEntry,
+    b2: humoco_proto::LockEntry,
+    b3: humoco_proto::LockEntry,
+    qc_rev1_a1: humoco_proto::QuorumCertificate,
+    qc_rev1_a2: Option<humoco_proto::QuorumCertificate>,
+}
+
+fn post_lock_batch_simple(
+    srv: &TestServer,
+    aid: [u8; 32],
+    entries: &[&humoco_proto::LockEntry],
+    qcs: Vec<humoco_proto::QuorumCertificate>,
+    now: u64,
+) -> Result<(u16, serde_json::Value), humoco_sync_server::db::DbError> {
+    let bkt = humoco_proto::derive_bucket(&aid, &srv.state.db.lock_pubkey_bytes().unwrap());
+    srv.state.db.process_lock_batch(
+        &srv.state.config,
+        humoco_sync_server::locks::LockBatchRequest {
+            anchor_id: aid,
+            bucket: bkt,
+            recipient_nonce: [0xC1; 32],
+            entries: entries.iter().map(|e| e.to_wire_hex().unwrap()).collect(),
+            manifest: None,
+            genesis_ticket: None,
+            known_head_receipt: None,
+            quorum_certificates: qcs,
+        },
+        now,
+    )
+}
+
+async fn setup_rev1_split_quarantine_fixture(with_s3_a2: bool) -> QuarantineSplitFixture {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
+    let creator_mig_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let es1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let es2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
+    let es3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
+    let es4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
+    let man1 = build_multi_server_manifest(
+        vec![es1.clone(), es2.clone(), es3.clone()],
+        vec![es4.clone()],
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        now.saturating_sub(10).saturating_mul(1_000),
+        quarter,
+    );
+    let aid = man1.rev1_anchor_id().unwrap();
+
+    let (g_sk, r1_sk, r2a_sk, r2b_sk, r3a_sk, r3b_sk) = (
+        SigningKey::from_bytes(&[92u8; 32]),
+        SigningKey::from_bytes(&[93u8; 32]),
+        SigningKey::from_bytes(&[94u8; 32]),
+        SigningKey::from_bytes(&[95u8; 32]),
+        SigningKey::from_bytes(&[96u8; 32]),
+        SigningKey::from_bytes(&[97u8; 32]),
+    );
+    let h = |bytes: &[u8; 32]| humoco_proto::hash_pubkey_sha3(bytes);
+    let (h1, h2a, h2b, h3a, h3b, h4a, h4b, h_evil) = (
+        h(&r1_sk.verifying_key().to_bytes()),
+        h(&r2a_sk.verifying_key().to_bytes()),
+        h(&r2b_sk.verifying_key().to_bytes()),
+        h(&r3a_sk.verifying_key().to_bytes()),
+        h(&r3b_sk.verifying_key().to_bytes()),
+        h(&[104u8; 32]),
+        h(&[105u8; 32]),
+        h(&[106u8; 32]),
+    );
+    let e0 = sign_lock_entry_helper(
+        aid,
+        [1; 32],
+        [0; 32],
+        0,
+        0,
+        [0x10; 32],
+        &g_sk,
+        h1,
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    let a1 = sign_lock_entry_helper(
+        aid, [2; 32], e0.slot, 0, 1, [0xA1; 32], &r1_sk, h2a, None, None, 8,
+    );
+    let b1 = sign_lock_entry_helper(
+        aid, [2; 32], e0.slot, 0, 1, [0xB1; 32], &r1_sk, h2b, None, None, 8,
+    );
+    let a2_victim = sign_lock_entry_helper(
+        aid, [3; 32], a1.slot, 0, 2, [0xA2; 32], &r2a_sk, h3a, None, None, 8,
+    );
+    let a2_evil = sign_lock_entry_helper(
+        aid, [3; 32], a1.slot, 0, 2, [0xE2; 32], &r2a_sk, h_evil, None, None, 8,
+    );
+    let a2_evil_diff_slot = sign_lock_entry_helper(
+        aid, [99; 32], a1.slot, 0, 2, [0xE3; 32], &r2a_sk, h_evil, None, None, 8,
+    );
+    let a3 = sign_lock_entry_helper(
+        aid,
+        [4; 32],
+        a2_victim.slot,
+        0,
+        3,
+        [0xA3; 32],
+        &r3a_sk,
+        h4a,
+        None,
+        None,
+        8,
+    );
+    let b2 = sign_lock_entry_helper(
+        aid, [5; 32], b1.slot, 0, 2, [0xB2; 32], &r2b_sk, h3b, None, None, 8,
+    );
+    let b3 = sign_lock_entry_helper(
+        aid, [6; 32], b2.slot, 0, 3, [0xB3; 32], &r3b_sk, h4b, None, None, 8,
+    );
+
+    let post_init = |srv: &TestServer, list: &[&humoco_proto::LockEntry]| -> serde_json::Value {
+        let bkt = humoco_proto::derive_bucket(&aid, &srv.state.db.lock_pubkey_bytes().unwrap());
+        let tkt = issue_pow_ticket_db(srv, aid, quarter, now);
+        srv.state
+            .db
+            .process_lock_batch(
+                &srv.state.config,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x22; 32],
+                    entries: list.iter().map(|e| e.to_wire_hex().unwrap()).collect(),
+                    manifest: Some(man1.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap()
+            .1
+    };
+    let v_s1 = post_init(&s1, &[&e0, &a1, &a2_victim, &a3]);
+    let _v_s2 = post_init(&s2, &[&e0, &b1, &b2]);
+    let v_s3 = if with_s3_a2 {
+        post_init(&s3, &[&e0, &a1, &a2_victim])
+    } else {
+        post_init(&s3, &[&e0, &a1])
+    };
+    let r = |val: &serde_json::Value, idx: usize| -> humoco_proto::LockReceipt {
+        serde_json::from_value(val["receipts"][idx].clone()).unwrap()
+    };
+    let qc_rev1_a1 = humoco_proto::QuorumCertificate {
+        slot: a1.slot,
+        child_lock: a1.child_lock,
+        receipts: vec![r(&v_s1, 1), r(&v_s3, 1)],
+    };
+    let qc_rev1_a2 = with_s3_a2.then(|| humoco_proto::QuorumCertificate {
+        slot: a2_victim.slot,
+        child_lock: a2_victim.child_lock,
+        receipts: vec![r(&v_s1, 2), r(&v_s3, 2)],
+    });
+
+    // Creator-growth rotation Rev1 -> Rev2 importing with quorum_certificates = []
+    let prop = build_signed_proposal(
+        aid,
+        1,
+        3,
+        vec![es1, es2, es3, es4],
+        Vec::new(),
+        quarter,
+        now + 5,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let mut snaps = Vec::new();
+    for srv in [&s1, &s2, &s3] {
+        let (_, val) = srv
+            .state
+            .db
+            .process_lock_freeze(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: prop.clone(),
+                    current_manifest: Some(man1.clone()),
+                },
+                now + 6,
+            )
+            .unwrap();
+        snaps.push(serde_json::from_value(val["snapshot_export"].clone()).unwrap());
+    }
+    let mut acks = Vec::new();
+    let mut imp_hash = [0u8; 32];
+    for srv in [&s1, &s2, &s3, &s4] {
+        let (_, val) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: man1.clone(),
+                    proposal: prop.clone(),
+                    snapshots: snaps.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                now + 7,
+            )
+            .unwrap();
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(val["import_ack"].clone()).unwrap();
+        imp_hash = ack.imported_state_hash;
+        acks.push(ack);
+    }
+    let mut commit_sigs = Vec::new();
+    for srv in [&s1, &s2] {
+        let (_, val) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop.clone(),
+                    imported_state_hash: imp_hash,
+                    import_acks: acks.clone(),
+                },
+                now + 7,
+            )
+            .unwrap();
+        commit_sigs.push(serde_json::from_value(val["committee_signature"].clone()).unwrap());
+    }
+    let cert = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: Some(Box::new(man1.clone())),
+        proposal: prop,
+        imported_state_hash: imp_hash,
+        import_acks: acks,
+        commit_sigs,
+    };
+    let (rev2_man, _) = cert.verify_step(&aid, &man1).unwrap();
+    for srv in [&s1, &s2, &s3, &s4] {
+        srv.state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                    anchor_id: aid,
+                    new_manifest: rev2_man.clone(),
+                },
+                now + 8,
+            )
+            .unwrap();
+    }
+
+    QuarantineSplitFixture {
+        aid,
+        now: now + 9,
+        _keepalive: [s1, s2, s3],
+        s4,
+        a1,
+        a2_victim,
+        a2_evil,
+        a2_evil_diff_slot,
+        a3,
+        b2,
+        b3,
+        qc_rev1_a1,
+        qc_rev1_a2,
+    }
+}
+
+#[tokio::test]
+async fn test_k1_rotation_quarantines_descendants_and_blocks_unhealed_child() {
+    let fx = setup_rev1_split_quarantine_fixture(false).await;
+    let bkt4 = hex::encode(humoco_proto::derive_bucket(
+        &fx.aid,
+        &fx.s4.state.db.lock_pubkey_bytes().unwrap(),
+    ));
+    let conflicts = fx
+        .s4
+        .state
+        .db
+        .lock_conflict_entries_in_bucket(&bkt4)
+        .unwrap();
+    assert_eq!(
+        conflicts.get(&hex::encode(fx.a1.slot)).map(|v| v.len()),
+        Some(2)
+    );
+    assert_eq!(
+        conflicts
+            .get(&hex::encode(fx.a2_victim.slot))
+            .map(|v| v.len()),
+        Some(1)
+    );
+    assert_eq!(
+        conflicts.get(&hex::encode(fx.b2.slot)).map(|v| v.len()),
+        Some(1)
+    );
+    assert_eq!(
+        conflicts.get(&hex::encode(fx.a3.slot)).map(|v| v.len()),
+        Some(1)
+    );
+
+    let err_b3 = post_lock_batch_simple(&fx.s4, fx.aid, &[&fx.b3], Vec::new(), fx.now).unwrap_err();
+    match err_b3 {
+        humoco_sync_server::db::DbError::Http {
+            status: 422,
+            message,
+        } => {
+            assert!(
+                message.contains("Causal validation failed against parent"),
+                "unexpected msg: {message}"
+            );
+        }
+        other => panic!("expected 422 on [B3] under quarantined B2, got {other:?}"),
+    }
+
+    let err_a2 =
+        post_lock_batch_simple(&fx.s4, fx.aid, &[&fx.a2_victim, &fx.a3], Vec::new(), fx.now)
+            .unwrap_err();
+    match err_a2 {
+        humoco_sync_server::db::DbError::Http {
+            status: 422,
+            message,
+        } => {
+            assert!(
+                message.contains("Causal validation failed against parent"),
+                "unexpected msg: {message}"
+            );
+        }
+        other => panic!("expected 422 on [A2_victim, A3] without QC, got {other:?}"),
+    }
+
+    let (code_noqc, val_noqc) = post_lock_batch_simple(
+        &fx.s4,
+        fx.aid,
+        &[&fx.a1, &fx.a2_victim, &fx.a3],
+        Vec::new(),
+        fx.now,
+    )
+    .unwrap();
+    assert_eq!(code_noqc, 200);
+    assert_eq!(val_noqc["status"], "conflict");
+    assert_eq!(val_noqc["conflict"]["entry_index"], 0);
+    assert_eq!(val_noqc["conflict"]["receipt"]["kind"], "conflict_seen");
+}
+
+#[tokio::test]
+async fn test_k1_inverse_attack_evil_child_rejected_with_conflict_seen() {
+    let fx = setup_rev1_split_quarantine_fixture(false).await;
+    let (code_evil, val_evil) = post_lock_batch_simple(
+        &fx.s4,
+        fx.aid,
+        &[&fx.a1, &fx.a2_evil],
+        vec![fx.qc_rev1_a1.clone()],
+        fx.now,
+    )
+    .unwrap();
+    assert_eq!(code_evil, 200);
+    assert_eq!(val_evil["status"], "conflict");
+    assert_eq!(val_evil["conflict"]["entry_index"], 1);
+    assert_eq!(val_evil["conflict"]["receipt"]["kind"], "conflict_seen");
+    assert_eq!(
+        val_evil["conflict"]["competing_entry"],
+        fx.a2_victim.to_wire_hex().unwrap()
+    );
+
+    let (code_diff, val_diff) = post_lock_batch_simple(
+        &fx.s4,
+        fx.aid,
+        &[&fx.a1, &fx.a2_evil_diff_slot],
+        vec![fx.qc_rev1_a1],
+        fx.now + 1,
+    )
+    .unwrap();
+    assert_eq!(code_diff, 409);
+    assert_eq!(val_diff["error"], "output_branch_already_claimed");
+}
+
+#[tokio::test]
+async fn test_k1_honest_victim_heals_with_qc_and_promotes_quarantined_descendants() {
+    let fx = setup_rev1_split_quarantine_fixture(false).await;
+    let (code_ok, val_ok) = post_lock_batch_simple(
+        &fx.s4,
+        fx.aid,
+        &[&fx.a1, &fx.a2_victim, &fx.a3],
+        vec![fx.qc_rev1_a1.clone()],
+        fx.now,
+    )
+    .unwrap();
+    assert_eq!(code_ok, 200);
+    assert_eq!(val_ok["status"], "ok");
+    let rcpts = val_ok["receipts"].as_array().unwrap();
+    assert_eq!(rcpts.len(), 3);
+    assert_eq!(rcpts[0]["kind"], "conflict_seen");
+    assert_eq!(rcpts[1]["kind"], "first_write");
+    assert_eq!(rcpts[2]["kind"], "first_write");
+    let bkt4 = hex::encode(humoco_proto::derive_bucket(
+        &fx.aid,
+        &fx.s4.state.db.lock_pubkey_bytes().unwrap(),
+    ));
+    let conflicts = fx
+        .s4
+        .state
+        .db
+        .lock_conflict_entries_in_bucket(&bkt4)
+        .unwrap();
+    assert!(!conflicts.contains_key(&hex::encode(fx.a2_victim.slot)));
+    assert!(!conflicts.contains_key(&hex::encode(fx.a3.slot)));
+
+    // Sub-case B: QC_rev1(A2_victim) heals [A3] directly; retrying [A2_victim] also promotes it cleanly
+    let fx_b = setup_rev1_split_quarantine_fixture(true).await;
+    let (code_a3, val_a3) = post_lock_batch_simple(
+        &fx_b.s4,
+        fx_b.aid,
+        &[&fx_b.a3],
+        vec![fx_b.qc_rev1_a2.expect("qc_rev1_a2")],
+        fx_b.now,
+    )
+    .unwrap();
+    assert_eq!(code_a3, 200);
+    assert_eq!(val_a3["status"], "ok");
+    assert_eq!(val_a3["receipts"][0]["kind"], "first_write");
+
+    let (code_a2, val_a2) = post_lock_batch_simple(
+        &fx_b.s4,
+        fx_b.aid,
+        &[&fx_b.a2_victim],
+        vec![fx_b.qc_rev1_a1],
+        fx_b.now + 1,
+    )
+    .unwrap();
+    assert_eq!(code_a2, 200);
+    assert_eq!(val_a2["status"], "ok");
+    assert_eq!(val_a2["receipts"][0]["kind"], "first_write");
+}
+
+struct DualQcFixture {
+    aid: [u8; 32],
+    now: u64,
+    s1: TestServer,
+    _keepalive: [TestServer; 1],
+    s4: TestServer,
+    a1: humoco_proto::LockEntry,
+    b1: humoco_proto::LockEntry,
+    a2: humoco_proto::LockEntry,
+    qc_a1: humoco_proto::QuorumCertificate,
+    qc_b1: humoco_proto::QuorumCertificate,
+}
+
+async fn setup_dual_qc_fixture() -> DualQcFixture {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
+    let (a3_sk, a3_pk) = gen_keypair();
+    let mut cfg3 = base_hybrid_config(&a3_pk);
+    cfg3.lock.allow_pow_tickets = true;
+    cfg3.lock.ticket_pow_bits = 8;
+    cfg3.normalize();
+    let dir3a = TempDir::new().unwrap();
+    let dir3b = TempDir::new().unwrap();
+    let db3a_path = dir3a.path().join("test.redb");
+    let db3b_path = dir3b.path().join("test.redb");
+    drop(humoco_sync_server::db::SyncDb::open(&db3a_path, &cfg3.server.server_pepper_hex).unwrap());
+    std::fs::copy(&db3a_path, &db3b_path).unwrap();
+    let db3a =
+        humoco_sync_server::db::SyncDb::open(&db3a_path, &cfg3.server.server_pepper_hex).unwrap();
+    let db3b =
+        humoco_sync_server::db::SyncDb::open(&db3b_path, &cfg3.server.server_pepper_hex).unwrap();
+    let lock_pub3 = db3a.lock_pubkey_bytes().unwrap();
+
+    let creator_mig_sk = SigningKey::from_bytes(&[98u8; 32]);
+    let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+    let es1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let es2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
+    let es3 = signed_server_entry(
+        "https://sync3.example/sync.php",
+        "https://sync3.example/humoco_sync_data",
+        &a3_sk,
+        lock_pub3,
+        humoco_proto::NominatedBy::Creator,
+    );
+    let es4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
+    let man1 = build_multi_server_manifest(
+        vec![es1.clone(), es2.clone(), es3.clone()],
+        vec![es4.clone()],
+        2,
+        creator_mig_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        now.saturating_sub(10).saturating_mul(1_000),
+        quarter,
+    );
+    let aid = man1.rev1_anchor_id().unwrap();
+    let (g_sk, r1_sk, r2_sk) = (
+        SigningKey::from_bytes(&[99u8; 32]),
+        SigningKey::from_bytes(&[100u8; 32]),
+        SigningKey::from_bytes(&[101u8; 32]),
+    );
+    let h = |bytes: &[u8; 32]| humoco_proto::hash_pubkey_sha3(bytes);
+    let e0 = sign_lock_entry_helper(
+        aid,
+        [1; 32],
+        [0; 32],
+        0,
+        0,
+        [0x10; 32],
+        &g_sk,
+        h(&r1_sk.verifying_key().to_bytes()),
+        None,
+        Some(&creator_mig_sk),
+        8,
+    );
+    let a1 = sign_lock_entry_helper(
+        aid,
+        [2; 32],
+        e0.slot,
+        0,
+        1,
+        [0xA1; 32],
+        &r1_sk,
+        h(&r2_sk.verifying_key().to_bytes()),
+        None,
+        None,
+        8,
+    );
+    let b1 = sign_lock_entry_helper(
+        aid,
+        [2; 32],
+        e0.slot,
+        0,
+        1,
+        [0xB1; 32],
+        &r1_sk,
+        h(&[102u8; 32]),
+        None,
+        None,
+        8,
+    );
+    let a2 = sign_lock_entry_helper(
+        aid,
+        [3; 32],
+        a1.slot,
+        0,
+        2,
+        [0xA2; 32],
+        &r2_sk,
+        h(&[103u8; 32]),
+        None,
+        None,
+        8,
+    );
+
+    let post_tkt_db = |db: &humoco_sync_server::db::SyncDb,
+                       cfg: &humoco_sync_server::config::Config,
+                       list: &[&humoco_proto::LockEntry]|
+     -> humoco_proto::LockReceipt {
+        let nonce = humoco_proto::solve_ticket_pow(&aid, quarter, now, 8, 0, 200_000).unwrap();
+        let tkt = db
+            .issue_genesis_ticket(
+                cfg,
+                humoco_sync_server::locks::TicketCallerAuth::UnauthenticatedPow,
+                humoco_sync_server::locks::LockTicketRequest {
+                    anchor_id: aid,
+                    retain_until_quarter: quarter,
+                    bound_root_slot: None,
+                    pow_timestamp: Some(now),
+                    pow_nonce: Some(nonce),
+                },
+                now,
+            )
+            .unwrap();
+        let bkt = humoco_proto::derive_bucket(&aid, &db.lock_pubkey_bytes().unwrap());
+        let (_, v) = db
+            .process_lock_batch(
+                cfg,
+                humoco_sync_server::locks::LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: bkt,
+                    recipient_nonce: [0x33; 32],
+                    entries: list.iter().map(|e| e.to_wire_hex().unwrap()).collect(),
+                    manifest: Some(man1.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        serde_json::from_value(v["receipts"][1].clone()).unwrap()
+    };
+    let qc_a1 = humoco_proto::QuorumCertificate {
+        slot: a1.slot,
+        child_lock: a1.child_lock,
+        receipts: vec![
+            post_tkt_db(&s1.state.db, &s1.state.config, &[&e0, &a1]),
+            post_tkt_db(&db3a, &cfg3, &[&e0, &a1]),
+        ],
+    };
+    let qc_b1 = humoco_proto::QuorumCertificate {
+        slot: b1.slot,
+        child_lock: b1.child_lock,
+        receipts: vec![
+            post_tkt_db(&s2.state.db, &s2.state.config, &[&e0, &b1]),
+            post_tkt_db(&db3b, &cfg3, &[&e0, &b1]),
+        ],
+    };
+
+    // Rotate Rev1 -> Rev2 onto s4 with dual QCs (ambig preserves [A1, B1] in LOCK_CONFLICTS)
+    let prop = build_signed_proposal(
+        aid,
+        1,
+        3,
+        vec![es1, es2, es3, es4],
+        Vec::new(),
+        quarter,
+        now + 2,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        Vec::new(),
+    );
+    let mut snaps = Vec::new();
+    for (db, cfg) in [(&db3a, &cfg3), (&s2.state.db, &s2.state.config)] {
+        let (_, val) = db
+            .process_lock_freeze(
+                cfg,
+                humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                    proposal: prop.clone(),
+                    current_manifest: Some(man1.clone()),
+                },
+                now + 3,
+            )
+            .unwrap();
+        snaps.push(serde_json::from_value(val["snapshot_export"].clone()).unwrap());
+    }
+    let (_, v_imp) = s4
+        .state
+        .db
+        .process_lock_import(
+            &s4.state.config,
+            humoco_sync_server::lock_rotation::LockImportRequest {
+                anchor_id: aid,
+                active_manifest: man1,
+                proposal: prop,
+                snapshots: snaps,
+                quorum_certificates: vec![qc_a1.clone(), qc_b1.clone()],
+            },
+            now + 4,
+        )
+        .unwrap();
+    assert_eq!(v_imp["imported_slots"], 2);
+
+    DualQcFixture {
+        aid,
+        now,
+        s1,
+        _keepalive: [s2],
+        s4,
+        a1,
+        b1,
+        a2,
+        qc_a1,
+        qc_b1,
+    }
+}
+
+#[tokio::test]
+async fn test_k1_dual_qcs_same_rev_rejected_in_conflicts_and_entries() {
+    let fx = setup_dual_qc_fixture().await;
+    // LOCK_ENTRIES([A1]) rejects [B1, a2] when BOTH A1 and B1 carry Rev-1 QCs
+    let (c_ent, v_ent) = post_lock_batch_simple(
+        &fx.s1,
+        fx.aid,
+        &[&fx.b1, &fx.a2],
+        vec![fx.qc_a1.clone(), fx.qc_b1.clone()],
+        fx.now + 1,
+    )
+    .unwrap();
+    assert_eq!(c_ent, 200);
+    assert_eq!(v_ent["status"], "conflict");
+    assert_eq!(v_ent["conflict"]["receipt"]["kind"], "conflict_seen");
+
+    // LOCK_CONFLICTS([A1, B1]) rejects [A1, a2] when BOTH A1 and B1 carry Rev-1 QCs
+    let (c_con, v_con) = post_lock_batch_simple(
+        &fx.s4,
+        fx.aid,
+        &[&fx.a1, &fx.a2],
+        vec![fx.qc_a1, fx.qc_b1],
+        fx.now + 5,
+    )
+    .unwrap();
+    assert_eq!(c_con, 200);
+    assert_eq!(v_con["status"], "conflict");
+    assert_eq!(v_con["conflict"]["entry_index"], 0);
+    assert_eq!(v_con["conflict"]["receipt"]["kind"], "conflict_seen");
+}

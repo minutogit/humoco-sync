@@ -1438,6 +1438,7 @@ impl SyncDb {
             }
 
             // Load parent if depth >= 1 (batch prefix, LOCK_ENTRIES, or surviving LOCK_CONFLICTS)
+            let mut parent_conflict_to_resolve: Option<(String, u64, Vec<LockEntry>)> = None;
             let parent_candidates: Vec<LockEntry> = if entry.depth == 0 {
                 Vec::new()
             } else if let Some(p) = batch_accepted.get(&entry.parent_slot) {
@@ -1466,7 +1467,7 @@ impl SyncDb {
                         };
                         let qc_matches: Vec<LockEntry> = decoded
                             .entries
-                            .into_iter()
+                            .iter()
                             .filter(|p| {
                                 p.entry_hash().ok().is_some_and(|eh| {
                                     has_valid_qc_for_conflict(
@@ -1477,8 +1478,11 @@ impl SyncDb {
                                     )
                                 })
                             })
+                            .cloned()
                             .collect();
                         if qc_matches.len() == 1 {
+                            parent_conflict_to_resolve =
+                                Some((p_key, decoded.origin_rev, decoded.entries));
                             qc_matches
                         } else {
                             Vec::new()
@@ -1517,11 +1521,18 @@ impl SyncDb {
                         "Causal validation failed against parent",
                     ));
                 };
-                Some(
-                    matched_parent
-                        .entry_hash()
-                        .map_err(|e| DbError::Backend(e.to_string()))?,
-                )
+                let parent_eh = matched_parent
+                    .entry_hash()
+                    .map_err(|e| DbError::Backend(e.to_string()))?;
+                if let Some((p_key, p_orig_rev, p_entries)) = parent_conflict_to_resolve.take() {
+                    let encoded = LockEntryStorageExt::encode_conflict_group(
+                        p_orig_rev,
+                        Some(parent_eh),
+                        &p_entries,
+                    )?;
+                    conflicts_tbl.insert(p_key.as_str(), encoded.as_slice())?;
+                }
+                Some(parent_eh)
             };
 
             // Check max-1-child-slot per (parent_entry_hash, output_branch) for depth >= 1
@@ -1577,6 +1588,49 @@ impl SyncDb {
                 let origin_rev = decoded.origin_rev;
                 let resolved_winner = decoded.resolved_winner;
                 let mut group = decoded.entries;
+                let already_present = group.iter().any(|stored| {
+                    stored
+                        .to_wire_bytes()
+                        .map(|w| {
+                            w[..LOCK_ENTRY_IDENTITY_LEN] == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
+                        })
+                        .unwrap_or(false)
+                });
+                if resolved_winner.is_none_or(|win_eh| win_eh == incoming_entry_hash)
+                    && group.len() == 1
+                    && already_present
+                    && matched_parent_hash.is_some()
+                {
+                    // Promote 1-entry rotation-quarantined descendant once its ancestor resolved cleanly.
+                    conflicts_tbl.remove(e_key.as_str())?;
+                    entries_tbl.insert(e_key.as_str(), incoming_wire.as_slice())?;
+                    if let Some(parent_entry_hash) = matched_parent_hash {
+                        let claim_k = output_claim_key(
+                            bucket_hex,
+                            &hex::encode(parent_entry_hash),
+                            entry.output_branch,
+                        );
+                        claims_tbl.insert(claim_k.as_str(), entry.slot.as_slice())?;
+                        batch_claims.insert((parent_entry_hash, entry.output_branch), entry.slot);
+                    }
+                    bucket.write_seq = bucket.write_seq.saturating_add(1);
+                    bucket.bucket_head = compute_bucket_step_head(
+                        &bucket.bucket_head,
+                        bucket.write_seq,
+                        &entry.slot,
+                        &incoming_entry_hash,
+                    );
+                    pending_receipts.push(PendingReceipt {
+                        kind: LockReceiptKind::FirstWrite,
+                        slot: entry.slot,
+                        child_lock: entry.child_lock,
+                        entry_hash: incoming_entry_hash,
+                        write_seq: bucket.write_seq,
+                        bucket_head: bucket.bucket_head,
+                    });
+                    batch_accepted.insert(entry.slot, entry.clone());
+                    continue;
+                }
                 let competing = group
                     .iter()
                     .find(|stored| {
@@ -1612,8 +1666,20 @@ impl SyncDb {
                     origin_rev,
                     current_revision,
                 };
+                let rival_has_qc = group.iter().any(|stored| {
+                    stored.entry_hash().ok().is_some_and(|sh| {
+                        sh != incoming_entry_hash
+                            && has_valid_qc_for_conflict(
+                                stored,
+                                sh,
+                                &req.quorum_certificates,
+                                &scope,
+                            )
+                    })
+                });
                 let incoming_has_qc = resolved_winner
                     .is_none_or(|win_eh| win_eh == incoming_entry_hash)
+                    && !rival_has_qc
                     && has_valid_qc_for_conflict(
                         entry,
                         incoming_entry_hash,
@@ -1621,15 +1687,6 @@ impl SyncDb {
                         &scope,
                     );
                 if incoming_has_qc {
-                    let already_present = group.iter().any(|stored| {
-                        stored
-                            .to_wire_bytes()
-                            .map(|w| {
-                                w[..LOCK_ENTRY_IDENTITY_LEN]
-                                    == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
-                            })
-                            .unwrap_or(false)
-                    });
                     if !already_present {
                         group.push(entry.clone());
                         group.sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
@@ -1753,15 +1810,25 @@ impl SyncDb {
                             write_seq: bucket.write_seq,
                             bucket_head: bucket.bucket_head,
                         };
-                        let incoming_has_qc = has_valid_qc_for_entry(
-                            entry,
-                            incoming_entry_hash,
+                        let stored_has_qc = has_valid_qc_for_entry(
+                            &stored_entry,
+                            stored_hash,
                             &req.quorum_certificates,
                             active_committee.as_ref(),
                             &bucket.anchor_id,
                             bucket.retain_until_quarter,
                             current_revision,
                         );
+                        let incoming_has_qc = !stored_has_qc
+                            && has_valid_qc_for_entry(
+                                entry,
+                                incoming_entry_hash,
+                                &req.quorum_certificates,
+                                active_committee.as_ref(),
+                                &bucket.anchor_id,
+                                bucket.retain_until_quarter,
+                                current_revision,
+                            );
                         if incoming_has_qc {
                             // Promote to LOCK_CONFLICTS preserving A and B without altering
                             // write_seq/bucket_head and NEVER signing FirstWrite for B.
