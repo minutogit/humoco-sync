@@ -1328,3 +1328,365 @@ async fn t_h4_1_cold_empty_migrated_bucket_admits_ticket_and_persists_flag() {
         .unwrap();
     assert_eq!(c_next, 200);
 }
+
+struct ThreeWayRivalFixture {
+    _dirs: [tempfile::TempDir; 4],
+    s4: TestServer,
+    aid: [u8; 32],
+    bkt4: [u8; 32],
+    cb: LockEntry,
+    cc: LockEntry,
+    qc_b: QuorumCertificate,
+    qc_c: QuorumCertificate,
+    now: u64,
+}
+
+fn open_cloned_sync_dbs(
+    admin_pk: &str,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    humoco_sync_server::config::Config,
+    humoco_sync_server::db::SyncDb,
+    humoco_sync_server::db::SyncDb,
+    [u8; 32],
+) {
+    let mut cfg = base_hybrid_config(admin_pk);
+    cfg.lock.allow_pow_tickets = true;
+    cfg.lock.ticket_pow_bits = 8;
+    cfg.lock.proposal_timelock_secs = 0;
+    cfg.normalize();
+    let dir_a = tempfile::TempDir::new().unwrap();
+    let dir_b = tempfile::TempDir::new().unwrap();
+    let p_a = dir_a.path().join("test.redb");
+    let p_b = dir_b.path().join("test.redb");
+    drop(humoco_sync_server::db::SyncDb::open(&p_a, &cfg.server.server_pepper_hex).unwrap());
+    std::fs::copy(&p_a, &p_b).unwrap();
+    let db_a = humoco_sync_server::db::SyncDb::open(&p_a, &cfg.server.server_pepper_hex).unwrap();
+    let db_b = humoco_sync_server::db::SyncDb::open(&p_b, &cfg.server.server_pepper_hex).unwrap();
+    let lock_pub = db_a.lock_pubkey_bytes().unwrap();
+    (dir_a, dir_b, cfg, db_a, db_b, lock_pub)
+}
+
+async fn setup_three_way_rival_committee() -> ThreeWayRivalFixture {
+    let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, Some(0)).await;
+    let (a2_sk, a2_pk) = gen_keypair();
+    let (a3_sk, a3_pk) = gen_keypair();
+    let (d2a, d2b, cfg2, db2a, db2b, lp2) = open_cloned_sync_dbs(&a2_pk);
+    let (d3a, d3b, cfg3, db3a, db3b, lp3) = open_cloned_sync_dbs(&a3_pk);
+
+    let creator_sk = SigningKey::from_bytes(&[21u8; 32]);
+    let owner_sk = SigningKey::from_bytes(&[22u8; 32]);
+    let rcv_sk = SigningKey::from_bytes(&[23u8; 32]);
+    let quarter = encode_quarter(2031, 4).unwrap();
+    let now = unix_now();
+
+    let e1 = server_entry_for_test(&s1, &a1_sk, NominatedBy::Creator);
+    let e2 = signed_server_entry(
+        "https://sync2.example/sync.php",
+        "https://sync2.example/humoco_sync_data",
+        &a2_sk,
+        lp2,
+        NominatedBy::Creator,
+    );
+    let e3 = signed_server_entry(
+        "https://sync3.example/sync.php",
+        "https://sync3.example/humoco_sync_data",
+        &a3_sk,
+        lp3,
+        NominatedBy::Creator,
+    );
+    let e4 = server_entry_for_test(&s4, &a4_sk, NominatedBy::Creator);
+    let m1 = build_multi_server_manifest(
+        vec![e1.clone(), e2.clone(), e3.clone()],
+        vec![e4.clone()],
+        2,
+        creator_sk.verifying_key().to_bytes(),
+        Vec::new(),
+        now.saturating_sub(120) * 1_000,
+        quarter,
+    );
+    let aid = m1.rev1_anchor_id().unwrap();
+    let root = sign_lock_entry_helper(
+        aid,
+        humoco_proto::derive_slot(&aid, &[0x15; 32]),
+        [0; 32],
+        0,
+        0,
+        [0x25; 32],
+        &owner_sk,
+        hash_pubkey_sha3(&rcv_sk.verifying_key().to_bytes()),
+        Some(hash_pubkey_sha3(&owner_sk.verifying_key().to_bytes())),
+        Some(&creator_sk),
+        0,
+    );
+    let mut branch_children: Vec<LockEntry> = (0u8..3)
+        .map(|i| {
+            let slot = humoco_proto::derive_slot(&aid, &[0x65 + i; 32]);
+            sign_lock_entry_helper(
+                aid,
+                slot,
+                root.slot,
+                0,
+                1,
+                [0x75 + i; 32],
+                &rcv_sk,
+                hash_pubkey_sha3(&[0x85 + i; 32]),
+                None,
+                None,
+                0,
+            )
+        })
+        .collect();
+    branch_children.sort_by_key(|e| e.slot);
+    let (ca, cb, cc) = (
+        branch_children[0].clone(),
+        branch_children[1].clone(),
+        branch_children[2].clone(),
+    );
+
+    let commit_on = |db: &humoco_sync_server::db::SyncDb,
+                     cfg: &humoco_sync_server::config::Config,
+                     lock_pub: [u8; 32],
+                     ch: &LockEntry,
+                     nonce_b: u8| {
+        let tkt = db
+            .issue_genesis_ticket(
+                cfg,
+                TicketCallerAuth::UnauthenticatedPow,
+                LockTicketRequest {
+                    anchor_id: aid,
+                    retain_until_quarter: quarter,
+                    bound_root_slot: Some(root.slot),
+                    pow_timestamp: Some(now),
+                    pow_nonce: Some(
+                        humoco_proto::solve_ticket_pow(&aid, quarter, now, 8, 0, 200_000).unwrap(),
+                    ),
+                },
+                now,
+            )
+            .unwrap();
+        let (code, body) = db
+            .process_lock_batch(
+                cfg,
+                LockBatchRequest {
+                    anchor_id: aid,
+                    bucket: derive_bucket(&aid, &lock_pub),
+                    recipient_nonce: [nonce_b; 32],
+                    entries: vec![root.to_wire_hex().unwrap(), ch.to_wire_hex().unwrap()],
+                    manifest: Some(m1.clone()),
+                    genesis_ticket: Some(tkt),
+                    known_head_receipt: None,
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(code, 200);
+        serde_json::from_value::<Vec<LockReceipt>>(body["receipts"].clone()).unwrap()
+    };
+
+    let _ = commit_on(&s1.state.db, &s1.state.config, e1.lock_pub, &ca, 0x41);
+    let rb2 = commit_on(&db2a, &cfg2, lp2, &cb, 0x42);
+    let rb3 = commit_on(&db3a, &cfg3, lp3, &cb, 0x43);
+    let rc2 = commit_on(&db2b, &cfg2, lp2, &cc, 0x44);
+    let rc3 = commit_on(&db3b, &cfg3, lp3, &cc, 0x45);
+
+    let prop = build_signed_proposal(
+        aid,
+        1,
+        2,
+        vec![e1.clone(), e2.clone(), e4.clone()],
+        Vec::new(),
+        quarter,
+        now,
+        ProposalInitiator::Creator,
+        Some(&creator_sk),
+        Vec::new(),
+    );
+    let mut exports = Vec::new();
+    for (db, cfg) in [
+        (&*s1.state.db, &*s1.state.config),
+        (&db2a, &cfg2),
+        (&db3b, &cfg3),
+    ] {
+        let (_, body) = db
+            .process_lock_freeze(
+                cfg,
+                LockFreezeRequest::Propose {
+                    proposal: prop.clone(),
+                    current_manifest: Some(m1.clone()),
+                },
+                now,
+            )
+            .unwrap();
+        exports.push(
+            serde_json::from_value::<SnapshotExport>(body["snapshot_export"].clone()).unwrap(),
+        );
+    }
+    let (_, ack2_body) = db2a
+        .process_lock_import(
+            &cfg2,
+            LockImportRequest {
+                anchor_id: aid,
+                active_manifest: m1.clone(),
+                proposal: prop.clone(),
+                snapshots: exports.clone(),
+                quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    let ack2: ImportAck = serde_json::from_value(ack2_body["import_ack"].clone()).unwrap();
+    let (ish, mut acks) = import_targets(&[&s1, &s4], &m1, &prop, &exports, &[], now);
+    acks.push(ack2);
+    // Commit sig from distinct members s1 + db2a
+    let (_, cs1_body) = s1
+        .state
+        .db
+        .process_lock_commit(
+            &s1.state.config,
+            LockCommitRequest::SignCommit {
+                anchor_id: aid,
+                proposal: prop.clone(),
+                imported_state_hash: ish,
+                import_acks: acks.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    let (_, cs2_body) = db2a
+        .process_lock_commit(
+            &cfg2,
+            LockCommitRequest::SignCommit {
+                anchor_id: aid,
+                proposal: prop.clone(),
+                imported_state_hash: ish,
+                import_acks: acks.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    let m2 = AnchorManifest {
+        revision: 2,
+        threshold: 2,
+        servers: vec![e1, e2, e4.clone()],
+        successors: Vec::new(),
+        authority: m1.authority.clone(),
+        migration_chain: vec![MigrationCert {
+            anchor_id: aid,
+            genesis_manifest: Some(Box::new(m1)),
+            proposal: prop.clone(),
+            imported_state_hash: ish,
+            import_acks: acks,
+            commit_sigs: vec![
+                serde_json::from_value::<CommitteeSignature>(
+                    cs1_body["committee_signature"].clone(),
+                )
+                .unwrap(),
+                serde_json::from_value::<CommitteeSignature>(
+                    cs2_body["committee_signature"].clone(),
+                )
+                .unwrap(),
+            ],
+        }],
+        issued_at_ms: prop.proposed_at * 1_000,
+        retain_until_quarter: quarter,
+    };
+    let (c_fin, _) = s4
+        .state
+        .db
+        .process_lock_commit(
+            &s4.state.config,
+            LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: m2,
+                import_snapshots: exports,
+                import_quorum_certificates: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(c_fin, 200);
+
+    ThreeWayRivalFixture {
+        _dirs: [d2a, d2b, d3a, d3b],
+        s4,
+        aid,
+        bkt4: derive_bucket(&aid, &e4.lock_pub),
+        cb: cb.clone(),
+        cc: cc.clone(),
+        qc_b: QuorumCertificate {
+            slot: cb.slot,
+            child_lock: cb.child_lock,
+            receipts: vec![rb2[1].clone(), rb3[1].clone()],
+        },
+        qc_c: QuorumCertificate {
+            slot: cc.slot,
+            child_lock: cc.child_lock,
+            receipts: vec![rc2[1].clone(), rc3[1].clone()],
+        },
+        now,
+    }
+}
+
+#[tokio::test]
+async fn test_three_way_distinct_slot_rival_does_not_stop_at_unqcd_first_rival() {
+    let fx = setup_three_way_rival_committee().await;
+    // All three competing child slots (ca < cb < cc) sit in s4's LOCK_CONFLICTS with ca un-QC'd.
+    // Sending [cc] with [QC_rev1(cb), QC_rev1(cc)] must NOT stop on ca and heal cc.
+    let (code_tie, body_tie) = fx
+        .s4
+        .state
+        .db
+        .process_lock_batch(
+            &fx.s4.state.config,
+            LockBatchRequest {
+                anchor_id: fx.aid,
+                bucket: fx.bkt4,
+                recipient_nonce: [0x55; 32],
+                entries: vec![fx.cc.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: vec![fx.qc_b, fx.qc_c.clone()],
+            },
+            fx.now + 1,
+        )
+        .unwrap();
+    assert_eq!(code_tie, 200);
+    assert_eq!(
+        body_tie["status"], "conflict",
+        "cc must be rejected with conflict_seen against rival cb even though ca sorts first"
+    );
+    assert_eq!(body_tie["conflict"]["receipt"]["kind"], "conflict_seen");
+    assert_eq!(
+        body_tie["conflict"]["competing_entry"],
+        fx.cb.to_wire_hex().unwrap()
+    );
+
+    // Subsequent single-QC retry for [cc] remains blocked because both cb and cc are DualQcLocked.
+    let (code_after, body_after) = fx
+        .s4
+        .state
+        .db
+        .process_lock_batch(
+            &fx.s4.state.config,
+            LockBatchRequest {
+                anchor_id: fx.aid,
+                bucket: fx.bkt4,
+                recipient_nonce: [0x56; 32],
+                entries: vec![fx.cc.to_wire_hex().unwrap()],
+                manifest: None,
+                genesis_ticket: None,
+                known_head_receipt: None,
+                quorum_certificates: vec![fx.qc_c],
+            },
+            fx.now + 2,
+        )
+        .unwrap();
+    assert_eq!(code_after, 200);
+    assert_eq!(body_after["status"], "conflict");
+    assert_eq!(body_after["conflict"]["receipt"]["kind"], "conflict_seen");
+}

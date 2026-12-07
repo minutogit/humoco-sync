@@ -1840,39 +1840,44 @@ impl SyncDb {
                             re.clone(),
                             dec.entries,
                         ));
-                        break;
                     }
                 }
-                if let Some((rk, r_orig_rev, r_prov, r_win, re, r_entries)) =
-                    distinct_rivals.into_iter().next()
-                {
-                    if r_win.is_some() {
+                if !distinct_rivals.is_empty() {
+                    if distinct_rivals
+                        .iter()
+                        .any(|(_, _, _, r_win, _, _)| r_win.is_some())
+                    {
                         return Ok(LockBatchTxOutcome::OutputBranchClaimed {
                             parent_slot: parent_slot_hex,
                             output_branch: entry.output_branch,
                         });
                     }
-                    let re_wire = re
-                        .to_wire_bytes()
-                        .map_err(|e| DbError::Backend(e.to_string()))?;
-                    let re_hash = re
-                        .entry_hash()
-                        .map_err(|e| DbError::Backend(e.to_string()))?;
-                    let c_pending_rival = PendingReceipt {
-                        kind: LockReceiptKind::ConflictSeen,
-                        slot: re.slot,
-                        child_lock: re.child_lock,
-                        entry_hash: re_hash,
-                        write_seq: bucket.write_seq,
-                        bucket_head: bucket.bucket_head,
-                    };
-                    if r_prov == ConflictProvenance::DualQcLocked {
-                        conflict = Some(Box::new(PendingConflict {
+                    let make_rival_pending = |re: &LockEntry| -> Result<PendingConflict, DbError> {
+                        let re_wire = re
+                            .to_wire_bytes()
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        let re_hash = re
+                            .entry_hash()
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        Ok(PendingConflict {
                             idx,
                             slot: entry.slot,
-                            receipt: c_pending_rival,
+                            receipt: PendingReceipt {
+                                kind: LockReceiptKind::ConflictSeen,
+                                slot: re.slot,
+                                child_lock: re.child_lock,
+                                entry_hash: re_hash,
+                                write_seq: bucket.write_seq,
+                                bucket_head: bucket.bucket_head,
+                            },
                             stored_hex: hex::encode(re_wire),
-                        }));
+                        })
+                    };
+                    if let Some((_, _, _, _, dual_re, _)) = distinct_rivals
+                        .iter()
+                        .find(|(_, _, r_prov, _, _, _)| *r_prov == ConflictProvenance::DualQcLocked)
+                    {
+                        conflict = Some(Box::new(make_rival_pending(dual_re)?));
                         break;
                     }
                     let e_origin_rev = match conflicts_tbl.get(e_key.as_str())? {
@@ -1881,13 +1886,6 @@ impl SyncDb {
                         }
                         None => current_revision,
                     };
-                    let r_scope = ConflictQcScope {
-                        active_manifest: active_manifest.as_ref(),
-                        anchor_id: &bucket.anchor_id,
-                        retain_until_quarter: bucket.retain_until_quarter,
-                        origin_rev: r_orig_rev,
-                        current_revision,
-                    };
                     let e_scope = ConflictQcScope {
                         active_manifest: active_manifest.as_ref(),
                         anchor_id: &bucket.anchor_id,
@@ -1895,82 +1893,109 @@ impl SyncDb {
                         origin_rev: e_origin_rev,
                         current_revision,
                     };
-                    let riv_qc_rev = max_valid_qc_rev_for_conflict(
-                        &re,
-                        re_hash,
-                        &req.quorum_certificates,
-                        &r_scope,
-                    );
                     let inc_qc_rev = max_valid_qc_rev_for_conflict(
                         entry,
                         incoming_entry_hash,
                         &req.quorum_certificates,
                         &e_scope,
                     );
-                    if matches!((inc_qc_rev, riv_qc_rev), (Some(a), Some(b)) if a == b) {
-                        let rk_encoded = LockEntryStorageExt::encode_conflict_group(
-                            r_orig_rev,
-                            ConflictProvenance::DualQcLocked,
-                            None,
-                            &r_entries,
-                        )?;
-                        conflicts_tbl.insert(rk.as_str(), rk_encoded.as_slice())?;
-                        let existing_e_opt = conflicts_tbl
-                            .get(e_key.as_str())?
-                            .map(|g| g.value().to_vec());
-                        if let Some(existing_e) = existing_e_opt {
-                            let mut edec = LockEntryStorageExt::decode_conflict_group(&existing_e)?;
-                            if !edec.entries.iter().any(|st| {
-                                st.to_wire_bytes()
-                                    .map(|w| {
-                                        w[..LOCK_ENTRY_IDENTITY_LEN]
-                                            == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
-                                    })
-                                    .unwrap_or(false)
-                            }) {
-                                edec.entries.push(entry.clone());
-                                edec.entries
-                                    .sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
+                    let mut max_riv_qc_rev: Option<u64> = None;
+                    let mut max_rival_indices: Vec<usize> = Vec::new();
+                    for (ri, (_, r_orig_rev, _, _, re, _)) in distinct_rivals.iter().enumerate() {
+                        let re_hash = re
+                            .entry_hash()
+                            .map_err(|e| DbError::Backend(e.to_string()))?;
+                        let r_scope = ConflictQcScope {
+                            active_manifest: active_manifest.as_ref(),
+                            anchor_id: &bucket.anchor_id,
+                            retain_until_quarter: bucket.retain_until_quarter,
+                            origin_rev: *r_orig_rev,
+                            current_revision,
+                        };
+                        if let Some(rr) = max_valid_qc_rev_for_conflict(
+                            re,
+                            re_hash,
+                            &req.quorum_certificates,
+                            &r_scope,
+                        ) {
+                            match max_riv_qc_rev {
+                                None => {
+                                    max_riv_qc_rev = Some(rr);
+                                    max_rival_indices.push(ri);
+                                }
+                                Some(best) if rr > best => {
+                                    max_riv_qc_rev = Some(rr);
+                                    max_rival_indices.clear();
+                                    max_rival_indices.push(ri);
+                                }
+                                Some(best) if rr == best => {
+                                    max_rival_indices.push(ri);
+                                }
+                                Some(_) => {}
                             }
-                            let ek_encoded = LockEntryStorageExt::encode_conflict_group(
-                                edec.origin_rev,
-                                ConflictProvenance::DualQcLocked,
-                                None,
-                                &edec.entries,
-                            )?;
-                            conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
-                        } else if entries_tbl.get(e_key.as_str())?.is_none()
-                            && bucket.entry_count < max_bucket_entries
-                        {
-                            let ek_encoded = LockEntryStorageExt::encode_conflict_group(
-                                current_revision,
-                                ConflictProvenance::DualQcLocked,
-                                None,
-                                std::slice::from_ref(entry),
-                            )?;
-                            conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
-                            let file_hex = hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
-                            let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
-                            file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
-                            used_inodes = used_inodes.saturating_add(1);
-                            bucket.entry_count = bucket.entry_count.saturating_add(1);
                         }
-                        conflict = Some(Box::new(PendingConflict {
-                            idx,
-                            slot: entry.slot,
-                            receipt: c_pending_rival,
-                            stored_hex: hex::encode(re_wire),
-                        }));
-                        break;
                     }
-                    if let Some(rr) = riv_qc_rev {
-                        if inc_qc_rev.is_none_or(|ir| rr > ir) {
-                            conflict = Some(Box::new(PendingConflict {
-                                idx,
-                                slot: entry.slot,
-                                receipt: c_pending_rival,
-                                stored_hex: hex::encode(re_wire),
-                            }));
+                    if let Some(max_rr) = max_riv_qc_rev {
+                        let lead_re = distinct_rivals[max_rival_indices[0]].4.clone();
+                        if inc_qc_rev == Some(max_rr) {
+                            for &ri in &max_rival_indices {
+                                let (ref rk, r_orig_rev, _, _, _, ref r_entries) =
+                                    distinct_rivals[ri];
+                                let rk_encoded = LockEntryStorageExt::encode_conflict_group(
+                                    r_orig_rev,
+                                    ConflictProvenance::DualQcLocked,
+                                    None,
+                                    r_entries,
+                                )?;
+                                conflicts_tbl.insert(rk.as_str(), rk_encoded.as_slice())?;
+                            }
+                            let existing_e_opt = conflicts_tbl
+                                .get(e_key.as_str())?
+                                .map(|g| g.value().to_vec());
+                            if let Some(existing_e) = existing_e_opt {
+                                let mut edec =
+                                    LockEntryStorageExt::decode_conflict_group(&existing_e)?;
+                                if !edec.entries.iter().any(|st| {
+                                    st.to_wire_bytes()
+                                        .map(|w| {
+                                            w[..LOCK_ENTRY_IDENTITY_LEN]
+                                                == incoming_wire[..LOCK_ENTRY_IDENTITY_LEN]
+                                        })
+                                        .unwrap_or(false)
+                                }) {
+                                    edec.entries.push(entry.clone());
+                                    edec.entries
+                                        .sort_by_key(|e| e.entry_hash().unwrap_or([0; 32]));
+                                }
+                                let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                    edec.origin_rev,
+                                    ConflictProvenance::DualQcLocked,
+                                    None,
+                                    &edec.entries,
+                                )?;
+                                conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                            } else if entries_tbl.get(e_key.as_str())?.is_none()
+                                && bucket.entry_count < max_bucket_entries
+                            {
+                                let ek_encoded = LockEntryStorageExt::encode_conflict_group(
+                                    current_revision,
+                                    ConflictProvenance::DualQcLocked,
+                                    None,
+                                    std::slice::from_ref(entry),
+                                )?;
+                                conflicts_tbl.insert(e_key.as_str(), ek_encoded.as_slice())?;
+                                let file_hex =
+                                    hex::encode(derive_slot_file_id(&entry.slot, &lock_pub));
+                                let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                                file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
+                                used_inodes = used_inodes.saturating_add(1);
+                                bucket.entry_count = bucket.entry_count.saturating_add(1);
+                            }
+                            conflict = Some(Box::new(make_rival_pending(&lead_re)?));
+                            break;
+                        }
+                        if inc_qc_rev.is_none_or(|ir| max_rr > ir) {
+                            conflict = Some(Box::new(make_rival_pending(&lead_re)?));
                             break;
                         }
                     } else if inc_qc_rev.is_none() {

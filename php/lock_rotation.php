@@ -796,6 +796,7 @@ function lock_resolve_import_union(
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
         if (count($list) === 1) { $postQc[] = $list[0]; continue; }
         if (!empty($inheritedDualQcSlots[$slot32])) {
+            $dualQcSlots[$slot32] = true;
             foreach ($list as $e) $postQc[] = $e;
             continue;
         }
@@ -815,16 +816,23 @@ function lock_resolve_import_union(
 
     usort($postQc, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
 
+    $branchHasInheritedDualQc = [];
     $qcBranchCandidates = [];
     foreach ($postQc as $e) {
         if ($e['depth'] === 0) continue;
+        $parentsForE = $matchedParents[$e['entryHash']] ?? [];
+        if (!empty($inheritedDualQcSlots[$e['slot']])) {
+            foreach ($parentsForE as $candPar) {
+                $branchHasInheritedDualQc[$candPar . ':' . $e['ob']] = true;
+            }
+        }
         $oRev = $slotOriginRevs[$e['slot']] ?? $activeRev;
         $bestQcRev = null;
         for ($r = $activeRev; $r >= $oRev; $r--) {
             if ($entryHasQcAtRev($e, $r)) { $bestQcRev = $r; break; }
         }
         if ($bestQcRev !== null) {
-            foreach ($matchedParents[$e['entryHash']] ?? [] as $candPar) {
+            foreach ($parentsForE as $candPar) {
                 $qcK = $candPar . ':' . $e['ob'];
                 if (!isset($qcBranchCandidates[$qcK]) || $bestQcRev > $qcBranchCandidates[$qcK][0]) {
                     $qcBranchCandidates[$qcK] = [$bestQcRev, [$e['slot'] => true]];
@@ -834,9 +842,9 @@ function lock_resolve_import_union(
             }
         }
     }
-    $qcBranchSlot = []; $dualQcBranches = [];
+    $qcBranchSlot = []; $dualQcBranches = $branchHasInheritedDualQc;
     foreach ($qcBranchCandidates as $qcK => [$bestRev, $slotSet]) {
-        if (count($slotSet) === 1) {
+        if (count($slotSet) === 1 && empty($branchHasInheritedDualQc[$qcK])) {
             $qcBranchSlot[$qcK] = (string)array_key_first($slotSet);
         } elseif (count($slotSet) >= 2) {
             $dualQcBranches[$qcK] = true;
@@ -862,9 +870,9 @@ function lock_resolve_import_union(
         $survivingInTopoOrder[] = [$e['depth'], $e['slot'], $eh];
     }
 
-    $quarantinedEntryHashes = []; $rootConflictSlots = []; $dualQcEntryHashes = [];
+    $quarantinedEntryHashes = []; $rootConflictSlots = [];
     foreach ($liveBySlot as $slot32 => $list) {
-        if (count($list) >= 2 || !empty($inheritedDualQcSlots[$slot32]) || !empty($dualQcSlots[$slot32])) {
+        if (count($list) >= 2) {
             $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
             $rootConflictSlots[$slot32] = true;
             foreach ($list as $e) {
@@ -887,14 +895,14 @@ function lock_resolve_import_union(
             foreach (array_keys($slotMap) as $compSlot) {
                 $groupOrigin = min($groupOrigin, $slotOriginRevs[$compSlot] ?? $activeRev);
                 $rootConflictSlots[$compSlot] = true;
+                if (!empty($dualQcBranches[$branchKey])) {
+                    $dualQcSlots[$compSlot] = true;
+                }
             }
             foreach ($slotMap as $ehList) {
                 foreach ($ehList as $eh) {
                     if (!isset($quarantinedEntryHashes[$eh]) || $groupOrigin < $quarantinedEntryHashes[$eh]) {
                         $quarantinedEntryHashes[$eh] = $groupOrigin;
-                    }
-                    if (!empty($dualQcBranches[$branchKey])) {
-                        $dualQcEntryHashes[$eh] = true;
                     }
                 }
             }
@@ -921,9 +929,7 @@ function lock_resolve_import_union(
     foreach ($liveBySlot as $slot32 => $list) {
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
         $slotQuarantineRev = null;
-        $hasDualEntry = !empty($inheritedDualQcSlots[$slot32]) || !empty($dualQcSlots[$slot32]);
         foreach ($list as $e) {
-            if (!empty($dualQcEntryHashes[$e['entryHash']])) $hasDualEntry = true;
             $qRev = $quarantinedEntryHashes[$e['entryHash']] ?? null;
             if ($qRev !== null && ($slotQuarantineRev === null || $qRev < $slotQuarantineRev)) {
                 $slotQuarantineRev = $qRev;
@@ -934,11 +940,14 @@ function lock_resolve_import_union(
             $k = bin2hex($pEh) . ':' . $e['ob']; $sH = bin2hex($e['slot']);
             if (!isset($outClaims[$k])) $outClaims[$k] = $sH;
         }
-        if (count($list) === 1 && $slotQuarantineRev === null && !$hasDualEntry) {
+        if (count($list) === 1 && $slotQuarantineRev === null) {
             $slotsResolved[$slot32] = ['single', $list[0]];
         } else {
-            $oRev = $slotQuarantineRev ?? ($slotOriginRevs[$slot32] ?? $activeRev);
-            $prov = $hasDualEntry ? 'dual_qc_locked' : (!empty($rootConflictSlots[$slot32]) ? 'root_conflict' : 'descendant_quarantine');
+            $slotOrigin = $slotOriginRevs[$slot32] ?? $activeRev;
+            $oRev = $slotQuarantineRev !== null ? min($slotQuarantineRev, $slotOrigin) : $slotOrigin;
+            $prov = (!empty($dualQcSlots[$slot32]) && !empty($rootConflictSlots[$slot32]))
+                ? 'dual_qc_locked'
+                : (!empty($rootConflictSlots[$slot32]) ? 'root_conflict' : 'descendant_quarantine');
             $slotsResolved[$slot32] = ['conflict', $oRev, $prov, $list];
         }
     }
@@ -949,7 +958,7 @@ function lock_resolve_import_union(
         $impPre .= $s32;
         if ($item[0] === 'single') $impPre .= "\x01" . $item[1]['entryHash'];
         else {
-            $impPre .= "\x02" . pack('P', $item[1]) . lock_provenance_tag($item[2]) . pack('P', count($item[3]));
+            $impPre .= "\x02" . lock_provenance_tag($item[2]) . pack('P', $item[1]) . pack('P', count($item[3]));
             foreach ($item[3] as $e) $impPre .= $e['entryHash'];
         }
     }
