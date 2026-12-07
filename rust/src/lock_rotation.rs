@@ -4,9 +4,10 @@ use ed25519_dalek::{Signer, SigningKey};
 use humoco_proto::{
     compute_bucket_init_head, compute_bucket_step_head, compute_freeze_state_hash,
     decode_hex_fixed, derive_bucket, derive_slot_file_id, format_quarter, resolve_import_union,
-    AnchorManifest, CommitteeSignature, ConflictGroupExport, CreatorHeartbeat, FreezeSnapshot,
-    ImportAck, LockEntry, LockPubKey, MigrationCert, MigrationProposal, MigrationVeto,
-    ProposalInitiator, QuorumCertificate, ResolvedSlot, SnapshotExport, LOCK_ENTRY_WIRE_LEN,
+    AnchorManifest, CommitteeSignature, ConflictGroupExport, ConflictProvenance, CreatorHeartbeat,
+    FreezeSnapshot, ImportAck, LockEntry, LockPubKey, MigrationCert, MigrationProposal,
+    MigrationVeto, ProposalInitiator, QuorumCertificate, ResolvedImportUnion, ResolvedSlot,
+    SnapshotExport, LOCK_ENTRY_WIRE_LEN,
 };
 use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,7 @@ pub(crate) fn effective_proposal_timelock_secs(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredConflictGroup {
     pub(crate) origin_rev: u64,
+    pub(crate) provenance: ConflictProvenance,
     #[serde(default)]
     pub(crate) resolved_winner: Option<String>,
     pub(crate) entries: Vec<String>,
@@ -61,11 +63,15 @@ pub(crate) struct StoredConflictGroup {
 
 pub(crate) struct DecodedConflictGroup {
     pub(crate) origin_rev: u64,
+    pub(crate) provenance: ConflictProvenance,
     pub(crate) resolved_winner: Option<[u8; 32]>,
     pub(crate) entries: Vec<LockEntry>,
 }
 
-pub(crate) type ExportedBucketEntries = (Vec<LockEntry>, Vec<(u64, Vec<LockEntry>)>);
+pub(crate) type ExportedBucketEntries = (
+    Vec<LockEntry>,
+    Vec<(u64, ConflictProvenance, Vec<LockEntry>)>,
+);
 
 pub(crate) struct LockEntryStorageExt;
 
@@ -92,6 +98,7 @@ impl LockEntryStorageExt {
         }
         Ok(DecodedConflictGroup {
             origin_rev: stored.origin_rev,
+            provenance: stored.provenance,
             resolved_winner,
             entries: out,
         })
@@ -99,6 +106,7 @@ impl LockEntryStorageExt {
 
     pub(crate) fn encode_conflict_group(
         origin_rev: u64,
+        provenance: ConflictProvenance,
         resolved_winner: Option<[u8; 32]>,
         entries: &[LockEntry],
     ) -> Result<Vec<u8>, DbError> {
@@ -117,6 +125,7 @@ impl LockEntryStorageExt {
         }
         let stored = StoredConflictGroup {
             origin_rev,
+            provenance,
             resolved_winner: resolved_winner.map(hex::encode),
             entries: hexes,
         };
@@ -131,16 +140,10 @@ pub struct VotedProposalRecord {
     pub proposal_hash: [u8; 32],
     pub accepted_at: u64,
     pub effective_at: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportedProposalRecord {
-    #[serde(with = "humoco_proto::types::serde_hex_32")]
-    pub proposal_hash: [u8; 32],
-    pub to_rev: u64,
-    #[serde(with = "humoco_proto::types::serde_hex_32")]
-    pub imported_state_hash: [u8; 32],
-    pub acked_at: u64,
+    #[serde(default, with = "humoco_proto::types::serde_hex_opt_32")]
+    pub committed_state_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub committed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,7 +158,6 @@ pub struct AnchorRotationRecord {
     pub last_creator_activity_secs: u64,
     pub voted_proposals_by_rev: BTreeMap<u64, VotedProposalRecord>,
     pub vetoed_proposal_hashes: Vec<[u8; 32]>,
-    pub imported_proposal: Option<ImportedProposalRecord>,
     #[serde(default)]
     pub self_frozen_origin: Option<SelfFrozenOrigin>,
 }
@@ -167,7 +169,6 @@ impl AnchorRotationRecord {
             last_creator_activity_secs: now_secs,
             voted_proposals_by_rev: BTreeMap::new(),
             vetoed_proposal_hashes: Vec::new(),
-            imported_proposal: None,
             self_frozen_origin: None,
         }
     }
@@ -183,7 +184,10 @@ fn restore_non_proposal_freeze_state(rot: &AnchorRotationRecord) -> BucketFreeze
     }
 }
 
-fn manifests_share_chain_prefix(existing: &AnchorManifest, incoming: &AnchorManifest) -> bool {
+pub(crate) fn manifests_share_chain_prefix(
+    existing: &AnchorManifest,
+    incoming: &AnchorManifest,
+) -> bool {
     if incoming.revision < existing.revision {
         return false;
     }
@@ -249,6 +253,10 @@ pub enum LockCommitRequest {
         #[serde(with = "humoco_proto::types::serde_hex_32")]
         anchor_id: [u8; 32],
         new_manifest: AnchorManifest,
+        #[serde(default)]
+        import_snapshots: Vec<SnapshotExport>,
+        #[serde(default)]
+        import_quorum_certificates: Vec<QuorumCertificate>,
     },
 }
 
@@ -279,7 +287,7 @@ fn export_bucket_entries(
         let (k, v) = item?;
         if k.value().starts_with(&prefix) {
             let cg = LockEntryStorageExt::decode_conflict_group(v.value())?;
-            conflicts.push((cg.origin_rev, cg.entries));
+            conflicts.push((cg.origin_rev, cg.provenance, cg.entries));
         }
     }
 
@@ -335,7 +343,7 @@ fn build_signed_snapshot_export(
         );
     }
     let mut hex_conflicts = Vec::with_capacity(conflicts.len());
-    for (origin_rev, group) in conflicts {
+    for (origin_rev, provenance, group) in conflicts {
         let mut g_hex = Vec::with_capacity(group.len());
         for e in group {
             g_hex.push(
@@ -345,6 +353,7 @@ fn build_signed_snapshot_export(
         }
         hex_conflicts.push(ConflictGroupExport {
             origin_rev,
+            provenance,
             entries: g_hex,
         });
     }
@@ -535,10 +544,13 @@ impl SyncDb {
             .as_ref()
             .map(|r| r.active_manifest.revision)
             .unwrap_or(1);
-        let voted = rot_opt
+        let voted_rec = rot_opt
             .as_ref()
-            .and_then(|r| r.voted_proposals_by_rev.get(&rev))
-            .map(|vp| vp.proposal.clone());
+            .and_then(|r| r.voted_proposals_by_rev.get(&rev));
+        let voted = voted_rec.map(|vp| vp.proposal.clone());
+        let committed_state_hash = voted_rec
+            .and_then(|vp| vp.committed_state_hash)
+            .map(hex::encode);
 
         let snapshot_export = match &b.freeze_state {
             BucketFreezeState::PreProposal {
@@ -587,6 +599,7 @@ impl SyncDb {
             "last_creator_activity_secs": rot_opt.as_ref().map(|r| r.last_creator_activity_secs),
             "bucket_freeze_state": b.freeze_state,
             "voted_proposal": voted,
+            "committed_state_hash": committed_state_hash,
             "snapshot_export": snapshot_export,
         }))
     }
@@ -859,6 +872,8 @@ impl SyncDb {
                         proposal_hash: prop_hash,
                         accepted_at: now_secs,
                         effective_at,
+                        committed_state_hash: None,
+                        committed_at: None,
                     },
                 );
                 if let BucketFreezeState::SelfFrozen {
@@ -955,6 +970,12 @@ impl SyncDb {
                     };
                     if vp.proposal_hash != veto.proposal_hash {
                         return Err(DbError::http(409, "Veto proposal_hash mismatch"));
+                    }
+                    if vp.committed_state_hash.is_some() {
+                        return Err(DbError::http(
+                            409,
+                            "Proposal commit already signed; veto window closed",
+                        ));
                     }
                     if now_secs >= vp.effective_at {
                         return Err(DbError::http(
@@ -1079,267 +1100,98 @@ impl SyncDb {
         let bucket = derive_bucket(&req.anchor_id, &lock_pub);
         let bucket_hex = hex::encode(bucket);
         let anchor_hex = hex::encode(req.anchor_id);
-        let quarter_str = format_quarter(req.proposal.retain_until_quarter)
+        let _quarter_str = format_quarter(req.proposal.retain_until_quarter)
             .map_err(|e| DbError::Backend(e.to_string()))?;
 
-        let write_txn = self.raw_db().begin_write()?;
-        let ack = {
-            let mut meta = write_txn.open_table(SERVER_META)?;
-            let mut buckets = write_txn.open_table(LOCK_BUCKETS)?;
-            let mut entries_tbl = write_txn.open_table(LOCK_ENTRIES)?;
-            let mut conflicts_tbl = write_txn.open_table(LOCK_CONFLICTS)?;
-            let mut claims_tbl = write_txn.open_table(LOCK_OUTPUT_CLAIMS)?;
-            let mut file_idx = write_txn.open_table(LOCK_FILE_INDEX)?;
-            let mut quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
-            let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
-            let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
+        // Stateless read-only validation: ?lock_import NEVER mutates bucket or staging state,
+        // so concurrent/adversarial ?lock_import requests cannot evict or corrupt a Finalize.
+        let read_txn = self.raw_db().begin_read()?;
+        let meta = read_txn.open_table(SERVER_META)?;
+        let buckets = read_txn.open_table(LOCK_BUCKETS)?;
+        let entries_tbl = read_txn.open_table(LOCK_ENTRIES)?;
+        let conflicts_tbl = read_txn.open_table(LOCK_CONFLICTS)?;
+        let rotations_tbl = read_txn.open_table(LOCK_ROTATIONS)?;
 
-            let incoming_creator_activity = req
-                .active_manifest
-                .latest_creator_activity_secs()
-                .map_err(|e| DbError::http(400, e))?
-                .min(now_secs);
-            let mut rot: AnchorRotationRecord = match rotations_tbl.get(anchor_hex.as_str())? {
-                Some(g) => {
-                    let mut existing: AnchorRotationRecord = serde_json::from_slice(g.value())?;
-                    if req.proposal.to_rev <= existing.active_manifest.revision {
-                        return Err(DbError::http(
-                            409,
-                            "Target revision has already been finalized",
-                        ));
-                    }
-                    if !manifests_share_chain_prefix(
-                        &existing.active_manifest,
-                        &req.active_manifest,
-                    ) {
-                        return Err(DbError::http(
-                            409,
-                            "Active manifest conflicts with finalized history on this server",
-                        ));
-                    }
-                    existing.last_creator_activity_secs = existing
-                        .last_creator_activity_secs
-                        .max(incoming_creator_activity);
-                    existing
-                }
-                None => AnchorRotationRecord::new(
-                    req.active_manifest.clone(),
-                    incoming_creator_activity,
-                ),
-            };
-
-            if rot.vetoed_proposal_hashes.contains(&prop_hash) {
+        if let Some(g) = rotations_tbl.get(anchor_hex.as_str())? {
+            let existing: AnchorRotationRecord = serde_json::from_slice(g.value())?;
+            if req.proposal.to_rev <= existing.active_manifest.revision {
+                return Err(DbError::http(
+                    409,
+                    "Target revision has already been finalized",
+                ));
+            }
+            if !manifests_share_chain_prefix(&existing.active_manifest, &req.active_manifest) {
+                return Err(DbError::http(
+                    409,
+                    "Active manifest conflicts with finalized history on this server",
+                ));
+            }
+            if existing.vetoed_proposal_hashes.contains(&prop_hash) {
                 return Err(DbError::http(409, "Proposal was vetoed on this server"));
             }
+        }
 
-            if let Some(ref existing_imp) = rot.imported_proposal {
-                if existing_imp.proposal_hash == prop_hash
-                    && existing_imp.to_rev == req.proposal.to_rev
-                    && existing_imp.imported_state_hash == union.imported_state_hash
-                {
-                    let mut ack = ImportAck {
-                        anchor_id: req.anchor_id,
-                        proposal_hash: prop_hash,
-                        to_rev: req.proposal.to_rev,
-                        imported_state_hash: union.imported_state_hash,
-                        retain_until_quarter: req.proposal.retain_until_quarter,
-                        lock_pub,
-                        acked_at: existing_imp.acked_at,
-                        sig: [0; 64],
-                    };
-                    ack.sig = lock_sk.sign(&ack.digest()).to_bytes();
-                    return Ok((
-                        200,
-                        serde_json::json!({
-                            "status": "imported",
-                            "import_ack": ack,
-                            "imported_slots": union.slots.len(),
-                        }),
-                    ));
-                }
-            }
-
-            let prev_bucket: Option<LockBucketRecord> = match buckets.get(bucket_hex.as_str())? {
-                Some(g) => Some(serde_json::from_slice(g.value())?),
-                None => None,
-            };
-            if let Some(ref pb) = prev_bucket {
-                if is_quarter_retention_expired(pb.retain_until_quarter, now_secs) {
-                    return Err(DbError::http(410, "retention_expired"));
-                }
-            }
-            if prev_bucket.is_none() && buckets.len()? >= cfg.lock.max_buckets {
-                return Err(DbError::http(507, "Lock bucket budget exhausted"));
-            }
-
-            let mut used_inodes = read_used_inodes(&meta)?;
-            let prefix = bucket_entry_prefix(&bucket_hex);
-            let removed_single = remove_keys_with_prefix(&mut entries_tbl, &prefix)?;
-            let removed_conf = remove_keys_with_prefix(&mut conflicts_tbl, &prefix)?;
-            let _ = remove_keys_with_prefix(&mut claims_tbl, &prefix)?;
-            let f_prefix = format!("{}/{}/", quarter_str, bucket_hex);
-            let _ = remove_keys_with_prefix(&mut file_idx, &f_prefix)?;
-
-            let old_inodes = (removed_single.len() + removed_conf.len()) as u64;
-            let new_inodes = union.slots.len() as u64;
-            used_inodes = used_inodes.saturating_sub(old_inodes);
-            if new_inodes > 0
-                && used_inodes.saturating_add(new_inodes) > cfg.lock.max_inodes
-                && prev_bucket.is_none()
-                && used_inodes >= cfg.lock.max_inodes
-            {
-                return Err(DbError::http(507, "Lock inode budget exhausted"));
-            }
-
-            // Preserve monotonic (write_seq, bucket_head) across rotation on existing buckets so
-            // pre-rotation signed LockReceipts cannot falsely trigger 409 bucket_self_frozen.
-            let mut prev_single_hashes: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
-            if prev_bucket.is_some() {
-                for (_, wire) in &removed_single {
-                    if let Ok(entry) = LockEntry::from_wire_bytes(wire) {
-                        if let Ok(eh) = entry.entry_hash() {
-                            prev_single_hashes.insert(entry.slot, eh);
-                        }
-                    }
-                }
-            }
-
-            let (mut write_seq, mut bucket_head) = match prev_bucket.as_ref() {
-                Some(prev_b) => (prev_b.write_seq, prev_b.bucket_head),
-                None => (
-                    0u64,
-                    compute_bucket_init_head(&bucket, req.proposal.retain_until_quarter),
-                ),
-            };
-
-            for (slot, resolved) in &union.slots {
-                let slot_hex = hex::encode(slot);
-                let e_key = bucket_slot_key(&bucket_hex, &slot_hex);
-                match resolved {
-                    ResolvedSlot::Single(entry) => {
-                        let wire = entry
-                            .to_wire_bytes()
-                            .map_err(|e| DbError::Backend(e.to_string()))?;
-                        let eh = entry
-                            .entry_hash()
-                            .map_err(|e| DbError::Backend(e.to_string()))?;
-                        entries_tbl.insert(e_key.as_str(), wire.as_slice())?;
-                        let file_hex = hex::encode(derive_slot_file_id(slot, &lock_pub));
-                        let f_key = file_index_key(&quarter_str, &bucket_hex, &file_hex);
-                        file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
-                        let unchanged_slot = prev_single_hashes
-                            .get(slot)
-                            .is_some_and(|prev_eh| *prev_eh == eh);
-                        if !unchanged_slot {
-                            write_seq = write_seq.saturating_add(1);
-                            bucket_head =
-                                compute_bucket_step_head(&bucket_head, write_seq, slot, &eh);
-                        }
-                    }
-                    ResolvedSlot::Conflict {
-                        origin_rev,
-                        entries: group,
-                    } => {
-                        let encoded =
-                            LockEntryStorageExt::encode_conflict_group(*origin_rev, None, group)?;
-                        conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
-                        let file_hex = hex::encode(derive_slot_file_id(slot, &lock_pub));
-                        let f_key = file_index_key(&quarter_str, &bucket_hex, &file_hex);
-                        file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
-                    }
-                }
-            }
-
-            for ((parent_entry_hash, branch), child_slot) in &union.output_claims {
-                let claim_k =
-                    output_claim_key(&bucket_hex, &hex::encode(parent_entry_hash), *branch);
-                claims_tbl.insert(claim_k.as_str(), child_slot.as_slice())?;
-            }
-
-            used_inodes = used_inodes.saturating_add(new_inodes);
-
-            let resolved_bound_root = match (
-                prev_bucket.as_ref().and_then(|b| b.bound_root_slot),
-                union.bound_root_slot,
-            ) {
-                (Some(prev_brs), Some(union_brs)) if prev_brs != union_brs => {
-                    return Err(DbError::http(
-                        409,
-                        "Imported bound_root_slot conflicts with existing bucket",
-                    ));
-                }
-                (prev_brs, union_brs) => union_brs.or(prev_brs),
-            };
-
-            let prev_ticket_admitted = prev_bucket.as_ref().is_some_and(|b| b.ticket_admitted);
-            // Preserve PermanentProposal/SelfFrozen freeze state if this server is ALSO in OldCommittee
-            // until Phase 3 (?lock_commit Finalize) switches epoch; pure new target starts Active.
-            let freeze_state = match prev_bucket {
-                Some(prev_b) => match prev_b.freeze_state {
-                    BucketFreezeState::SelfFrozen { .. }
-                    | BucketFreezeState::PermanentProposal { .. }
-                    | BucketFreezeState::EpochFrozen { .. } => prev_b.freeze_state,
-                    BucketFreezeState::PreProposal { expires_at, .. } if now_secs < expires_at => {
-                        prev_b.freeze_state
-                    }
-                    BucketFreezeState::Active | BucketFreezeState::PreProposal { .. } => {
-                        BucketFreezeState::Active
-                    }
-                },
-                None => BucketFreezeState::Active,
-            };
-
-            let updated_bucket = LockBucketRecord {
-                anchor_id: req.anchor_id,
-                retain_until_quarter: req.proposal.retain_until_quarter,
-                creator_mig_pub: req.active_manifest.authority.creator_mig_pub,
-                write_seq,
-                bucket_head,
-                bound_root_slot: resolved_bound_root,
-                ticket_admitted: prev_ticket_admitted
-                    || resolved_bound_root.is_some()
-                    || req.active_manifest.authority.cosigner_mig_pubs.is_empty(),
-                entry_count: union.slots.len() as u64,
-                freeze_state,
-            };
-            buckets.insert(
-                bucket_hex.as_str(),
-                serde_json::to_vec(&updated_bucket)?.as_slice(),
-            )?;
-            quarter_idx.insert(
-                quarter_index_key(updated_bucket.retain_until_quarter, &bucket_hex).as_str(),
-                &[] as &[u8],
-            )?;
-            meta.insert(LOCK_USED_INODES_META, used_inodes.to_le_bytes().as_slice())?;
-
-            rot.imported_proposal = Some(ImportedProposalRecord {
-                proposal_hash: prop_hash,
-                to_rev: req.proposal.to_rev,
-                imported_state_hash: union.imported_state_hash,
-                acked_at: now_secs,
-            });
-            rotations_tbl.insert(anchor_hex.as_str(), serde_json::to_vec(&rot)?.as_slice())?;
-            if anchors_tbl.get(anchor_hex.as_str())?.is_none() {
-                anchors_tbl.insert(
-                    anchor_hex.as_str(),
-                    serde_json::to_vec(&req.active_manifest)?.as_slice(),
-                )?;
-            }
-
-            let mut ack = ImportAck {
-                anchor_id: req.anchor_id,
-                proposal_hash: prop_hash,
-                to_rev: req.proposal.to_rev,
-                imported_state_hash: union.imported_state_hash,
-                retain_until_quarter: req.proposal.retain_until_quarter,
-                lock_pub,
-                acked_at: now_secs,
-                sig: [0; 64],
-            };
-            ack.sig = lock_sk.sign(&ack.digest()).to_bytes();
-            ack
+        let prev_bucket: Option<LockBucketRecord> = match buckets.get(bucket_hex.as_str())? {
+            Some(g) => Some(serde_json::from_slice(g.value())?),
+            None => None,
         };
-        write_txn.commit()?;
+        if let Some(ref pb) = prev_bucket {
+            if is_quarter_retention_expired(pb.retain_until_quarter, now_secs) {
+                return Err(DbError::http(410, "retention_expired"));
+            }
+        }
+        if prev_bucket.is_none() && buckets.len()? >= cfg.lock.max_buckets {
+            return Err(DbError::http(507, "Lock bucket budget exhausted"));
+        }
+
+        let used_inodes = read_used_inodes(&meta)?;
+        let prefix = bucket_entry_prefix(&bucket_hex);
+        let mut old_inodes = 0u64;
+        for item in entries_tbl.iter()? {
+            let (k, _) = item?;
+            if k.value().starts_with(&prefix) {
+                old_inodes = old_inodes.saturating_add(1);
+            }
+        }
+        for item in conflicts_tbl.iter()? {
+            let (k, _) = item?;
+            if k.value().starts_with(&prefix) {
+                old_inodes = old_inodes.saturating_add(1);
+            }
+        }
+        let new_inodes = union.slots.len() as u64;
+        let projected_used = used_inodes.saturating_sub(old_inodes);
+        if new_inodes > 0
+            && projected_used.saturating_add(new_inodes) > cfg.lock.max_inodes
+            && prev_bucket.is_none()
+            && projected_used >= cfg.lock.max_inodes
+        {
+            return Err(DbError::http(507, "Lock inode budget exhausted"));
+        }
+
+        if let (Some(prev_brs), Some(union_brs)) = (
+            prev_bucket.as_ref().and_then(|b| b.bound_root_slot),
+            union.bound_root_slot,
+        ) {
+            if prev_brs != union_brs {
+                return Err(DbError::http(
+                    409,
+                    "Imported bound_root_slot conflicts with existing bucket",
+                ));
+            }
+        }
+
+        let mut ack = ImportAck {
+            anchor_id: req.anchor_id,
+            proposal_hash: prop_hash,
+            to_rev: req.proposal.to_rev,
+            imported_state_hash: union.imported_state_hash,
+            retain_until_quarter: req.proposal.retain_until_quarter,
+            lock_pub,
+            acked_at: now_secs,
+            sig: [0; 64],
+        };
+        ack.sig = lock_sk.sign(&ack.digest()).to_bytes();
 
         Ok((
             200,
@@ -1350,7 +1202,186 @@ impl SyncDb {
             }),
         ))
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn apply_import_union_to_bucket(
+    write_txn: &WriteTransaction,
+    cfg: &Config,
+    lock_pub: LockPubKey,
+    anchor_id: [u8; 32],
+    bucket: [u8; 32],
+    bucket_hex: &str,
+    new_manifest: &AnchorManifest,
+    rot: &AnchorRotationRecord,
+    union: &ResolvedImportUnion,
+    now_secs: u64,
+) -> Result<BucketFreezeState, DbError> {
+    let quarter_str = format_quarter(new_manifest.retain_until_quarter)
+        .map_err(|e| DbError::Backend(e.to_string()))?;
+    let mut meta = write_txn.open_table(SERVER_META)?;
+    let mut buckets = write_txn.open_table(LOCK_BUCKETS)?;
+    let mut entries_tbl = write_txn.open_table(LOCK_ENTRIES)?;
+    let mut conflicts_tbl = write_txn.open_table(LOCK_CONFLICTS)?;
+    let mut claims_tbl = write_txn.open_table(LOCK_OUTPUT_CLAIMS)?;
+    let mut file_idx = write_txn.open_table(LOCK_FILE_INDEX)?;
+    let mut quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
+
+    let prev_bucket: Option<LockBucketRecord> = match buckets.get(bucket_hex)? {
+        Some(g) => Some(serde_json::from_slice(g.value())?),
+        None => None,
+    };
+    if let Some(ref pb) = prev_bucket {
+        if is_quarter_retention_expired(pb.retain_until_quarter, now_secs) {
+            return Err(DbError::http(410, "retention_expired"));
+        }
+    }
+    if prev_bucket.is_none() && buckets.len()? >= cfg.lock.max_buckets {
+        return Err(DbError::http(507, "Lock bucket budget exhausted"));
+    }
+
+    let mut used_inodes = read_used_inodes(&meta)?;
+    let prefix = bucket_entry_prefix(bucket_hex);
+    let removed_single = remove_keys_with_prefix(&mut entries_tbl, &prefix)?;
+    let removed_conf = remove_keys_with_prefix(&mut conflicts_tbl, &prefix)?;
+    let _ = remove_keys_with_prefix(&mut claims_tbl, &prefix)?;
+    let f_prefix = format!("{}/{}/", quarter_str, bucket_hex);
+    let _ = remove_keys_with_prefix(&mut file_idx, &f_prefix)?;
+    if let Some(ref pb) = prev_bucket {
+        if pb.retain_until_quarter != new_manifest.retain_until_quarter {
+            if let Ok(prev_q) = format_quarter(pb.retain_until_quarter) {
+                let prev_f_prefix = format!("{}/{}/", prev_q, bucket_hex);
+                let _ = remove_keys_with_prefix(&mut file_idx, &prev_f_prefix)?;
+            }
+        }
+    }
+
+    let old_inodes = (removed_single.len() + removed_conf.len()) as u64;
+    let new_inodes = union.slots.len() as u64;
+    used_inodes = used_inodes.saturating_sub(old_inodes);
+    if new_inodes > 0
+        && used_inodes.saturating_add(new_inodes) > cfg.lock.max_inodes
+        && prev_bucket.is_none()
+        && used_inodes >= cfg.lock.max_inodes
+    {
+        return Err(DbError::http(507, "Lock inode budget exhausted"));
+    }
+
+    // Preserve monotonic (write_seq, bucket_head) across rotation on existing buckets so
+    // pre-rotation signed LockReceipts cannot falsely trigger 409 bucket_self_frozen.
+    let mut prev_single_hashes: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
+    if prev_bucket.is_some() {
+        for (_, wire) in &removed_single {
+            if let Ok(entry) = LockEntry::from_wire_bytes(wire) {
+                if let Ok(eh) = entry.entry_hash() {
+                    prev_single_hashes.insert(entry.slot, eh);
+                }
+            }
+        }
+    }
+
+    let (mut write_seq, mut bucket_head) = match prev_bucket.as_ref() {
+        Some(prev_b) => (prev_b.write_seq, prev_b.bucket_head),
+        None => (
+            0u64,
+            compute_bucket_init_head(&bucket, new_manifest.retain_until_quarter),
+        ),
+    };
+
+    for (slot, resolved) in &union.slots {
+        let slot_hex = hex::encode(slot);
+        let e_key = bucket_slot_key(bucket_hex, &slot_hex);
+        match resolved {
+            ResolvedSlot::Single(entry) => {
+                let wire = entry
+                    .to_wire_bytes()
+                    .map_err(|e| DbError::Backend(e.to_string()))?;
+                let eh = entry
+                    .entry_hash()
+                    .map_err(|e| DbError::Backend(e.to_string()))?;
+                entries_tbl.insert(e_key.as_str(), wire.as_slice())?;
+                let file_hex = hex::encode(derive_slot_file_id(slot, &lock_pub));
+                let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
+                let unchanged_slot = prev_single_hashes
+                    .get(slot)
+                    .is_some_and(|prev_eh| *prev_eh == eh);
+                if !unchanged_slot {
+                    write_seq = write_seq.saturating_add(1);
+                    bucket_head = compute_bucket_step_head(&bucket_head, write_seq, slot, &eh);
+                }
+            }
+            ResolvedSlot::Conflict {
+                origin_rev,
+                provenance,
+                entries: group,
+            } => {
+                let encoded = LockEntryStorageExt::encode_conflict_group(
+                    *origin_rev,
+                    *provenance,
+                    None,
+                    group,
+                )?;
+                conflicts_tbl.insert(e_key.as_str(), encoded.as_slice())?;
+                let file_hex = hex::encode(derive_slot_file_id(slot, &lock_pub));
+                let f_key = file_index_key(&quarter_str, bucket_hex, &file_hex);
+                file_idx.insert(f_key.as_str(), e_key.as_bytes())?;
+            }
+        }
+    }
+
+    for ((parent_entry_hash, branch), child_slot) in &union.output_claims {
+        let claim_k = output_claim_key(bucket_hex, &hex::encode(parent_entry_hash), *branch);
+        claims_tbl.insert(claim_k.as_str(), child_slot.as_slice())?;
+    }
+
+    used_inodes = used_inodes.saturating_add(new_inodes);
+
+    let resolved_bound_root = match (
+        prev_bucket.as_ref().and_then(|b| b.bound_root_slot),
+        union.bound_root_slot,
+    ) {
+        (Some(prev_brs), Some(union_brs)) if prev_brs != union_brs => {
+            return Err(DbError::http(
+                409,
+                "Imported bound_root_slot conflicts with existing bucket",
+            ));
+        }
+        (prev_brs, union_brs) => union_brs.or(prev_brs),
+    };
+
+    let prev_ticket_admitted = prev_bucket.as_ref().is_some_and(|b| b.ticket_admitted);
+    let freeze_state = match prev_bucket.as_ref() {
+        Some(pb) => match pb.freeze_state {
+            BucketFreezeState::SelfFrozen { .. } => pb.freeze_state.clone(),
+            _ => restore_non_proposal_freeze_state(rot),
+        },
+        None => BucketFreezeState::Active,
+    };
+
+    let updated_bucket = LockBucketRecord {
+        anchor_id,
+        retain_until_quarter: new_manifest.retain_until_quarter,
+        creator_mig_pub: new_manifest.authority.creator_mig_pub,
+        write_seq,
+        bucket_head,
+        bound_root_slot: resolved_bound_root,
+        ticket_admitted: prev_ticket_admitted
+            || resolved_bound_root.is_some()
+            || new_manifest.authority.cosigner_mig_pubs.is_empty(),
+        entry_count: union.slots.len() as u64,
+        freeze_state: freeze_state.clone(),
+    };
+    buckets.insert(bucket_hex, serde_json::to_vec(&updated_bucket)?.as_slice())?;
+    quarter_idx.insert(
+        quarter_index_key(updated_bucket.retain_until_quarter, bucket_hex).as_str(),
+        &[] as &[u8],
+    )?;
+    meta.insert(LOCK_USED_INODES_META, used_inodes.to_le_bytes().as_slice())?;
+    Ok(freeze_state)
+}
+
+impl SyncDb {
     pub fn process_lock_commit(
         &self,
         cfg: &Config,
@@ -1383,68 +1414,107 @@ impl SyncDb {
                 let anchor_hex = hex::encode(anchor_id);
                 let prop_hash = proposal.core_digest().map_err(|e| DbError::http(400, e))?;
 
-                let read_txn = self.raw_db().begin_read()?;
-                let rotations_tbl = read_txn.open_table(LOCK_ROTATIONS)?;
-                let Some(g) = rotations_tbl.get(anchor_hex.as_str())? else {
-                    return Err(DbError::http(404, "Anchor rotation record not found"));
-                };
-                let rot: AnchorRotationRecord = serde_json::from_slice(g.value())?;
-                if rot.active_manifest.revision != proposal.from_rev {
-                    return Err(DbError::http(409, "Manifest revision mismatch"));
-                }
-                let prev_committee = rot
-                    .active_manifest
-                    .committee()
-                    .map_err(|e| DbError::Backend(e.to_string()))?;
-                if !prev_committee.contains(&lock_pub) {
-                    return Err(DbError::http(
-                        400,
-                        "This server is not a member of previous committee",
-                    ));
-                }
-                let Some(vp) = rot.voted_proposals_by_rev.get(&proposal.from_rev) else {
-                    return Err(DbError::http(
-                        409,
-                        "Proposal was not locked in voted_proposal[rev]",
-                    ));
-                };
-                if vp.proposal_hash != prop_hash {
-                    return Err(DbError::http(
-                        409,
-                        "Proposal does not match voted_proposal[rev]",
-                    ));
-                }
-                let timelock_secs =
-                    effective_proposal_timelock_secs(cfg, &rot.active_manifest, &vp.proposal);
-                if timelock_secs > 0 && now_secs < vp.effective_at {
-                    return Err(DbError::http(
-                        409,
-                        "Proposal 72h timelock has not elapsed yet",
-                    ));
-                }
-
-                let new_committee = proposal
-                    .new_committee()
-                    .map_err(|e| DbError::http(400, e))?;
-                if import_acks.len() != new_committee.members.len() {
-                    return Err(DbError::http(
-                        400,
-                        "import_acks must cover every target server in new_servers",
-                    ));
-                }
-                let mut seen_targets = std::collections::HashSet::new();
-                for ack in &import_acks {
-                    if ack.anchor_id != anchor_id
-                        || ack.proposal_hash != prop_hash
-                        || ack.to_rev != proposal.to_rev
-                        || ack.imported_state_hash != imported_state_hash
-                        || ack.retain_until_quarter != proposal.retain_until_quarter
-                        || !new_committee.contains(&ack.lock_pub)
-                        || !ack.verify()
-                        || !seen_targets.insert(ack.lock_pub)
-                    {
-                        return Err(DbError::http(401, "Invalid or incomplete ImportAck"));
+                let write_txn = self.raw_db().begin_write()?;
+                let (committed_at, needs_commit) = {
+                    let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
+                    let Some(rot_bytes) = rotations_tbl
+                        .get(anchor_hex.as_str())?
+                        .map(|g| g.value().to_vec())
+                    else {
+                        return Err(DbError::http(404, "Anchor rotation record not found"));
+                    };
+                    let mut rot: AnchorRotationRecord = serde_json::from_slice(&rot_bytes)?;
+                    if rot.active_manifest.revision != proposal.from_rev {
+                        return Err(DbError::http(409, "Manifest revision mismatch"));
                     }
+                    let prev_committee = rot
+                        .active_manifest
+                        .committee()
+                        .map_err(|e| DbError::Backend(e.to_string()))?;
+                    if !prev_committee.contains(&lock_pub) {
+                        return Err(DbError::http(
+                            400,
+                            "This server is not a member of previous committee",
+                        ));
+                    }
+                    let (effective_at, proposal_init_matches, vp_prop_clone, existing_commit) = {
+                        let Some(vp) = rot.voted_proposals_by_rev.get(&proposal.from_rev) else {
+                            return Err(DbError::http(
+                                409,
+                                "Proposal was not locked in voted_proposal[rev]",
+                            ));
+                        };
+                        (
+                            vp.effective_at,
+                            vp.proposal_hash == prop_hash,
+                            vp.proposal.clone(),
+                            vp.committed_state_hash.zip(vp.committed_at),
+                        )
+                    };
+                    if !proposal_init_matches {
+                        return Err(DbError::http(
+                            409,
+                            "Proposal does not match voted_proposal[rev]",
+                        ));
+                    }
+                    let timelock_secs =
+                        effective_proposal_timelock_secs(cfg, &rot.active_manifest, &vp_prop_clone);
+                    if timelock_secs > 0 && now_secs < effective_at {
+                        return Err(DbError::http(
+                            409,
+                            "Proposal 72h timelock has not elapsed yet",
+                        ));
+                    }
+
+                    let new_committee = proposal
+                        .new_committee()
+                        .map_err(|e| DbError::http(400, e))?;
+                    if import_acks.len() != new_committee.members.len() {
+                        return Err(DbError::http(
+                            400,
+                            "import_acks must cover every target server in new_servers",
+                        ));
+                    }
+                    let mut seen_targets = std::collections::HashSet::new();
+                    for ack in &import_acks {
+                        if ack.anchor_id != anchor_id
+                            || ack.proposal_hash != prop_hash
+                            || ack.to_rev != proposal.to_rev
+                            || ack.imported_state_hash != imported_state_hash
+                            || ack.retain_until_quarter != proposal.retain_until_quarter
+                            || !new_committee.contains(&ack.lock_pub)
+                            || !ack.verify()
+                            || !seen_targets.insert(ack.lock_pub)
+                        {
+                            return Err(DbError::http(401, "Invalid or incomplete ImportAck"));
+                        }
+                    }
+
+                    if let Some((locked_hash, locked_at)) = existing_commit {
+                        if locked_hash != imported_state_hash {
+                            return Ok((
+                                409,
+                                serde_json::json!({
+                                    "error": "commit_state_hash_conflict",
+                                    "committed_state_hash": hex::encode(locked_hash),
+                                }),
+                            ));
+                        }
+                        (locked_at, false)
+                    } else {
+                        let vp_mut = rot
+                            .voted_proposals_by_rev
+                            .get_mut(&proposal.from_rev)
+                            .expect("checked above");
+                        vp_mut.committed_state_hash = Some(imported_state_hash);
+                        vp_mut.committed_at = Some(now_secs);
+                        rotations_tbl
+                            .insert(anchor_hex.as_str(), serde_json::to_vec(&rot)?.as_slice())?;
+                        (now_secs, true)
+                    }
+                };
+                if needs_commit {
+                    write_txn.commit()?;
                 }
 
                 let commit_digest = MigrationCert::commit_digest(
@@ -1456,7 +1526,7 @@ impl SyncDb {
                 let sig = lock_sk.sign(&commit_digest).to_bytes();
                 let cs = CommitteeSignature {
                     lock_pub,
-                    committed_at: now_secs,
+                    committed_at,
                     sig,
                 };
                 Ok((
@@ -1470,6 +1540,8 @@ impl SyncDb {
             LockCommitRequest::Finalize {
                 anchor_id,
                 new_manifest,
+                import_snapshots,
+                import_quorum_certificates,
             } => {
                 let chain_report = new_manifest
                     .verify_anchor_id(&anchor_id)
@@ -1507,32 +1579,26 @@ impl SyncDb {
                     .migration_chain
                     .last()
                     .ok_or_else(|| DbError::http(400, "Missing latest MigrationCert"))?;
-                let latest_prop_hash = latest_cert
-                    .proposal
-                    .core_digest()
-                    .map_err(|e| DbError::http(400, e))?;
 
                 let anchor_hex = hex::encode(anchor_id);
                 let bucket = derive_bucket(&anchor_id, &lock_pub);
                 let bucket_hex = hex::encode(bucket);
+                let in_new_committee = new_committee.contains(&lock_pub);
 
                 let write_txn = self.raw_db().begin_write()?;
-                let new_state = {
-                    let mut buckets = write_txn.open_table(LOCK_BUCKETS)?;
-                    let mut quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
-                    let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
-                    let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
-
+                let mut rot = {
+                    let rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
                     let incoming_creator_activity = new_manifest
                         .latest_creator_activity_secs()
                         .map_err(|e| DbError::http(400, e))?
                         .min(now_secs);
-                    let mut rot: AnchorRotationRecord = match rotations_tbl
+                    let rot_bytes = rotations_tbl
                         .get(anchor_hex.as_str())?
-                    {
-                        Some(g) => {
+                        .map(|g| g.value().to_vec());
+                    match rot_bytes {
+                        Some(bytes) => {
                             let mut existing: AnchorRotationRecord =
-                                serde_json::from_slice(g.value())?;
+                                serde_json::from_slice(&bytes)?;
                             if new_manifest.revision < existing.active_manifest.revision {
                                 return Err(DbError::http(
                                     409,
@@ -1549,8 +1615,12 @@ impl SyncDb {
                                 ));
                             }
                             if new_manifest.revision == existing.active_manifest.revision {
-                                if let Some(bg) = buckets.get(bucket_hex.as_str())? {
-                                    let b: LockBucketRecord = serde_json::from_slice(bg.value())?;
+                                let buckets = write_txn.open_table(LOCK_BUCKETS)?;
+                                let bg_bytes = buckets
+                                    .get(bucket_hex.as_str())?
+                                    .map(|bg| bg.value().to_vec());
+                                if let Some(b_bytes) = bg_bytes {
+                                    let b: LockBucketRecord = serde_json::from_slice(&b_bytes)?;
                                     return Ok((
                                         200,
                                         serde_json::json!({
@@ -1570,23 +1640,66 @@ impl SyncDb {
                             new_manifest.clone(),
                             incoming_creator_activity,
                         ),
-                    };
-
-                    let in_new_committee = new_committee.contains(&lock_pub);
-                    if in_new_committee {
-                        let imported_ok = rot.imported_proposal.as_ref().is_some_and(|imp| {
-                            imp.proposal_hash == latest_prop_hash
-                                && imp.to_rev == new_manifest.revision
-                                && imp.imported_state_hash == latest_cert.imported_state_hash
-                        });
-                        if !imported_ok {
-                            return Err(DbError::http(
-                                409,
-                                "Target server must complete ?lock_import for this revision before Finalize",
-                            ));
-                        }
                     }
+                };
 
+                let union_opt = if in_new_committee {
+                    let prev_manifest = new_manifest
+                        .previous_manifest()
+                        .map_err(|e| DbError::http(400, e))?;
+                    let union = resolve_import_union(
+                        &anchor_id,
+                        &prev_manifest,
+                        &latest_cert.proposal,
+                        &import_snapshots,
+                        &import_quorum_certificates,
+                        cfg.lock.pow_base_bits,
+                    )
+                    .map_err(|e| {
+                        DbError::http(
+                            409,
+                            format!("Import union validation failed during Finalize: {e}"),
+                        )
+                    })?;
+                    if union.imported_state_hash != latest_cert.imported_state_hash {
+                        return Err(DbError::http(
+                            409,
+                            "Finalize import union hash does not match MigrationCert imported_state_hash",
+                        ));
+                    }
+                    Some(union)
+                } else {
+                    None
+                };
+
+                rot.active_manifest = new_manifest.clone();
+                {
+                    let mut rotations_tbl = write_txn.open_table(LOCK_ROTATIONS)?;
+                    let mut anchors_tbl = write_txn.open_table(LOCK_ANCHORS)?;
+                    rotations_tbl
+                        .insert(anchor_hex.as_str(), serde_json::to_vec(&rot)?.as_slice())?;
+                    anchors_tbl.insert(
+                        anchor_hex.as_str(),
+                        serde_json::to_vec(&new_manifest)?.as_slice(),
+                    )?;
+                }
+
+                let new_state = if let Some(union) = union_opt {
+                    apply_import_union_to_bucket(
+                        &write_txn,
+                        cfg,
+                        lock_pub,
+                        anchor_id,
+                        bucket,
+                        &bucket_hex,
+                        &new_manifest,
+                        &rot,
+                        &union,
+                        now_secs,
+                    )?
+                } else {
+                    let mut buckets = write_txn.open_table(LOCK_BUCKETS)?;
+                    let mut quarter_idx = write_txn.open_table(LOCK_QUARTER_INDEX)?;
                     let existing_bucket: Option<LockBucketRecord> =
                         match buckets.get(bucket_hex.as_str())? {
                             Some(g) => Some(serde_json::from_slice(g.value())?),
@@ -1595,29 +1708,13 @@ impl SyncDb {
                     if existing_bucket.is_none() && buckets.len()? >= cfg.lock.max_buckets {
                         return Err(DbError::http(507, "Lock bucket budget exhausted"));
                     }
-
-                    rot.active_manifest = new_manifest.clone();
-                    rot.imported_proposal = None;
-                    rotations_tbl
-                        .insert(anchor_hex.as_str(), serde_json::to_vec(&rot)?.as_slice())?;
-                    anchors_tbl.insert(
-                        anchor_hex.as_str(),
-                        serde_json::to_vec(&new_manifest)?.as_slice(),
-                    )?;
-
+                    let epoch_frozen = BucketFreezeState::EpochFrozen {
+                        committed_rev: new_manifest.revision,
+                        frozen_at: now_secs,
+                    };
                     let updated_bucket = match existing_bucket {
                         Some(mut b) => {
-                            b.freeze_state = if in_new_committee {
-                                match b.freeze_state {
-                                    BucketFreezeState::SelfFrozen { .. } => b.freeze_state,
-                                    _ => restore_non_proposal_freeze_state(&rot),
-                                }
-                            } else {
-                                BucketFreezeState::EpochFrozen {
-                                    committed_rev: new_manifest.revision,
-                                    frozen_at: now_secs,
-                                }
-                            };
+                            b.freeze_state = epoch_frozen.clone();
                             b
                         }
                         None => LockBucketRecord {
@@ -1632,17 +1729,9 @@ impl SyncDb {
                             bound_root_slot: None,
                             ticket_admitted: false,
                             entry_count: 0,
-                            freeze_state: if in_new_committee {
-                                BucketFreezeState::Active
-                            } else {
-                                BucketFreezeState::EpochFrozen {
-                                    committed_rev: new_manifest.revision,
-                                    frozen_at: now_secs,
-                                }
-                            },
+                            freeze_state: epoch_frozen.clone(),
                         },
                     };
-                    let state_copy = updated_bucket.freeze_state.clone();
                     buckets.insert(
                         bucket_hex.as_str(),
                         serde_json::to_vec(&updated_bucket)?.as_slice(),
@@ -1651,7 +1740,7 @@ impl SyncDb {
                         quarter_index_key(new_manifest.retain_until_quarter, &bucket_hex).as_str(),
                         &[] as &[u8],
                     )?;
-                    state_copy
+                    epoch_frozen
                 };
                 write_txn.commit()?;
 

@@ -611,10 +611,10 @@ function lock_has_valid_qc(array $e, array $qcs, ?array $activeComm, string $a32
     return false;
 }
 
-function lock_has_valid_qc_for_conflict(array $e, array $qcs, ?array $histComms, string $a32, int $q, int $originRev, int $activeRev): bool {
-    if ($histComms === null || empty($qcs)) return false;
+function lock_max_valid_qc_rev_for_conflict(array $e, array $qcs, ?array $histComms, string $a32, int $q, int $originRev, int $activeRev): ?int {
+    if ($histComms === null || empty($qcs)) return null;
     $minRev = max(1, $originRev);
-    if ($minRev > $activeRev) return false;
+    if ($minRev > $activeRev) return null;
     $slotHex = bin2hex($e['slot']); $clHex = bin2hex($e['childLock']);
     for ($r = $activeRev; $r >= $minRev; $r--) {
         $commR = $histComms[$r - 1] ?? null;
@@ -622,10 +622,29 @@ function lock_has_valid_qc_for_conflict(array $e, array $qcs, ?array $histComms,
         if ($r < $activeRev && (int)$commR['threshold'] < 2) continue;
         foreach ($qcs as $qc) {
             if (!is_array($qc) || ($qc['slot'] ?? '') !== $slotHex || ($qc['child_lock'] ?? '') !== $clHex) continue;
-            if (lock_qc_matches_entry($qc, $e, $commR, $a32, $q, $r)) return true;
+            if (lock_qc_matches_entry($qc, $e, $commR, $a32, $q, $r)) return $r;
         }
     }
-    return false;
+    return null;
+}
+
+function lock_resolve_strict_qc_winner(array $entries, array $qcs, ?array $histComms, string $a32, int $q, int $originRev, int $activeRev): array {
+    if (empty($qcs)) return ['tie' => false, 'winner' => null];
+    $bestRev = null;
+    $best = [];
+    foreach ($entries as $e) {
+        $rev = lock_max_valid_qc_rev_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $activeRev);
+        if ($rev === null) continue;
+        if ($bestRev === null || $rev > $bestRev) {
+            $bestRev = $rev;
+            $best = [$e];
+        } elseif ($rev === $bestRev) {
+            $best[] = $e;
+        }
+    }
+    if ($bestRev !== null && count($best) === 1) return ['tie' => false, 'winner' => $best[0]];
+    if ($bestRev !== null && count($best) >= 2) return ['tie' => true, 'winner' => null];
+    return ['tie' => false, 'winner' => null];
 }
 
 function lock_handle_ticket(array $cfg, array $keys, string $configFile, string $dataDir, string $adminPubHex, int $now): never {
@@ -686,11 +705,18 @@ function lock_handle_ticket(array $cfg, array $keys, string $configFile, string 
     lock_ok(200, ['ticket' => ['anchor_id' => $req['anchor_id'], 'retain_until_quarter' => $q, 'issued_at' => $now, 'lock_pub' => $keys['pkHex'], 'bound_root_slot' => $brsHex, 'sig' => bin2hex(lock_sign($keys['sk64'], $dig))]]);
 }
 
-function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $req, string $a32, string $aHex, ?int $expectedQuarter): array {
+function lock_admit_bucket_manifest_and_ticket(array $cfg, array $keys, array $req, string $a32, string $aHex, ?int $expectedQuarter, bool $allowMigrated = false): array {
     $m = $req['manifest'] ?? null; $t = $req['genesis_ticket'] ?? null;
     if (!is_array($m) || !is_array($t)) lock_fail(400, 'Missing AnchorManifest or GenesisTicket for bucket admission');
-    if (lock_rev1_anchor_id($m) !== $a32) lock_fail(400, 'Manifest rev1_anchor_id mismatch');
-    $comm = lock_validate_committee($m['servers'], (int)$m['threshold']);
+    if ($allowMigrated) {
+        require_once __DIR__ . '/lock_rotation.php';
+        $comms = lock_verify_manifest_chain($m, $a32) ?? lock_fail(400, 'Invalid AnchorManifest chain');
+        $comm = $comms[count($comms) - 1] ?? null;
+    } else {
+        if ((int)($m['revision'] ?? 0) !== 1) lock_fail(400, 'Initial bucket creation requires revision 1');
+        if (lock_rev1_anchor_id($m) !== $a32) lock_fail(400, 'Manifest rev1_anchor_id mismatch');
+        $comm = lock_validate_committee($m['servers'], (int)$m['threshold']);
+    }
     if ($comm === null || !in_array($keys['pkHex'], $comm['members'], true)) lock_fail(400, 'This server lock_pub is not in manifest committee');
     $q = (int)$m['retain_until_quarter'];
     if ($expectedQuarter !== null && $q !== $expectedQuarter) lock_fail(401, 'Invalid or mismatched GenesisTicket');
@@ -765,7 +791,14 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
             if ($changed) lock_write_json($bFile, $b);
             if (empty($b['ticket_admitted'])) {
-                [$m, , $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, (int)$b['retain_until_quarter']);
+                [$m, , $tBrsHex] = lock_admit_bucket_manifest_and_ticket($cfg, $keys, $req, $a32, $aHex, (int)$b['retain_until_quarter'], true);
+                $rExist = lock_read_json($rFile);
+                if ($rExist !== null && isset($rExist['active_manifest'])) {
+                    require_once __DIR__ . '/lock_rotation.php';
+                    if ((int)$m['revision'] !== (int)$rExist['active_manifest']['revision'] || !lock_manifests_share_chain_prefix($rExist['active_manifest'], $m)) {
+                        lock_fail(409, 'Admission manifest conflicts with finalized rotation history on this server');
+                    }
+                }
                 $exBrs = $b['bound_root_slot'] ?? null;
                 if ($exBrs !== null && $tBrsHex !== null && $exBrs !== $tBrsHex) lock_fail(401, 'Invalid or mismatched GenesisTicket');
                 if ($exBrs === null) $b['bound_root_slot'] = $tBrsHex;
@@ -801,7 +834,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
         }
         $preSeq = (int)$b['write_seq']; $preHead = (string)$b['bucket_head'];
-        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchPromotedFromConflict = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $conflictRewrite = []; $bucketDirty = false;
+        $cMig32 = hex2bin($b['creator_mig_pub']); $batchAcc = []; $batchPromotedFromConflict = []; $batchClaims = []; $pending = []; $conflict = null; $addedInodes = 0; $toWrite = []; $conflictRewrite = [];
 
         foreach ($entries as $idx => $e) {
             $slotHex = bin2hex($e['slot']); $pSlotHex = bin2hex($e['parentSlot']); $parents = []; $conflictsToResolve = []; $parentFromConflict = false;
@@ -819,6 +852,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     $parentFromConflict = true;
                     $cgP = $b['conflicts'][$pSlotHex];
                     $pOriginRev = (int)($cgP['origin_rev'] ?? $currentRev);
+                    $pProv = $cgP['provenance'] ?? lock_fail(500, 'Missing conflict provenance');
                     $pWinner = $cgP['resolved_winner'] ?? null;
                     $pParsed = [];
                     foreach (($cgP['entries'] ?? []) as $ch) {
@@ -826,19 +860,16 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         if ($pe !== null) $pParsed[] = $pe;
                     }
                     $directCands = [];
-                    if (is_string($pWinner)) {
+                    if ($pProv === 'dual_qc_locked') {
+                        $directCands = [];
+                    } elseif (is_string($pWinner)) {
                         foreach ($pParsed as $pe) {
                             if (bin2hex($pe['entryHash']) === $pWinner) $directCands[] = [$pe, null];
                         }
                     } elseif (!empty($qcs)) {
-                        $qcMatches = [];
-                        foreach ($pParsed as $pe) {
-                            if (lock_has_valid_qc_for_conflict($pe, $qcs, $histComms, $a32, $q, $pOriginRev, $currentRev)) {
-                                $qcMatches[] = $pe;
-                            }
-                        }
-                        if (count($qcMatches) === 1) {
-                            $directCands[] = [$qcMatches[0], [$pSlotHex, bin2hex($qcMatches[0]['entryHash'])]];
+                        $resP = lock_resolve_strict_qc_winner($pParsed, $qcs, $histComms, $a32, $q, $pOriginRev, $currentRev);
+                        if ($resP['winner'] !== null) {
+                            $directCands[] = [$resP['winner'], [$pSlotHex, bin2hex($resP['winner']['entryHash'])]];
                         }
                     }
                     foreach ($directCands as [$cand, $ownRes]) {
@@ -859,13 +890,16 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                             } elseif (isset($b['conflicts'][$aSlotHex])) {
                                 $acg = $b['conflicts'][$aSlotHex];
                                 $aOrigRev = (int)($acg['origin_rev'] ?? $currentRev);
+                                $aProv = $acg['provenance'] ?? lock_fail(500, 'Missing conflict provenance');
                                 $aWin = $acg['resolved_winner'] ?? null;
                                 $aParsed = [];
                                 foreach (($acg['entries'] ?? []) as $ach) {
                                     $ape = lock_parse_entry($ach);
                                     if ($ape !== null) $aParsed[] = $ape;
                                 }
-                                if (is_string($aWin)) {
+                                if ($aProv === 'dual_qc_locked') {
+                                    $chainOk = false; break;
+                                } elseif (is_string($aWin)) {
                                     $anc = null;
                                     foreach ($aParsed as $ape) {
                                         if (bin2hex($ape['entryHash']) === $aWin) { $anc = $ape; break; }
@@ -873,15 +907,13 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                                     if ($anc === null || lock_verify_entry($cur, $a32, $cMig32, $cfg['pow_base_bits'], $anc) !== null) { $chainOk = false; break; }
                                     $cur = $anc;
                                 } elseif (!empty($qcs)) {
-                                    $aqcMatches = [];
-                                    foreach ($aParsed as $ape) {
-                                        if (lock_has_valid_qc_for_conflict($ape, $qcs, $histComms, $a32, $q, $aOrigRev, $currentRev)) $aqcMatches[] = $ape;
-                                    }
-                                    if (count($aqcMatches) !== 1 || lock_verify_entry($cur, $a32, $cMig32, $cfg['pow_base_bits'], $aqcMatches[0]) !== null) {
+                                    $resA = lock_resolve_strict_qc_winner($aParsed, $qcs, $histComms, $a32, $q, $aOrigRev, $currentRev);
+                                    $anc = $resA['winner'];
+                                    if ($anc === null || lock_verify_entry($cur, $a32, $cMig32, $cfg['pow_base_bits'], $anc) !== null) {
                                         $chainOk = false; break;
                                     }
-                                    $conflictsToResolve[] = [$aSlotHex, bin2hex($aqcMatches[0]['entryHash'])];
-                                    $cur = $aqcMatches[0];
+                                    $conflictsToResolve[] = [$aSlotHex, bin2hex($anc['entryHash'])];
+                                    $cur = $anc;
                                 } else {
                                     $chainOk = false; break;
                                 }
@@ -895,12 +927,12 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 }
                 else return ['code' => 422, 'body' => ['error' => 'missing_parent', 'detail' => 'Missing causal parent lock entry']];
             }
+            $matchedParent = null;
             $matchedParentHashHex = null;
             if ($e['depth'] === 0) {
                 $err = lock_verify_entry($e, $a32, $cMig32, $cfg['pow_base_bits'], null);
                 if ($err !== null) return ['code' => 422, 'body' => ['error' => $err]];
             } else {
-                $matchedParent = null;
                 foreach ($parents as $cand) { if ($cand !== null && lock_verify_entry($e, $a32, $cMig32, $cfg['pow_base_bits'], $cand) === null) { $matchedParent = $cand; break; } }
                 if ($matchedParent === null) return ['code' => 422, 'body' => ['error' => 'Causal validation failed against parent']];
                 $matchedParentHashHex = bin2hex($matchedParent['entryHash']);
@@ -912,14 +944,94 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 $slotExists = isset($b['slots'][$slotHex]) || isset($b['conflicts'][$slotHex]);
                 if ($claimed !== null && $claimed !== $slotHex) {
                     if (!$slotExists) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
-                    if (isset($batchAcc[$claimed]) || isset($b['slots'][$claimed])) {
+                    $claimedResolvedConflict = isset($b['conflicts'][$claimed]) && is_string($b['conflicts'][$claimed]['resolved_winner'] ?? null);
+                    if (isset($batchAcc[$claimed]) || isset($b['slots'][$claimed]) || $claimedResolvedConflict) {
                         return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                    }
+                }
+            }
+            $distinctRivalBlocks = false;
+            if ($matchedParentHashHex !== null && $matchedParent !== null) {
+                $foundRival = null;
+                foreach ($b['conflicts'] as $rk => $rcg) {
+                    if ($rk === $slotHex) continue;
+                    foreach (($rcg['entries'] ?? []) as $rch) {
+                        $re = lock_parse_entry($rch);
+                        if ($re !== null && $re['depth'] >= 1 && $re['parentSlot'] === $e['parentSlot'] && $re['ob'] === $e['ob']
+                            && lock_verify_entry($re, $a32, $cMig32, $cfg['pow_base_bits'], $matchedParent) === null) {
+                            $foundRival = [$rk, $rcg, $re];
+                            break 2;
+                        }
+                    }
+                }
+                if ($foundRival !== null) {
+                    [$rk, $rcg, $re] = $foundRival;
+                    if (($rcg['resolved_winner'] ?? null) !== null) {
+                        return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                    }
+                    $cPendingRival = ['kind' => 'conflict_seen', 'slot' => $re['slot'], 'childLock' => $re['childLock'], 'entryHash' => $re['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
+                    $rProv = $rcg['provenance'] ?? lock_fail(500, 'Missing conflict provenance');
+                    if ($rProv === 'dual_qc_locked') {
+                        $conflict = [$idx, $slotHex, $cPendingRival, $re['hex']];
+                        break;
+                    }
+                    $rOriginRev = (int)($rcg['origin_rev'] ?? $currentRev);
+                    $eOriginRev = isset($b['conflicts'][$slotHex]) ? (int)($b['conflicts'][$slotHex]['origin_rev'] ?? $currentRev) : $currentRev;
+                    $rivQcRev = lock_max_valid_qc_rev_for_conflict($re, $qcs, $histComms, $a32, $q, $rOriginRev, $currentRev);
+                    $incQcRev = lock_max_valid_qc_rev_for_conflict($e, $qcs, $histComms, $a32, $q, $eOriginRev, $currentRev);
+                    if ($incQcRev !== null && $rivQcRev !== null && $incQcRev === $rivQcRev) {
+                        $b['conflicts'][$rk]['provenance'] = 'dual_qc_locked';
+                        $b['conflicts'][$rk]['resolved_winner'] = null;
+                        if (isset($b['conflicts'][$slotHex])) {
+                            $eGrp = []; $ePres = false;
+                            foreach (($b['conflicts'][$slotHex]['entries'] ?? []) as $ech) {
+                                $ec = lock_parse_entry($ech);
+                                if ($ec !== null) {
+                                    $eGrp[] = $ec;
+                                    if ($ec['idBytes'] === $e['idBytes']) $ePres = true;
+                                }
+                            }
+                            if (!$ePres) {
+                                $eGrp[] = $e;
+                                usort($eGrp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
+                                $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                                $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $eGrp[0]['wire']];
+                            }
+                            $b['conflicts'][$slotHex] = [
+                                'origin_rev' => $eOriginRev,
+                                'provenance' => 'dual_qc_locked',
+                                'resolved_winner' => null,
+                                'entries' => array_map(static fn($x) => $x['hex'], $eGrp),
+                            ];
+                        } elseif (!isset($b['slots'][$slotHex]) && (count($b['slots']) + count($b['conflicts']) < $maxBucketEntries)) {
+                            $fileHexD = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                            $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexD}.lock", $e['wire']];
+                            $b['conflicts'][$slotHex] = [
+                                'origin_rev' => $currentRev,
+                                'provenance' => 'dual_qc_locked',
+                                'resolved_winner' => null,
+                                'entries' => [$e['hex']],
+                            ];
+                            $addedInodes++;
+                        }
+                        $bucketDirty = true;
+                        $conflict = [$idx, $slotHex, $cPendingRival, $re['hex']];
+                        break;
+                    }
+                    if ($rivQcRev !== null && ($incQcRev === null || $rivQcRev > $incQcRev)) {
+                        $conflict = [$idx, $slotHex, $cPendingRival, $re['hex']];
+                        break;
+                    }
+                    if ($incQcRev === null && $rivQcRev === null) {
+                        if (!$slotExists) return ['code' => 409, 'body' => ['error' => 'output_branch_already_claimed', 'parent_slot' => $pSlotHex, 'output_branch' => $e['ob']]];
+                        $distinctRivalBlocks = true;
                     }
                 }
             }
             if (isset($b['conflicts'][$slotHex])) {
                 $cg = $b['conflicts'][$slotHex];
                 $originRev = (int)($cg['origin_rev'] ?? $currentRev);
+                $provenance = $cg['provenance'] ?? lock_fail(500, 'Missing conflict provenance');
                 $resolvedWinner = $cg['resolved_winner'] ?? null;
                 $comp = null; $parsedGroup = []; $alreadyPresent = false;
                 foreach (($cg['entries'] ?? []) as $ch) {
@@ -933,15 +1045,59 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                 if ($comp === null && isset($parsedGroup[0])) $comp = $parsedGroup[0];
                 if ($comp === null) lock_fail(500, 'Empty or corrupted conflict group');
                 $eEhHex = bin2hex($e['entryHash']);
-                $entryHasQc = !empty($qcs) && lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev);
-                if (($resolvedWinner === null || $resolvedWinner === $eEhHex) && count($parsedGroup) === 1 && $alreadyPresent && $matchedParentHashHex !== null && ($parentFromConflict || $entryHasQc)) {
+                $cPending = ['kind' => 'conflict_seen', 'slot' => $comp['slot'], 'childLock' => $comp['childLock'], 'entryHash' => $comp['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
+                if ($provenance === 'dual_qc_locked') {
+                    $conflict = [$idx, $slotHex, $cPending, $comp['hex']];
+                    break;
+                }
+                $incQcRev = lock_max_valid_qc_rev_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev);
+                $bestRivalQcRev = null;
+                if (!empty($qcs)) {
+                    foreach ($parsedGroup as $cand) {
+                        if ($cand['entryHash'] === $e['entryHash']) continue;
+                        $rRev = lock_max_valid_qc_rev_for_conflict($cand, $qcs, $histComms, $a32, $q, $originRev, $currentRev);
+                        if ($rRev !== null && ($bestRivalQcRev === null || $rRev > $bestRivalQcRev)) {
+                            $bestRivalQcRev = $rRev;
+                        }
+                    }
+                }
+                if ($incQcRev !== null && $bestRivalQcRev !== null && $incQcRev === $bestRivalQcRev) {
+                    if (!$alreadyPresent) {
+                        $parsedGroup[] = $e;
+                        usort($parsedGroup, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
+                        $fileHexC = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
+                        $conflictRewrite[$slotHex] = ["{$slotDir}/{$fileHexC}.lock", $parsedGroup[0]['wire']];
+                    }
+                    $b['conflicts'][$slotHex] = [
+                        'origin_rev' => $originRev,
+                        'provenance' => 'dual_qc_locked',
+                        'resolved_winner' => null,
+                        'entries' => array_map(static fn($x) => $x['hex'], $parsedGroup),
+                    ];
+                    $bucketDirty = true;
+                    $conflict = [$idx, $slotHex, $cPending, $comp['hex']];
+                    break;
+                }
+                $strictQcWin = ($resolvedWinner === null || $resolvedWinner === $eEhHex)
+                    && $incQcRev !== null
+                    && ($bestRivalQcRev === null || $incQcRev > $bestRivalQcRev)
+                    && !$distinctRivalBlocks;
+                $canPromoteSingle = ($resolvedWinner === null || $resolvedWinner === $eEhHex)
+                    && count($parsedGroup) === 1
+                    && $alreadyPresent
+                    && !$distinctRivalBlocks
+                    && (($provenance === 'descendant_quarantine' && (($matchedParentHashHex !== null && $parentFromConflict) || $strictQcWin))
+                        || ($provenance === 'root_conflict' && $strictQcWin));
+                if ($canPromoteSingle) {
                     unset($b['conflicts'][$slotHex]);
                     $fileHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $e['slot'] . $keys['pk32']);
                     $slotPath = "{$slotDir}/{$fileHex}.lock";
                     $conflictRewrite[$slotHex] = [$slotPath, $e['wire']];
                     $b['slots'][$slotHex] = $fileHex;
-                    $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
-                    $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                    if ($matchedParentHashHex !== null) {
+                        $b['output_claims']["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                        $batchClaims["{$matchedParentHashHex}:{$e['ob']}"] = $slotHex;
+                    }
                     $b['write_seq'] = (int)$b['write_seq'] + 1;
                     $b['bucket_head'] = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . hex2bin($b['bucket_head']) . pack('P', (int)$b['write_seq']) . $e['slot'] . $e['entryHash']);
                     $bucketDirty = true;
@@ -950,18 +1106,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     $pending[] = ['kind' => 'first_write', 'slot' => $e['slot'], 'childLock' => $e['childLock'], 'entryHash' => $e['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
                     continue;
                 }
-                $cPending = ['kind' => 'conflict_seen', 'slot' => $comp['slot'], 'childLock' => $comp['childLock'], 'entryHash' => $comp['entryHash'], 'writeSeq' => (int)$b['write_seq'], 'head' => hex2bin($b['bucket_head'])];
-                $rivalHasQc = false;
-                if (!empty($qcs)) {
-                    foreach ($parsedGroup as $cand) {
-                        if ($cand['entryHash'] !== $e['entryHash'] && lock_has_valid_qc_for_conflict($cand, $qcs, $histComms, $a32, $q, $originRev, $currentRev)) {
-                            $rivalHasQc = true;
-                            break;
-                        }
-                    }
-                }
-                $winnerCompatible = ($resolvedWinner === null || $resolvedWinner === $eEhHex);
-                if ($winnerCompatible && !$rivalHasQc && !empty($qcs) && lock_has_valid_qc_for_conflict($e, $qcs, $histComms, $a32, $q, $originRev, $currentRev)) {
+                if ($strictQcWin) {
                     if (!$alreadyPresent) {
                         $parsedGroup[] = $e;
                         usort($parsedGroup, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
@@ -971,6 +1116,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                     if (!$alreadyPresent || $resolvedWinner === null) {
                         $b['conflicts'][$slotHex] = [
                             'origin_rev' => $originRev,
+                            'provenance' => $provenance,
                             'resolved_winner' => $eEhHex,
                             'entries' => array_map(static fn($x) => $x['hex'], $parsedGroup),
                         ];
@@ -1027,6 +1173,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
                         usort($grp, static fn($x, $y) => strcmp($x['entryHash'], $y['entryHash']));
                         $b['conflicts'][$slotHex] = [
                             'origin_rev' => $currentRev,
+                            'provenance' => 'root_conflict',
                             'resolved_winner' => bin2hex($e['entryHash']),
                             'entries' => array_map(static fn($x) => $x['hex'], $grp),
                         ];
@@ -1098,7 +1245,7 @@ function lock_handle_batch(array $cfg, array $keys, string $dataDir, int $now): 
             }
             if (!$bExisted) {
                 lock_write_json($bFile, $b);
-                if (!file_exists($rFile)) lock_write_json($rFile, ['active_manifest' => $newManifest, 'last_creator_activity_secs' => min($now, intdiv((int)$newManifest['issued_at_ms'], 1000)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'imported_proposal' => null]);
+                if (!file_exists($rFile)) lock_write_json($rFile, ['active_manifest' => $newManifest, 'last_creator_activity_secs' => min($now, intdiv((int)$newManifest['issued_at_ms'], 1000)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []]);
                 if (!file_exists($p['anchors'] . "/{$aHex}.bin")) lock_write_json($p['anchors'] . "/{$aHex}.bin", $newManifest);
             } elseif ($addedInodes > 0 || $bucketDirty) {
                 lock_write_json($bFile, $b);

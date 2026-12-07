@@ -8,7 +8,10 @@
 \* Reflects V1 LUECKE-01 & LUECKE-04c:
 \*   - Protocol slot IDs are canonical per set (not blinded per server), so union
 \*     import preserves all locks with a Quorum Certificate.
-\*   - Pre-proposal freeze expires after MaxPreFreezeAge ticks to avoid freeze DoS.
+\*   - K3/K4 Hardening: ?lock_import is stateless/read-only (returns ImportAck without
+\*     durable target staging), SignCommit locks a single committedStateHash per revision
+\*     (blocking later vetoes and conflicting SignCommit hashes), and Finalize is
+\*     self-contained (carries snapshots and deterministically re-computes importedUnion).
 
 EXTENDS Naturals, FiniteSets
 
@@ -54,6 +57,7 @@ VARIABLES
     importAcks,       \* SUBSET AllServers (target servers that verified and acked import)
     importedUnion,    \* [AllServers -> SUBSET Locks]
     epochCommitted,   \* BOOLEAN
+    committedStateHashLocked, \* BOOLEAN (true once SignCommit locks state hash; blocks Veto)
     committedTargets, \* SUBSET (SUBSET AllServers)
     committedG1Server \* AllServers \cup {"NONE"}
 
@@ -61,7 +65,7 @@ vars == <<
     honestOldStore, crashed, freezeState, freezeAge, creatorInactive,
     hasProposal, votedProposal, timelockAge, vetoed,
     hasSnapshot, snapshots, importAcks,
-    importedUnion, epochCommitted, committedTargets, committedG1Server
+    importedUnion, epochCommitted, committedStateHashLocked, committedTargets, committedG1Server
 >>
 
 \* Assume Lock L1 already attained a Quorum Certificate in Rev 1, i.e., it resides
@@ -84,6 +88,7 @@ Init ==
     /\ importAcks = {}
     /\ importedUnion = [s \in AllServers |-> {}]
     /\ epochCommitted = FALSE
+    /\ committedStateHashLocked = FALSE
     /\ committedTargets = {}
     /\ committedG1Server = "NONE"
 
@@ -106,6 +111,7 @@ TypeOK ==
     /\ importAcks \subseteq AllServers
     /\ importedUnion \in [AllServers -> SUBSET Locks]
     /\ epochCommitted \in BOOLEAN
+    /\ committedStateHashLocked \in BOOLEAN
     /\ committedTargets \subseteq (SUBSET AllServers)
     /\ committedG1Server \in AllServers \cup {"NONE"}
 
@@ -117,7 +123,7 @@ CrashOldServer(s) ==
     /\ UNCHANGED <<honestOldStore, freezeState, freezeAge, creatorInactive,
                    hasProposal, votedProposal, timelockAge, vetoed,
                    hasSnapshot, snapshots, importAcks, importedUnion,
-                   epochCommitted, committedTargets, committedG1Server>>
+                   epochCommitted, committedStateHashLocked, committedTargets, committedG1Server>>
 
 \* Pre-proposal freeze (phase 1a): allowed before proposal; expires after MaxPreFreezeAge
 PreProposalFreeze(s) ==
@@ -130,7 +136,7 @@ PreProposalFreeze(s) ==
     /\ UNCHANGED <<honestOldStore, crashed, creatorInactive,
                    hasProposal, votedProposal, timelockAge, vetoed,
                    hasSnapshot, snapshots, importAcks, importedUnion,
-                   epochCommitted, committedTargets, committedG1Server>>
+                   epochCommitted, committedStateHashLocked, committedTargets, committedG1Server>>
 
 PreProposalFreezeExpires(s) ==
     /\ s \in OldCommittee
@@ -142,7 +148,7 @@ PreProposalFreezeExpires(s) ==
     /\ UNCHANGED <<honestOldStore, crashed, creatorInactive,
                    hasProposal, votedProposal, timelockAge, vetoed,
                    hasSnapshot, snapshots, importAcks, importedUnion,
-                   epochCommitted, committedTargets, committedG1Server>>
+                   epochCommitted, committedStateHashLocked, committedTargets, committedG1Server>>
 
 \* Nomination binding predicate checked by servers and clients (Concept Section 5.4):
 \* G1's seat can only remain InitG1Server, move to DeclaredG1Successor, or be
@@ -178,11 +184,12 @@ SubmitProposal(proposer, g1Srv, coSignedG1, retainMatch) ==
     /\ timelockAge' = 0
     /\ UNCHANGED <<honestOldStore, crashed, freezeAge, creatorInactive, vetoed,
                    hasSnapshot, snapshots, importAcks, importedUnion,
-                   epochCommitted, committedTargets, committedG1Server>>
+                   epochCommitted, committedStateHashLocked, committedTargets, committedG1Server>>
 
-\* Another authority vetoes during the 72h timelock window (Concept Section 5.4/5.5)
+\* Another authority vetoes during the 72h timelock window (if SignCommit has not locked yet)
 VetoProposal(vetoer) ==
     /\ ~epochCommitted
+    /\ ~committedStateHashLocked
     /\ hasProposal
     /\ timelockAge < TimelockTicks
     /\ vetoer \in Authorities
@@ -195,7 +202,7 @@ VetoProposal(vetoer) ==
     /\ snapshots' = [s \in OldCommittee |-> {}]
     /\ importAcks' = {}
     /\ UNCHANGED <<honestOldStore, crashed, creatorInactive, votedProposal,
-                   timelockAge, importedUnion, epochCommitted,
+                   timelockAge, importedUnion, epochCommitted, committedStateHashLocked,
                    committedTargets, committedG1Server>>
 
 \* Time advances both pre-proposal freeze ages and proposal timelock
@@ -214,7 +221,7 @@ TickTime ==
     /\ UNCHANGED <<honestOldStore, crashed, freezeState, creatorInactive,
                    hasProposal, votedProposal, vetoed,
                    hasSnapshot, snapshots, importAcks, importedUnion,
-                   epochCommitted, committedTargets, committedG1Server>>
+                   epochCommitted, committedStateHashLocked, committedTargets, committedG1Server>>
 
 \* Phase 1 (?lock_freeze): Old servers permanently freeze after proposal and emit snapshot
 PermanentFreezeAndSnapshot(s) ==
@@ -227,11 +234,10 @@ PermanentFreezeAndSnapshot(s) ==
     /\ snapshots' = [snapshots EXCEPT ![s] = honestOldStore[s]]
     /\ UNCHANGED <<honestOldStore, crashed, freezeAge, creatorInactive,
                    hasProposal, votedProposal, timelockAge, vetoed,
-                   importAcks, importedUnion, epochCommitted,
+                   importAcks, importedUnion, epochCommitted, committedStateHashLocked,
                    committedTargets, committedG1Server>>
 
-\* Phase 2 (?lock_import): Target server validates timelock, nomination binding,
-\* QOld snapshots, and computes union over all surviving snapshots.
+\* Phase 2 (?lock_import): Stateless read-only validation over QOld snapshots -> ImportAck
 TargetImport(t) ==
     /\ ~epochCommitted
     /\ hasProposal
@@ -247,16 +253,17 @@ TargetImport(t) ==
                   /\ importAcks' = importAcks \cup {t}
     /\ UNCHANGED <<honestOldStore, crashed, freezeState, freezeAge, creatorInactive,
                    hasProposal, votedProposal, timelockAge, vetoed,
-                   hasSnapshot, snapshots, epochCommitted,
+                   hasSnapshot, snapshots, epochCommitted, committedStateHashLocked,
                    committedTargets, committedG1Server>>
 
-\* Phase 3 (?lock_commit): Once all targets acked, QOld old servers commit MigrationCert
+\* Phase 3 (?lock_commit): SignCommit locks committedStateHash (preventing Veto), then self-contained Finalize commits MigrationCert
 CommitMigration ==
     /\ ~epochCommitted
     /\ hasProposal
     /\ votedProposal.target \subseteq importAcks
     /\ LET frozenOld == {s \in OldCommittee \ crashed : freezeState[s] = "permanent" /\ hasSnapshot[s]}
        IN  Cardinality(frozenOld) >= QOld
+    /\ committedStateHashLocked' = TRUE
     /\ epochCommitted' = TRUE
     /\ committedTargets' = committedTargets \cup {votedProposal.target}
     /\ committedG1Server' = votedProposal.g1SlotServer

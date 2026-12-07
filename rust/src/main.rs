@@ -282,6 +282,8 @@ enum RotationTestCmd {
         import_resp_json: PathBuf,
         #[arg(long)]
         sign_commit_resp_json: PathBuf,
+        #[arg(long)]
+        import_json: Option<PathBuf>,
     },
     VerifyManifest {
         #[arg(long)]
@@ -1348,7 +1350,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 .map(|h| LockEntry::from_wire_hex(h))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            let conflicts: Vec<(u64, Vec<LockEntry>)> = exp
+            let conflicts: Vec<(u64, humoco_proto::ConflictProvenance, Vec<LockEntry>)> = exp
                 .conflicts
                 .iter()
                 .map(|g| {
@@ -1357,7 +1359,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                         .iter()
                         .map(|h| LockEntry::from_wire_hex(h))
                         .collect::<Result<Vec<_>, _>>()?;
-                    Ok::<_, &'static str>((g.origin_rev, entries))
+                    Ok::<_, &'static str>((g.origin_rev, g.provenance, entries))
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
@@ -1438,6 +1440,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
             propose_json,
             import_resp_json,
             sign_commit_resp_json,
+            import_json,
         } => {
             let mv = read_json_value(&manifest_json)?;
             let prev: AnchorManifest =
@@ -1465,10 +1468,25 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 .map_err(|e| e.to_string())?;
             verify_anchor_manifest_chain(&new_manifest, &cert.anchor_id)
                 .map_err(|e| e.to_string())?;
+            let (snapshots, qcs) = if let Some(path) = import_json {
+                let imp = read_json_value(&path)?;
+                (
+                    imp.get("snapshots")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                    imp.get("quorum_certificates")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!([])),
+                )
+            } else {
+                (serde_json::json!([]), serde_json::json!([]))
+            };
             Ok(serde_json::json!({
                 "action": "finalize",
                 "anchor_id": hex::encode(cert.anchor_id),
                 "new_manifest": new_manifest,
+                "import_snapshots": snapshots,
+                "import_quorum_certificates": qcs,
             })
             .to_string())
         }

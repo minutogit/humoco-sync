@@ -244,6 +244,8 @@ async fn test_sync007_full_http_three_phase_rotation_overlap_and_discovery() {
                 "action": "finalize",
                 "anchor_id": anchor_hex,
                 "new_manifest": manifest_rev2,
+                "import_snapshots": if expected_frozen { Vec::new() } else { q_old_snaps.clone() },
+                "import_quorum_certificates": [],
             }))
             .send()
             .await
@@ -1395,23 +1397,77 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
             child_lock: e1_win.child_lock,
             receipts: qc_receipts,
         };
-        let (imp_code, imp_val) = s5
+        let mut acks = Vec::new();
+        let mut ish = [0u8; 32];
+        let mut imp_slots = serde_json::json!(0);
+        let qcs_a = vec![qc];
+        for srv in [&s1, &s2, &s5] {
+            let (imp_code, imp_val) = srv
+                .state
+                .db
+                .process_lock_import(
+                    &srv.state.config,
+                    humoco_sync_server::lock_rotation::LockImportRequest {
+                        anchor_id: aid,
+                        active_manifest: man.clone(),
+                        proposal: prop.clone(),
+                        snapshots: snaps.clone(),
+                        quorum_certificates: qcs_a.clone(),
+                    },
+                    t0 + 10 + 259_200,
+                )
+                .unwrap();
+            assert_eq!(imp_code, 200);
+            imp_slots = imp_val["imported_slots"].clone();
+            let ack: humoco_proto::ImportAck =
+                serde_json::from_value(imp_val["import_ack"].clone()).unwrap();
+            ish = ack.imported_state_hash;
+            acks.push(ack);
+        }
+        assert_eq!(imp_slots, 2);
+        let mut csigs = Vec::new();
+        for srv in [&s1, &s3] {
+            let (sc_code, sc_val) = srv
+                .state
+                .db
+                .process_lock_commit(
+                    &srv.state.config,
+                    humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                        anchor_id: aid,
+                        proposal: prop.clone(),
+                        imported_state_hash: ish,
+                        import_acks: acks.clone(),
+                    },
+                    t0 + 10 + 259_200,
+                )
+                .unwrap();
+            assert_eq!(sc_code, 200);
+            csigs.push(serde_json::from_value(sc_val["committee_signature"].clone()).unwrap());
+        }
+        let cert_a = humoco_proto::MigrationCert {
+            anchor_id: aid,
+            genesis_manifest: Some(Box::new(man.clone())),
+            proposal: prop,
+            imported_state_hash: ish,
+            import_acks: acks,
+            commit_sigs: csigs,
+        };
+        let (rev2_a, _) = cert_a.verify_step(&aid, &man).unwrap();
+        let (fin_code, _) = s5
             .state
             .db
-            .process_lock_import(
+            .process_lock_commit(
                 &s5.state.config,
-                humoco_sync_server::lock_rotation::LockImportRequest {
+                humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
-                    active_manifest: man,
-                    proposal: prop,
-                    snapshots: snaps,
-                    quorum_certificates: vec![qc],
+                    new_manifest: rev2_a,
+                    import_snapshots: snaps,
+                    import_quorum_certificates: qcs_a,
                 },
                 t0 + 10 + 259_200,
             )
             .unwrap();
-        assert_eq!(imp_code, 200);
-        assert_eq!(imp_val["imported_slots"], 2);
+        assert_eq!(fin_code, 200);
         let bkt5_hex = hex::encode(humoco_proto::derive_bucket(
             &aid,
             &s5.state.db.lock_pubkey_bytes().unwrap(),
@@ -1683,6 +1739,8 @@ async fn test_sync007_phase2_union_qc_resolution_unresolved_conflict_and_gc() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
                 new_manifest: rev2_man,
+                import_snapshots: snaps,
+                import_quorum_certificates: Vec::new(),
             },
             t_mature,
         )
@@ -3179,6 +3237,8 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id,
                 new_manifest: rev2_manifest,
+                import_snapshots: snaps,
+                import_quorum_certificates: Vec::new(),
             },
             t_mature,
         )
@@ -3397,6 +3457,8 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: man_rev2.clone(),
+                    import_snapshots: snaps12.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 t_fin12,
             )
@@ -3636,6 +3698,8 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: man_rev3.clone(),
+                    import_snapshots: snaps23.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 t_fin23,
             )
@@ -3652,6 +3716,8 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
                 new_manifest: man_rev3.clone(),
+                import_snapshots: Vec::new(),
+                import_quorum_certificates: Vec::new(),
             },
             t_fin23 + 2,
         )
@@ -3667,6 +3733,8 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
                 new_manifest: man_rev2,
+                import_snapshots: Vec::new(),
+                import_quorum_certificates: Vec::new(),
             },
             t_fin23 + 5,
         )
@@ -3760,7 +3828,7 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
                 anchor_id: u_aid,
                 active_manifest: u_rev1.clone(),
                 proposal: u_prop.clone(),
-                snapshots: vec![u_snap],
+                snapshots: vec![u_snap.clone()],
                 quorum_certificates: Vec::new(),
             },
             t0 + 10,
@@ -3803,6 +3871,8 @@ async fn test_s02_rotation_guards_block_stale_replay_downgrade_and_unrelated_fin
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: u_aid,
                 new_manifest: u_rev2,
+                import_snapshots: vec![u_snap],
+                import_quorum_certificates: Vec::new(),
             },
             t0 + 20,
         )
@@ -4180,6 +4250,8 @@ async fn test_s02_import_and_finalize_enforce_max_buckets() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid3,
                 new_manifest: man3_rev2,
+                import_snapshots: Vec::new(),
+                import_quorum_certificates: Vec::new(),
             },
             t0 + 30,
         )
@@ -4299,6 +4371,8 @@ async fn test_s02_import_and_finalize_enforce_max_buckets() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid1,
                 new_manifest: man1_rev2,
+                import_snapshots: snaps1,
+                import_quorum_certificates: Vec::new(),
             },
             t_mat1,
         )
@@ -4542,6 +4616,8 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: man_rev2.clone(),
+                    import_snapshots: snaps.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 t_mat,
             )
@@ -4719,6 +4795,8 @@ async fn test_s02_import_preserves_monotonic_head_against_prerotation_receipt() 
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: man_rev3.clone(),
+                    import_snapshots: snaps23.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 t_mat23,
             )
@@ -4894,7 +4972,7 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
                 anchor_id: aid,
                 active_manifest: man_rev1.clone(),
                 proposal: prop_2a.clone(),
-                snapshots: snaps_2a,
+                snapshots: snaps_2a.clone(),
                 quorum_certificates: Vec::new(),
             },
             t_2a,
@@ -4950,6 +5028,8 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
                 new_manifest: man_rev2_a.clone(),
+                import_snapshots: snaps_2a,
+                import_quorum_certificates: Vec::new(),
             },
             t_2a,
         )
@@ -5019,7 +5099,7 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
                 anchor_id: aid,
                 active_manifest: man_rev1.clone(),
                 proposal: prop_2b.clone(),
-                snapshots: snaps_2b,
+                snapshots: snaps_2b.clone(),
                 quorum_certificates: Vec::new(),
             },
             t_2b,
@@ -5074,6 +5154,8 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
                 new_manifest: man_rev2_b.clone(),
+                import_snapshots: snaps_2b.clone(),
+                import_quorum_certificates: Vec::new(),
             },
             t_2b,
         )
@@ -5083,6 +5165,8 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
         humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
             anchor_id: aid,
             new_manifest: man_rev2_b.clone(),
+            import_snapshots: snaps_2b,
+            import_quorum_certificates: Vec::new(),
         },
         t_2b,
     )
@@ -5238,7 +5322,7 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
                 anchor_id: aid,
                 active_manifest: man_rev2_b.clone(),
                 proposal: prop_3b_fin.clone(),
-                snapshots: snaps_3b,
+                snapshots: snaps_3b.clone(),
                 quorum_certificates: Vec::new(),
             },
             t_3b,
@@ -5294,6 +5378,8 @@ async fn test_s02_import_and_finalize_reject_forked_history_chain() {
             humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
                 new_manifest: man_rev3_b,
+                import_snapshots: snaps_3b,
+                import_quorum_certificates: Vec::new(),
             },
             t_3b,
         )
@@ -5885,6 +5971,8 @@ async fn test_plan03_rotation_rejects_threshold_drop_without_cosigner_and_preser
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: man2.clone(),
+                    import_snapshots: snaps.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 t0 + 10,
             )
@@ -6022,23 +6110,74 @@ async fn test_10a_imported_conflict_slot_serves_static_group0() {
                 .unwrap(),
         );
     }
-    let (ic, iv) = s3
+    let mut acks = Vec::new();
+    let mut ish = [0u8; 32];
+    for srv in [&s1, &s2, &s3] {
+        let (ic, iv) = srv
+            .state
+            .db
+            .process_lock_import(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: rev1.clone(),
+                    proposal: prop.clone(),
+                    snapshots: snaps.clone(),
+                    quorum_certificates: Vec::new(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(ic, 200);
+        assert_eq!(iv["imported_slots"], 1);
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(iv["import_ack"].clone()).unwrap();
+        ish = ack.imported_state_hash;
+        acks.push(ack);
+    }
+    let mut csigs = Vec::new();
+    for srv in [&s1, &s2] {
+        let (sc_c, sc_v) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop.clone(),
+                    imported_state_hash: ish,
+                    import_acks: acks.clone(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(sc_c, 200);
+        csigs.push(serde_json::from_value(sc_v["committee_signature"].clone()).unwrap());
+    }
+    let cert = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: Some(Box::new(rev1.clone())),
+        proposal: prop,
+        imported_state_hash: ish,
+        import_acks: acks,
+        commit_sigs: csigs,
+    };
+    let (rev2, _) = cert.verify_step(&aid, &rev1).unwrap();
+    let (fc, _) = s3
         .state
         .db
-        .process_lock_import(
+        .process_lock_commit(
             &s3.state.config,
-            humoco_sync_server::lock_rotation::LockImportRequest {
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
-                active_manifest: rev1.clone(),
-                proposal: prop,
-                snapshots: snaps,
-                quorum_certificates: Vec::new(),
+                new_manifest: rev2,
+                import_snapshots: snaps,
+                import_quorum_certificates: Vec::new(),
             },
             now,
         )
         .unwrap();
-    assert_eq!(ic, 200);
-    assert_eq!(iv["imported_slots"], 1);
+    assert_eq!(fc, 200);
 
     let mut grp = [r_a, r_b];
     grp.sort_by_key(|e| e.entry_hash().unwrap());
@@ -6192,6 +6331,8 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: rev2.clone(),
+                    import_snapshots: snaps12.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 now,
             )
@@ -6323,21 +6464,74 @@ async fn seed_and_import_non_qc_branch(
                 .unwrap(),
         );
     }
-    let imp_req = humoco_sync_server::lock_rotation::LockImportRequest {
+    let mut acks = Vec::new();
+    let mut ish = [0u8; 32];
+    let mut imported_slots = 0usize;
+    for srv in pairs.iter().map(|p| p.0).chain(std::iter::once(target.0)) {
+        let imp_req = humoco_sync_server::lock_rotation::LockImportRequest {
+            anchor_id: aid,
+            active_manifest: rev1.clone(),
+            proposal: prop.clone(),
+            snapshots: snaps.clone(),
+            quorum_certificates: Vec::new(),
+        };
+        let (ic, iv) = srv
+            .state
+            .db
+            .process_lock_import(&srv.state.config, imp_req, now)
+            .unwrap();
+        assert_eq!(ic, 200, "non-QC competing child slots must import cleanly");
+        imported_slots = iv["imported_slots"].as_u64().unwrap() as usize;
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(iv["import_ack"].clone()).unwrap();
+        ish = ack.imported_state_hash;
+        acks.push(ack);
+    }
+    let mut csigs = Vec::new();
+    for (srv, _, _, _) in pairs.iter().take(usize::from(rev1.threshold)) {
+        let (sc_c, sc_v) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop.clone(),
+                    imported_state_hash: ish,
+                    import_acks: acks.clone(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(sc_c, 200);
+        csigs.push(serde_json::from_value(sc_v["committee_signature"].clone()).unwrap());
+    }
+    let cert = humoco_proto::MigrationCert {
         anchor_id: aid,
-        active_manifest: rev1.clone(),
+        genesis_manifest: Some(Box::new(rev1.clone())),
         proposal: prop,
-        snapshots: snaps,
-        quorum_certificates: Vec::new(),
+        imported_state_hash: ish,
+        import_acks: acks,
+        commit_sigs: csigs,
     };
-    let (ic, iv) = target
+    let (rev2, _) = cert.verify_step(&aid, rev1).unwrap();
+    let (fc, _) = target
         .0
         .state
         .db
-        .process_lock_import(&target.0.state.config, imp_req, now)
+        .process_lock_commit(
+            &target.0.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: rev2,
+                import_snapshots: snaps,
+                import_quorum_certificates: Vec::new(),
+            },
+            now,
+        )
         .unwrap();
-    assert_eq!(ic, 200, "non-QC competing child slots must import cleanly");
-    iv["imported_slots"].as_u64().unwrap() as usize
+    assert_eq!(fc, 200);
+    imported_slots
 }
 
 #[tokio::test]
@@ -6941,6 +7135,8 @@ async fn setup_rev1_split_quarantine_fixture(with_s3_a2: bool) -> QuarantineSpli
                 humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                     anchor_id: aid,
                     new_manifest: rev2_man.clone(),
+                    import_snapshots: snaps.clone(),
+                    import_quorum_certificates: Vec::new(),
                 },
                 now + 8,
             )
@@ -7352,22 +7548,79 @@ async fn setup_dual_qc_fixture() -> DualQcFixture {
             .unwrap();
         snaps.push(serde_json::from_value(val["snapshot_export"].clone()).unwrap());
     }
-    let (_, v_imp) = s4
+    let qcs_dual = vec![qc_a1.clone(), qc_b1.clone()];
+    let mut acks_dual = Vec::new();
+    let mut ish_dual = [0u8; 32];
+    for (db, cfg) in [
+        (s1.state.db.as_ref(), s1.state.config.as_ref()),
+        (s2.state.db.as_ref(), s2.state.config.as_ref()),
+        (&db3a, &cfg3),
+        (s4.state.db.as_ref(), s4.state.config.as_ref()),
+    ] {
+        let (ic, v_imp) = db
+            .process_lock_import(
+                cfg,
+                humoco_sync_server::lock_rotation::LockImportRequest {
+                    anchor_id: aid,
+                    active_manifest: man1.clone(),
+                    proposal: prop.clone(),
+                    snapshots: snaps.clone(),
+                    quorum_certificates: qcs_dual.clone(),
+                },
+                now + 4,
+            )
+            .unwrap();
+        assert_eq!(ic, 200);
+        assert_eq!(v_imp["imported_slots"], 2);
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(v_imp["import_ack"].clone()).unwrap();
+        ish_dual = ack.imported_state_hash;
+        acks_dual.push(ack);
+    }
+    let mut csigs_dual = Vec::new();
+    for (db, cfg) in [
+        (&db3a, &cfg3),
+        (s2.state.db.as_ref(), s2.state.config.as_ref()),
+    ] {
+        let (sc_c, sc_v) = db
+            .process_lock_commit(
+                cfg,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop.clone(),
+                    imported_state_hash: ish_dual,
+                    import_acks: acks_dual.clone(),
+                },
+                now + 4,
+            )
+            .unwrap();
+        assert_eq!(sc_c, 200);
+        csigs_dual.push(serde_json::from_value(sc_v["committee_signature"].clone()).unwrap());
+    }
+    let cert_dual = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: Some(Box::new(man1.clone())),
+        proposal: prop,
+        imported_state_hash: ish_dual,
+        import_acks: acks_dual,
+        commit_sigs: csigs_dual,
+    };
+    let (man2_dual, _) = cert_dual.verify_step(&aid, &man1).unwrap();
+    let (fc_dual, _) = s4
         .state
         .db
-        .process_lock_import(
+        .process_lock_commit(
             &s4.state.config,
-            humoco_sync_server::lock_rotation::LockImportRequest {
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
                 anchor_id: aid,
-                active_manifest: man1,
-                proposal: prop,
-                snapshots: snaps,
-                quorum_certificates: vec![qc_a1.clone(), qc_b1.clone()],
+                new_manifest: man2_dual,
+                import_snapshots: snaps,
+                import_quorum_certificates: qcs_dual,
             },
             now + 4,
         )
         .unwrap();
-    assert_eq!(v_imp["imported_slots"], 2);
+    assert_eq!(fc_dual, 200);
 
     DualQcFixture {
         aid,
@@ -7593,19 +7846,72 @@ async fn seed_and_import_non_qc_branch_snaps(
                 .unwrap(),
         );
     }
-    let imp_req = humoco_sync_server::lock_rotation::LockImportRequest {
+    let mut acks = Vec::new();
+    let mut ish = [0u8; 32];
+    let mut imported_slots = 0usize;
+    for srv in from.iter().copied().chain(std::iter::once(target.0)) {
+        let imp_req = humoco_sync_server::lock_rotation::LockImportRequest {
+            anchor_id: aid,
+            active_manifest: rev1.clone(),
+            proposal: prop.clone(),
+            snapshots: snaps.clone(),
+            quorum_certificates: Vec::new(),
+        };
+        let (ic, iv) = srv
+            .state
+            .db
+            .process_lock_import(&srv.state.config, imp_req, now)
+            .unwrap();
+        assert_eq!(ic, 200);
+        imported_slots = iv["imported_slots"].as_u64().unwrap() as usize;
+        let ack: humoco_proto::ImportAck =
+            serde_json::from_value(iv["import_ack"].clone()).unwrap();
+        ish = ack.imported_state_hash;
+        acks.push(ack);
+    }
+    let mut csigs = Vec::new();
+    for srv in from.iter().take(usize::from(rev1.threshold)) {
+        let (sc_c, sc_v) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
+                    anchor_id: aid,
+                    proposal: prop.clone(),
+                    imported_state_hash: ish,
+                    import_acks: acks.clone(),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(sc_c, 200);
+        csigs.push(serde_json::from_value(sc_v["committee_signature"].clone()).unwrap());
+    }
+    let cert = humoco_proto::MigrationCert {
         anchor_id: aid,
-        active_manifest: rev1.clone(),
+        genesis_manifest: Some(Box::new(rev1.clone())),
         proposal: prop,
-        snapshots: snaps,
-        quorum_certificates: Vec::new(),
+        imported_state_hash: ish,
+        import_acks: acks,
+        commit_sigs: csigs,
     };
-    let (ic, iv) = target
+    let (rev2, _) = cert.verify_step(&aid, rev1).unwrap();
+    let (fc, _) = target
         .0
         .state
         .db
-        .process_lock_import(&target.0.state.config, imp_req, now)
+        .process_lock_commit(
+            &target.0.state.config,
+            humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                anchor_id: aid,
+                new_manifest: rev2,
+                import_snapshots: snaps,
+                import_quorum_certificates: Vec::new(),
+            },
+            now,
+        )
         .unwrap();
-    assert_eq!(ic, 200);
-    iv["imported_slots"].as_u64().unwrap() as usize
+    assert_eq!(fc, 200);
+    imported_slots
 }

@@ -1463,7 +1463,7 @@ EOF
   "$helper_bin" sign-test rotation make-sign-commit --manifest-json "$r_dir/manifest.json" --propose-json "$r_dir/prop.json" --import-resp-json "$r_dir/s2_import.json" > "$r_dir/sc_req.json"
   assert_eq "$(curl -s -o "$r_dir/s1_sc.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/sc_req.json" "${u1}/sync.php?lock_commit")" "200" "Phase 3 (?lock_commit sign_commit) succeeds on S1"
 
-  "$helper_bin" sign-test rotation make-finalize --manifest-json "$r_dir/manifest.json" --propose-json "$r_dir/prop.json" --import-resp-json "$r_dir/s2_import.json" --sign-commit-resp-json "$r_dir/s1_sc.json" > "$r_dir/fin_req.json"
+  "$helper_bin" sign-test rotation make-finalize --manifest-json "$r_dir/manifest.json" --propose-json "$r_dir/prop.json" --import-resp-json "$r_dir/s2_import.json" --sign-commit-resp-json "$r_dir/s1_sc.json" --import-json "$r_dir/import_req.json" > "$r_dir/fin_req.json"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/fin_req.json" "${u1}/sync.php?lock_commit")" "200" "Phase 3 (?lock_commit finalize) succeeds on S1"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary "@$r_dir/fin_req.json" "${u2}/sync.php?lock_commit")" "200" "Phase 3 (?lock_commit finalize) succeeds on S2"
 

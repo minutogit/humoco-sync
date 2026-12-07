@@ -1285,7 +1285,7 @@ async fn handle_post_lock_commit(state: &AppState, body: Body) -> Response {
         Ok(None) => {}
         Err(e) => return db_err_to_response(e),
     }
-    let bytes = match axum::body::to_bytes(body, 2 * 1024 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => {
             return json_error(

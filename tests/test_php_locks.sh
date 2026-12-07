@@ -579,7 +579,7 @@ S07_6B_OUT="$(php -r '
   [$cSc, $sc] = $post("$r1/sync.php?lock_commit", $scReq);
   if ($cSc !== 200) throw new RuntimeException("sf sign_commit failed $cSc");
   $sfM2 = ["revision" => 2, "threshold" => 2, "servers" => $plan["sf_prop"]["new_servers"], "successors" => [], "authority" => $plan["sf_m1"]["authority"], "migration_chain" => [["anchor_id" => $plan["sf_anchor"], "genesis_manifest" => $plan["sf_m1"], "proposal" => $plan["sf_prop"], "imported_state_hash" => $i1["import_ack"]["imported_state_hash"], "import_acks" => [$i1["import_ack"], $i2["import_ack"]], "commit_sigs" => [$sc["committee_signature"]]]], "issued_at_ms" => $plan["sf_prop"]["proposed_at"] * 1000, "retain_until_quarter" => $plan["sf_m1"]["retain_until_quarter"]];
-  [$cFin, $finRes] = $post("$r1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $plan["sf_anchor"], "new_manifest" => $sfM2]));
+  [$cFin, $finRes] = $post("$r1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $plan["sf_anchor"], "new_manifest" => $sfM2, "import_snapshots" => [$prRes["snapshot_export"]], "import_quorum_certificates" => []]));
   [$cAfterFin, $afterFin] = $doBatch($r1, $plan["sf_anchor"], $r1Lp, $plan["sf_entry"], $sfM2, $tSf);
 
   // 2) Full Rev1->Rev2->Rev3 rotation on rot_anchor to test SYNC-S07-04 guards
@@ -593,9 +593,10 @@ S07_6B_OUT="$(php -r '
   if ($c12a !== 200 || $c12b !== 200) throw new RuntimeException("rot12 import failed");
   [, $sc12] = $post("$r1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $plan["rot_anchor"], "proposal" => $plan["rot_prop12"], "imported_state_hash" => $r1Imp12["import_ack"]["imported_state_hash"], "import_acks" => [$r1Imp12["import_ack"], $r2Imp12["import_ack"]]]));
   $rotM2 = ["revision" => 2, "threshold" => 2, "servers" => $plan["rot_prop12"]["new_servers"], "successors" => [], "authority" => $plan["rot_m1"]["authority"], "migration_chain" => [["anchor_id" => $plan["rot_anchor"], "genesis_manifest" => $plan["rot_m1"], "proposal" => $plan["rot_prop12"], "imported_state_hash" => $r1Imp12["import_ack"]["imported_state_hash"], "import_acks" => [$r1Imp12["import_ack"], $r2Imp12["import_ack"]], "commit_sigs" => [$sc12["committee_signature"]]]], "issued_at_ms" => $plan["rot_prop12"]["proposed_at"] * 1000, "retain_until_quarter" => $plan["rot_m1"]["retain_until_quarter"]];
-  $fin12Body = json_encode(["action" => "finalize", "anchor_id" => $plan["rot_anchor"], "new_manifest" => $rotM2]);
-  $post("$r1/sync.php?lock_commit", $fin12Body);
-  $post("$r2/sync.php?lock_commit", $fin12Body);
+  $fin12Body = json_encode(["action" => "finalize", "anchor_id" => $plan["rot_anchor"], "new_manifest" => $rotM2, "import_snapshots" => [$pr12["snapshot_export"]], "import_quorum_certificates" => []]);
+  [$cFin12a, $vFin12a] = $post("$r1/sync.php?lock_commit", $fin12Body);
+  [$cFin12b, $vFin12b] = $post("$r2/sync.php?lock_commit", $fin12Body);
+  if ($cFin12a !== 200 || $cFin12b !== 200) throw new RuntimeException("fin12 failed $cFin12a/$cFin12b: " . json_encode([$vFin12a, $vFin12b]));
 
   // Tests on Rev 2 active servers R1+R2:
   [$cIdemFin, ] = $post("$r2/sync.php?lock_commit", $fin12Body); // idempotent finalize retry
@@ -613,8 +614,9 @@ S07_6B_OUT="$(php -r '
   [$cUnrelFin, ] = $post("$r1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $plan["unrel_anchor"], "new_manifest" => $unrelM2]));
 
   // Rotate rot_anchor Rev 2 -> Rev 3 ([R1, R2] -> [R1, R2, R3], pure growth -> 0s timelock even on R1!)
-  [, $pr123_1] = $post("$r1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $plan["rot_prop23"]]));
-  [, $pr123_2] = $post("$r2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $plan["rot_prop23"]]));
+  [$cP23_1, $pr123_1] = $post("$r1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $plan["rot_prop23"]]));
+  [$cP23_2, $pr123_2] = $post("$r2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $plan["rot_prop23"]]));
+  if ($cP23_1 !== 200 || $cP23_2 !== 200) throw new RuntimeException("rot23 propose failed $cP23_1/$cP23_2: " . json_encode([$pr123_1, $pr123_2]));
   $imp23Req = json_encode(["anchor_id" => $plan["rot_anchor"], "active_manifest" => $rotM2, "proposal" => $plan["rot_prop23"], "snapshots" => [$pr123_1["snapshot_export"], $pr123_2["snapshot_export"]], "quorum_certificates" => []]);
   [$c23a, $r1Imp23] = $post("$r1/sync.php?lock_import", $imp23Req);
   [$c23b, $r2Imp23] = $post("$r2/sync.php?lock_import", $imp23Req);
@@ -623,7 +625,7 @@ S07_6B_OUT="$(php -r '
   [, $sc23_1] = $post("$r1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $plan["rot_anchor"], "proposal" => $plan["rot_prop23"], "imported_state_hash" => $r2Imp23["import_ack"]["imported_state_hash"], "import_acks" => [$r1Imp23["import_ack"], $r2Imp23["import_ack"], $r3Imp23["import_ack"]]]));
   [, $sc23_2] = $post("$r2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $plan["rot_anchor"], "proposal" => $plan["rot_prop23"], "imported_state_hash" => $r2Imp23["import_ack"]["imported_state_hash"], "import_acks" => [$r1Imp23["import_ack"], $r2Imp23["import_ack"], $r3Imp23["import_ack"]]]));
   $rotM3 = ["revision" => 3, "threshold" => 2, "servers" => $plan["rot_prop23"]["new_servers"], "successors" => [], "authority" => $plan["rot_m1"]["authority"], "migration_chain" => array_merge($rotM2["migration_chain"], [["anchor_id" => $plan["rot_anchor"], "genesis_manifest" => null, "proposal" => $plan["rot_prop23"], "imported_state_hash" => $r2Imp23["import_ack"]["imported_state_hash"], "import_acks" => [$r1Imp23["import_ack"], $r2Imp23["import_ack"], $r3Imp23["import_ack"]], "commit_sigs" => [$sc23_1["committee_signature"], $sc23_2["committee_signature"]]]]), "issued_at_ms" => $plan["rot_prop23"]["proposed_at"] * 1000, "retain_until_quarter" => $plan["rot_m1"]["retain_until_quarter"]];
-  $fin23Body = json_encode(["action" => "finalize", "anchor_id" => $plan["rot_anchor"], "new_manifest" => $rotM3]);
+  $fin23Body = json_encode(["action" => "finalize", "anchor_id" => $plan["rot_anchor"], "new_manifest" => $rotM3, "import_snapshots" => [$pr123_1["snapshot_export"], $pr123_2["snapshot_export"]], "import_quorum_certificates" => []]);
   $post("$r1/sync.php?lock_commit", $fin23Body);
   $post("$r2/sync.php?lock_commit", $fin23Body);
   $post("$r3/sync.php?lock_commit", $fin23Body);
@@ -942,7 +944,7 @@ B10_OUT="$(php -r '
   $ish12 = $i1_12["import_ack"]["imported_state_hash"];
   [, $sc1_12] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid1, "proposal" => $prop12, "imported_state_hash" => $ish12, "import_acks" => $acks12]));
   $m1_2 = ["revision" => 2, "threshold" => 2, "servers" => [$s1, $s2], "successors" => [], "authority" => $m1["authority"], "migration_chain" => [["anchor_id" => $aid1, "genesis_manifest" => $m1, "proposal" => $prop12, "imported_state_hash" => $ish12, "import_acks" => $acks12, "commit_sigs" => [$sc1_12["committee_signature"]]]], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  [$finExistCode, ] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid1, "new_manifest" => $m1_2]));
+  [$finExistCode, ] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid1, "new_manifest" => $m1_2, "import_snapshots" => [$pr12["snapshot_export"]], "import_quorum_certificates" => []]));
   echo json_encode([
     "t_cap" => $tCapCode,
     "t_exist" => $tExistCode,
@@ -1098,8 +1100,8 @@ B11_OUT="$(php -r '
   $acks = [$i1["import_ack"], $i2["import_ack"]]; $ish = $i1["import_ack"]["imported_state_hash"];
   [, $sc1] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid, "proposal" => $prop12, "imported_state_hash" => $ish, "import_acks" => $acks]));
   $m2 = ["revision" => 2, "threshold" => 2, "servers" => [$s1, $s2], "successors" => [], "authority" => $m1["authority"], "migration_chain" => [["anchor_id" => $aid, "genesis_manifest" => $m1, "proposal" => $prop12, "imported_state_hash" => $ish, "import_acks" => $acks, "commit_sigs" => [$sc1["committee_signature"]]]], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2]));
-  $post("$u2/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2]));
+  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2, "import_snapshots" => [$pr12["snapshot_export"]], "import_quorum_certificates" => []]));
+  $post("$u2/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2, "import_snapshots" => [$pr12["snapshot_export"]], "import_quorum_certificates" => []]));
 
   // Submit spend entryC (child of A) to u1 presenting genuine pre-rotation receipt kr2!
   [, $hexC] = $mkEntry($aid, str_repeat("\x33", 32), $slotA, 0, 1, $r1Sk, $r1Pk, $r2Hash, null);
@@ -1122,7 +1124,7 @@ B11_OUT="$(php -r '
   [, $sc23_1] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid, "proposal" => $prop23, "imported_state_hash" => $ish23, "import_acks" => $acks23]));
   [, $sc23_2] = $post("$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid, "proposal" => $prop23, "imported_state_hash" => $ish23, "import_acks" => $acks23]));
   $m3 = ["revision" => 3, "threshold" => 2, "servers" => [$s1, $s2, $s3], "successors" => [], "authority" => $m1["authority"], "migration_chain" => array_merge($m2["migration_chain"], [["anchor_id" => $aid, "genesis_manifest" => null, "proposal" => $prop23, "imported_state_hash" => $ish23, "import_acks" => $acks23, "commit_sigs" => [$sc23_1["committee_signature"], $sc23_2["committee_signature"]]]]), "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m3]));
+  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m3, "import_snapshots" => [$pr23_1["snapshot_export"], $pr23_2["snapshot_export"]], "import_quorum_certificates" => []]));
   // Present pre-rotation kr3 (write_seq=3) on u1 with retry of hexC (idempotent): u1 imported D so write_seq=4 >= 3 -> MUST return 200!
   [$catchupCode, $catchupBody] = $post("$u1/sync.php?lock", json_encode(["anchor_id" => $aid, "bucket" => $b1Hex, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$hexC], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => $kr3]));
 
@@ -1267,8 +1269,8 @@ B12_OUT="$(php -r '
   $acks12A = [$i1A["import_ack"], $i2A["import_ack"], $mkAck($syn4, $pd12A, 2, $ish12A, $t0), $mkAck($syn5, $pd12A, 2, $ish12A, $t0)];
   [, $sc1A] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid, "proposal" => $prop12A, "imported_state_hash" => $ish12A, "import_acks" => $acks12A]));
   $m2A = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s4, $s5], "successors" => [], "authority" => $m1["authority"], "migration_chain" => [["anchor_id" => $aid, "genesis_manifest" => $m1, "proposal" => $prop12A, "imported_state_hash" => $ish12A, "import_acks" => $acks12A, "commit_sigs" => [$sc1A["committee_signature"], $mkCommitSig($syn4, $pd12A, 2, $ish12A, $t0)]]], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2A]));
-  $post("$u2/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2A]));
+  $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2A, "import_snapshots" => [$pr12A["snapshot_export"], $mkSnap($syn4, 1, $pd12A, $t0)], "import_quorum_certificates" => []]));
+  $post("$u2/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m2A, "import_snapshots" => [$pr12A["snapshot_export"], $mkSnap($syn4, 1, $pd12A, $t0)], "import_quorum_certificates" => []]));
 
   // Test Case 1 (positive control): linear continuation m2A -> m3A MUST return 200
   $prop23A = $mkProp(2, 3, 3, [$s1, $s2, $s3, $s4, $s5], $t0); $pd23A = $propDig($prop23A);
@@ -1284,7 +1286,7 @@ B12_OUT="$(php -r '
   [, $sc23A2] = $post("$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid, "proposal" => $prop23A, "imported_state_hash" => $ish23A, "import_acks" => $acks23A]));
   $cert1A = ["anchor_id" => $aid, "genesis_manifest" => null, "proposal" => $prop23A, "imported_state_hash" => $ish23A, "import_acks" => $acks23A, "commit_sigs" => [$sc23A1["committee_signature"], $sc23A2["committee_signature"], $mkCommitSig($syn4, $pd23A, 3, $ish23A, $t0)]];
   $m3A = ["revision" => 3, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4, $s5], "successors" => [], "authority" => $m1["authority"], "migration_chain" => [$m2A["migration_chain"][0], $cert1A], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  [$linCode, ] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m3A]));
+  [$linCode, ] = $post("$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid, "new_manifest" => $m3A, "import_snapshots" => [$pr23A1["snapshot_export"], $pr23A2["snapshot_export"], $mkSnap($syn4, 2, $pd23A, $t0)], "import_quorum_certificates" => []]));
 
   // Test Case 2: finalize at rev 3 === exRev(3) where latest cert[1] matches cert1A but prefix cert[0] is cert0_B MUST return 409!
   $m3SameTailFork = ["revision" => 3, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4, $s5], "successors" => [], "authority" => $m1["authority"], "migration_chain" => [$m2B["migration_chain"][0], $cert1A], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
@@ -1876,8 +1878,8 @@ B16_OUT="$(php -r '
 
   // Finalize N=2 (mTtl2) cleanly on A & B, then test N=2->N=1 collapse rejection (400) and N=2->N=2 replacement enforces full 259200s timelock!
   $mTtl2 = ["revision" => 2, "threshold" => 2, "servers" => [$sA, $sB], "successors" => [], "authority" => $mTtl["authority"], "migration_chain" => [["anchor_id" => $aidTtl, "genesis_manifest" => $mTtl, "proposal" => $pPure, "imported_state_hash" => $ishPure, "import_acks" => $goodAcks, "commit_sigs" => [$csig]]], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  $post("$uA/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidTtl, "new_manifest" => $mTtl2]));
-  $post("$uB/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidTtl, "new_manifest" => $mTtl2]));
+  $post("$uA/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidTtl, "new_manifest" => $mTtl2, "import_snapshots" => [$prPureRes["snapshot_export"]], "import_quorum_certificates" => []]));
+  $post("$uB/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidTtl, "new_manifest" => $mTtl2, "import_snapshots" => [$prPureRes["snapshot_export"]], "import_quorum_certificates" => []]));
   [$pCollapse, ] = $mkProp($aidTtl, 2, 3, 1, [$sA], [], $t0, ["kind" => "creator"], $cSk);
   [$collapseCode, ] = $post("$uA/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pCollapse]));
   [$pReplace, ] = $mkProp($aidTtl, 2, 3, 2, [$sA, $sB], [], $t0, ["kind" => "creator"], $cSk);
@@ -1983,7 +1985,7 @@ B16_OUT="$(php -r '
   [, $uScC] = $post("$uC/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidU2, "proposal" => $pUnr, "imported_state_hash" => $ishUnr, "import_acks" => $uAcks]));
   [, $uScD] = $post("$uD/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidU2, "proposal" => $pUnr, "imported_state_hash" => $ishUnr, "import_acks" => $uAcks]));
   $mUnr2 = ["revision" => 2, "threshold" => 2, "servers" => [$sC, $sD, $syn2c["srv"]], "successors" => [], "authority" => $mU2["authority"], "migration_chain" => [["anchor_id" => $aidU2, "genesis_manifest" => $mU2, "proposal" => $pUnr, "imported_state_hash" => $ishUnr, "import_acks" => $uAcks, "commit_sigs" => [$uScC["committee_signature"], $uScD["committee_signature"]]]], "issued_at_ms" => $t0 * 1000, "retain_until_quarter" => $q];
-  $post("$uD/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidU2, "new_manifest" => $mUnr2]));
+  $post("$uD/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidU2, "new_manifest" => $mUnr2, "import_snapshots" => [$frUnrC["snapshot_export"], $frUnrD["snapshot_export"]], "import_quorum_certificates" => []]));
   [$csAfterRot, $csAfterRotB] = $post("$uD/sync.php?lock", json_encode(["anchor_id" => $aidU2, "bucket" => $b2DHex, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$e1C["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]));
   $unrCsOk = ($csAfterRot === 200) && (($csAfterRotB["status"] ?? "") === "conflict")
     && (($csAfterRotB["conflict"]["receipt"]["kind"] ?? "") === "conflict_seen")
@@ -2347,7 +2349,7 @@ B19_OUT="$(php -r '
   [, $sc1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks]), ["Content-Type: application/json"]);
   [, $sc2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks]), ["Content-Type: application/json"]);
   $mCo2 = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4], "successors" => [], "authority" => $mCo["authority"], "migration_chain" => [["anchor_id" => $aidCo, "genesis_manifest" => $mCo, "proposal" => $pRot, "imported_state_hash" => $ish, "import_acks" => $acks, "commit_sigs" => [$sc1["committee_signature"], $sc2["committee_signature"]]]], "issued_at_ms" => $nowCo * 1000, "retain_until_quarter" => $q];
-  $req("POST", "$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidCo, "new_manifest" => $mCo2]), ["Content-Type: application/json"]);
+  $req("POST", "$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidCo, "new_manifest" => $mCo2, "import_snapshots" => [$fr1["snapshot_export"], $fr2["snapshot_export"]], "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
   [$s4Root403, ] = $req("POST", "$u4/sync.php?lock", json_encode(["anchor_id" => $aidCo, "bucket" => $bCo4, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$coR2["hex"]], "manifest" => null, "genesis_ticket" => null, "known_head_receipt" => null]), ["Content-Type: application/json"]);
 
   // Mixed bound_root_slot FreezeSnapshots (s1 has bound_root_slot vs s3 cold-bootstrapped has null) MUST succeed & preserve bound_root_slot!
@@ -2371,7 +2373,17 @@ B19_OUT="$(php -r '
   $pMix = ["anchor_id" => $aidMix, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 3, "new_servers" => [$s1, $s2, $s3, $s4], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $nowCo, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($digMix, $cSk)), "cosigner_cosigs" => [["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($digMix, $gSk))]]];
   [, $mf1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pMix]), ["Content-Type: application/json"]);
   [, $mf3] = $req("POST", "$u3/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $pMix]), ["Content-Type: application/json"]);
-  [$mixImpC, $mixImpB] = $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidMix, "active_manifest" => $mMix, "proposal" => $pMix, "snapshots" => [$mf1["snapshot_export"], $mf3["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $mixSnaps = [$mf1["snapshot_export"], $mf3["snapshot_export"]];
+  [$mixImpC, $mixImpB] = $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidMix, "active_manifest" => $mMix, "proposal" => $pMix, "snapshots" => $mixSnaps, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [, $mixImp1] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aidMix, "active_manifest" => $mMix, "proposal" => $pMix, "snapshots" => $mixSnaps, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [, $mixImp2] = $req("POST", "$u2/sync.php?lock_import", json_encode(["anchor_id" => $aidMix, "active_manifest" => $mMix, "proposal" => $pMix, "snapshots" => $mixSnaps, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [, $mixImp3] = $req("POST", "$u3/sync.php?lock_import", json_encode(["anchor_id" => $aidMix, "active_manifest" => $mMix, "proposal" => $pMix, "snapshots" => $mixSnaps, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $mixAcks = [$mixImp1["import_ack"], $mixImp2["import_ack"], $mixImp3["import_ack"], $mixImpB["import_ack"]];
+  $mixIsh = $mixImpB["import_ack"]["imported_state_hash"];
+  [, $mixSc1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidMix, "proposal" => $pMix, "imported_state_hash" => $mixIsh, "import_acks" => $mixAcks]), ["Content-Type: application/json"]);
+  [, $mixSc3] = $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidMix, "proposal" => $pMix, "imported_state_hash" => $mixIsh, "import_acks" => $mixAcks]), ["Content-Type: application/json"]);
+  $mMix2 = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4], "successors" => [], "authority" => $mMix["authority"], "migration_chain" => [["anchor_id" => $aidMix, "genesis_manifest" => $mMix, "proposal" => $pMix, "imported_state_hash" => $mixIsh, "import_acks" => $mixAcks, "commit_sigs" => [$mixSc1["committee_signature"], $mixSc3["committee_signature"]]]], "issued_at_ms" => $nowCo * 1000, "retain_until_quarter" => $q];
+  $req("POST", "$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidMix, "new_manifest" => $mMix2, "import_snapshots" => $mixSnaps, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
   $s4MixBkt = json_decode((string)file_get_contents($argv[15] . "/humoco_sync_data/.locks_meta/buckets/$bMix4.json"), true);
   $mixPreserved = ($s4MixBkt["bound_root_slot"] ?? null) === $mixR1["slotHex"];
 
@@ -2826,7 +2838,6 @@ W2_OUT="$(php -r '
   [$c7bImp, $v7bImp] = $req("POST", "$u3/sync.php?lock_import", json_encode(["anchor_id" => $aidNoG, "active_manifest" => $mNoG, "proposal" => $prop7b, "snapshots" => [$f7b1["snapshot_export"], $f7b2["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
   $f3_u = hash("sha256", "HUMOCO_SYNC_FILE_V1" . $sn(30) . hex2bin($s3["lock_pub"]));
   $b3_noG = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidNoG) . hex2bin($s3["lock_pub"]));
-  [$stImpCode, , $stImpBody] = $req("GET", "$u3/humoco_sync_data/locks/{$qStr}/{$b3_noG}/{$f3_u}.lock");
   $sortedU = [$uA, $uB]; usort($sortedU, static fn($x, $y) => strcmp($x["eh"], $y["eh"]));
 
   // #7c on fresh anchor aid7c: S1+S3 write r7c + p_win -> QC, S2 writes r7c + p_lose + co7 (must prune co7 -> imported_slots === 2!)
@@ -2874,7 +2885,8 @@ W2_OUT="$(php -r '
   $forgedM2 = ["revision" => 2, "threshold" => 2, "servers" => [$s1, $s2, $s3], "successors" => [], "authority" => $mNoG["authority"], "migration_chain" => [["anchor_id" => $aidNoG, "genesis_manifest" => $mNoG, "proposal" => $prop7b, "imported_state_hash" => $ish7b, "import_acks" => $acks7b, "commit_sigs" => [$cs7b1["committee_signature"], $cs7b2["committee_signature"]]]], "issued_at_ms" => ($prop7b["proposed_at"] + 999) * 1000, "retain_until_quarter" => $q];
   [$c13aForged, $v13aForged] = $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidNoG, "new_manifest" => $forgedM2]), ["Content-Type: application/json"]);
   $validM2 = $forgedM2; $validM2["issued_at_ms"] = $prop7b["proposed_at"] * 1000;
-  [$c13aValid, ] = $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidNoG, "new_manifest" => $validM2]), ["Content-Type: application/json"]);
+  [$c13aValid, ] = $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidNoG, "new_manifest" => $validM2, "import_snapshots" => [$f7b1["snapshot_export"], $f7b2["snapshot_export"]], "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [$stImpCode, , $stImpBody] = $req("GET", "$u3/humoco_sync_data/locks/{$qStr}/{$b3_noG}/{$f3_u}.lock");
 
   // #8a PHP: 2/2 -> 1/1 collapse rejected with 400 even when creator+cosigner both sign; cosigner-only 3/3 -> 2/2 rejected with 400; unanimous 3/3 -> 2/2 & 2/2 -> 2/2 allowed (200)
   $aid8a = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x02\x02" . $encSrv($s1) . $encSrv($s2Cos) . pack("v", 0) . hex2bin($cHex) . "\x01" . hex2bin($gHex) . pack("P", ($now - 31*86400)*1000) . pack("v", $q), true));
@@ -2919,7 +2931,17 @@ W2_OUT="$(php -r '
   [, $f7a1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $prop7a, "current_manifest" => $m7a]), ["Content-Type: application/json"]);
   [, $f7a2] = $req("POST", "$u2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $prop7a, "current_manifest" => $m7a]), ["Content-Type: application/json"]);
   [, $f7a4] = $req("POST", "$u4/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $prop7a, "current_manifest" => $m7a]), ["Content-Type: application/json"]);
-  [$c7aImp, $v7aImp] = $req("POST", "$u3/sync.php?lock_import", json_encode(["anchor_id" => $aid7a, "active_manifest" => $m7a, "proposal" => $prop7a, "snapshots" => [$f7a1["snapshot_export"], $f7a2["snapshot_export"], $f7a4["snapshot_export"]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $snaps7a = [$f7a1["snapshot_export"], $f7a2["snapshot_export"], $f7a4["snapshot_export"]];
+  [$c7aImp, $v7aImp] = $req("POST", "$u3/sync.php?lock_import", json_encode(["anchor_id" => $aid7a, "active_manifest" => $m7a, "proposal" => $prop7a, "snapshots" => $snaps7a, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [, $i7a1] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid7a, "active_manifest" => $m7a, "proposal" => $prop7a, "snapshots" => $snaps7a, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [, $i7a2] = $req("POST", "$u2/sync.php?lock_import", json_encode(["anchor_id" => $aid7a, "active_manifest" => $m7a, "proposal" => $prop7a, "snapshots" => $snaps7a, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [, $i7a4] = $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aid7a, "active_manifest" => $m7a, "proposal" => $prop7a, "snapshots" => $snaps7a, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $acks7a = [$i7a1["import_ack"], $i7a2["import_ack"], $i7a4["import_ack"], $v7aImp["import_ack"]];
+  $ish7a = $v7aImp["import_ack"]["imported_state_hash"];
+  [, $sc7a1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid7a, "proposal" => $prop7a, "imported_state_hash" => $ish7a, "import_acks" => $acks7a]), ["Content-Type: application/json"]);
+  [, $sc7a2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid7a, "proposal" => $prop7a, "imported_state_hash" => $ish7a, "import_acks" => $acks7a]), ["Content-Type: application/json"]);
+  $m7a2 = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s4, $s3], "successors" => [], "authority" => $m7a["authority"], "migration_chain" => [["anchor_id" => $aid7a, "genesis_manifest" => $m7a, "proposal" => $prop7a, "imported_state_hash" => $ish7a, "import_acks" => $acks7a, "commit_sigs" => [$sc7a1["committee_signature"], $sc7a2["committee_signature"]]]], "issued_at_ms" => $prop7a["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid7a, "new_manifest" => $m7a2, "import_snapshots" => $snaps7a, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
   $b3_7a = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aid7a) . hex2bin($s3["lock_pub"]));
   [$c7aRetryMax, $v7aRetryMax] = $req("POST", "$u3/sync.php?lock", json_encode(["anchor_id" => $aid7a, "bucket" => $b3_7a, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$c1Max["hex"]]]), ["Content-Type: application/json"]);
   [$c7aConfMax, $v7aConfMax] = $req("POST", "$u3/sync.php?lock", json_encode(["anchor_id" => $aid7a, "bucket" => $b3_7a, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$c1MaxConf["hex"]]]), ["Content-Type: application/json"]);
@@ -3118,9 +3140,9 @@ W3_OUT="$(php -r '
   [, $cs14_1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid14, "proposal" => $prop14_12, "imported_state_hash" => $ish14, "import_acks" => $acks14]), ["Content-Type: application/json"]);
   [, $cs14_2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid14, "proposal" => $prop14_12, "imported_state_hash" => $ish14, "import_acks" => $acks14]), ["Content-Type: application/json"]);
   $m14Rev2 = ["revision" => 2, "threshold" => 2, "servers" => [$s1, $s2, $s3], "successors" => [$s4], "authority" => $m14["authority"], "migration_chain" => [["anchor_id" => $aid14, "genesis_manifest" => $m14, "proposal" => $prop14_12, "imported_state_hash" => $ish14, "import_acks" => $acks14, "commit_sigs" => [$cs14_1["committee_signature"], $cs14_2["committee_signature"]]]], "issued_at_ms" => $prop14_12["proposed_at"] * 1000, "retain_until_quarter" => $q];
-  $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev2]), ["Content-Type: application/json"]);
-  $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev2]), ["Content-Type: application/json"]);
-  $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev2]), ["Content-Type: application/json"]);
+  $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev2, "import_snapshots" => $snaps14_12, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev2, "import_snapshots" => $snaps14_12, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $req("POST", "$u3/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev2, "import_snapshots" => $snaps14_12, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
 
   // Fresh Rev 2 conflict on sl14(5) across s1 vs s2, then try Mallory [child_B] without QC, heal carried A with QC_rev1, verify child_B still fails after healing, and verify rogue_qc_rev1 fails on clean slot!
   $eFresh1 = $mkEntry($aid14, $sl14(5), str_repeat("\0", 32), 0, 0, str_repeat("f1", 32), $kR0, $pR0, $hPk($pA), null, $cSk);
@@ -3146,7 +3168,18 @@ W3_OUT="$(php -r '
   [, $f23_1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $prop14_23, "current_manifest" => $m14Rev2]), ["Content-Type: application/json"]);
   [, $f23_2] = $req("POST", "$u2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $prop14_23, "current_manifest" => $m14Rev2]), ["Content-Type: application/json"]);
   [, $f23_3] = $req("POST", "$u3/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $prop14_23, "current_manifest" => $m14Rev2]), ["Content-Type: application/json"]);
-  [$c14Imp23, $v14Imp23] = $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aid14, "active_manifest" => $m14Rev2, "proposal" => $prop14_23, "snapshots" => [$f23_1["snapshot_export"], $f23_2["snapshot_export"], $f23_3["snapshot_export"]], "quorum_certificates" => [$qcRev1Clean2]]), ["Content-Type: application/json"]);
+  $snaps23 = [$f23_1["snapshot_export"], $f23_2["snapshot_export"], $f23_3["snapshot_export"]];
+  $qcs23 = [$qcRev1Clean2];
+  [, $v23_1] = $req("POST", "$u1/sync.php?lock_import", json_encode(["anchor_id" => $aid14, "active_manifest" => $m14Rev2, "proposal" => $prop14_23, "snapshots" => $snaps23, "quorum_certificates" => $qcs23]), ["Content-Type: application/json"]);
+  [, $v23_2] = $req("POST", "$u2/sync.php?lock_import", json_encode(["anchor_id" => $aid14, "active_manifest" => $m14Rev2, "proposal" => $prop14_23, "snapshots" => $snaps23, "quorum_certificates" => $qcs23]), ["Content-Type: application/json"]);
+  [, $v23_3] = $req("POST", "$u3/sync.php?lock_import", json_encode(["anchor_id" => $aid14, "active_manifest" => $m14Rev2, "proposal" => $prop14_23, "snapshots" => $snaps23, "quorum_certificates" => $qcs23]), ["Content-Type: application/json"]);
+  [$c14Imp23, $v14Imp23] = $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aid14, "active_manifest" => $m14Rev2, "proposal" => $prop14_23, "snapshots" => $snaps23, "quorum_certificates" => $qcs23]), ["Content-Type: application/json"]);
+  $acks23 = [$v23_1["import_ack"], $v23_2["import_ack"], $v23_3["import_ack"], $v14Imp23["import_ack"]];
+  $ish23 = $v14Imp23["import_ack"]["imported_state_hash"];
+  [, $cs23_1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid14, "proposal" => $prop14_23, "imported_state_hash" => $ish23, "import_acks" => $acks23]), ["Content-Type: application/json"]);
+  [, $cs23_2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aid14, "proposal" => $prop14_23, "imported_state_hash" => $ish23, "import_acks" => $acks23]), ["Content-Type: application/json"]);
+  $m14Rev3 = ["revision" => 3, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4], "successors" => [], "authority" => $m14Rev2["authority"], "migration_chain" => array_merge($m14Rev2["migration_chain"], [["anchor_id" => $aid14, "genesis_manifest" => null, "proposal" => $prop14_23, "imported_state_hash" => $ish23, "import_acks" => $acks23, "commit_sigs" => [$cs23_1["committee_signature"], $cs23_2["committee_signature"]]]]), "issued_at_ms" => $prop14_23["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  $req("POST", "$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aid14, "new_manifest" => $m14Rev3, "import_snapshots" => $snaps23, "import_quorum_certificates" => $qcs23]), ["Content-Type: application/json"]);
 
   $snapPath = $argv[13] . "/w3_snap_f23_1.json";
   file_put_contents($snapPath, json_encode($f23_1));
@@ -3257,7 +3290,7 @@ K1_OUT="$(php -r '
     [, $c1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidHex, "proposal" => $prop, "imported_state_hash" => $ish, "import_acks" => $acks]), ["Content-Type: application/json"]);
     [, $c2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidHex, "proposal" => $prop, "imported_state_hash" => $ish, "import_acks" => $acks]), ["Content-Type: application/json"]);
     $m2 = ["revision" => 2, "threshold" => 3, "servers" => $svs, "successors" => [], "authority" => $m1["authority"], "migration_chain" => [["anchor_id" => $aidHex, "genesis_manifest" => $m1, "proposal" => $prop, "imported_state_hash" => $ish, "import_acks" => $acks, "commit_sigs" => [$c1["committee_signature"], $c2["committee_signature"]]]], "issued_at_ms" => $prop["proposed_at"] * 1000, "retain_until_quarter" => $q];
-    foreach ([$u1, $u2, $u3, $u4] as $u) $req("POST", "$u/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidHex, "new_manifest" => $m2]), ["Content-Type: application/json"]);
+    foreach ([$u1, $u2, $u3, $u4] as $u) $req("POST", "$u/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidHex, "new_manifest" => $m2, "import_snapshots" => $snaps, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
     return $m2;
   };
 
@@ -3335,9 +3368,20 @@ K1_OUT="$(php -r '
   $propD = ["anchor_id" => $aidD, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 3, "new_servers" => [$s1, $s2, $s3, $s4], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $now - 2, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($pDDig, $cSk)), "cosigner_cosigs" => []];
   [, $fd1] = $req("POST", "$u1/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $propD, "current_manifest" => $mD1]), ["Content-Type: application/json"]);
   [, $fd2] = $req("POST", "$u2/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $propD, "current_manifest" => $mD1]), ["Content-Type: application/json"]);
-  $req("POST", "$u4/sync.php?lock_import", json_encode(["anchor_id" => $aidD, "active_manifest" => $mD1, "proposal" => $propD, "snapshots" => [$fd1["snapshot_export"], $fd2["snapshot_export"]], "quorum_certificates" => [$qcDualA, $qcDualB]]), ["Content-Type: application/json"]);
+  $snapsD = [$fd1["snapshot_export"], $fd2["snapshot_export"]];
+  $qcsD = [$qcDualA, $qcDualB];
+  $acksD = []; $ishD = "";
+  foreach ([$u1, $u2, $u3, $u4] as $uD) {
+    [, $ivD] = $req("POST", "$uD/sync.php?lock_import", json_encode(["anchor_id" => $aidD, "active_manifest" => $mD1, "proposal" => $propD, "snapshots" => $snapsD, "quorum_certificates" => $qcsD]), ["Content-Type: application/json"]);
+    $acksD[] = $ivD["import_ack"]; $ishD = $ivD["import_ack"]["imported_state_hash"];
+  }
+  [, $csd1] = $req("POST", "$u1/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidD, "proposal" => $propD, "imported_state_hash" => $ishD, "import_acks" => $acksD]), ["Content-Type: application/json"]);
+  [, $csd2] = $req("POST", "$u2/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidD, "proposal" => $propD, "imported_state_hash" => $ishD, "import_acks" => $acksD]), ["Content-Type: application/json"]);
+  $mD2 = ["revision" => 2, "threshold" => 3, "servers" => [$s1, $s2, $s3, $s4], "successors" => [], "authority" => $mD1["authority"], "migration_chain" => [["anchor_id" => $aidD, "genesis_manifest" => $mD1, "proposal" => $propD, "imported_state_hash" => $ishD, "import_acks" => $acksD, "commit_sigs" => [$csd1["committee_signature"], $csd2["committee_signature"]]]], "issued_at_ms" => $propD["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  $req("POST", "$u4/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidD, "new_manifest" => $mD2, "import_snapshots" => $snapsD, "import_quorum_certificates" => $qcsD]), ["Content-Type: application/json"]);
   $mD4 = ["servers" => [$s1, $s2, $s3, $s4]];
   [$cDualCon, $vDualCon] = $postLockOnly($u4, $pk4, $aidD, $mD4, [$da1["hex"], $da2["hex"]], [$qcDualA, $qcDualB]);
+  [$cDualConAfter, $vDualConAfter] = $postLockOnly($u4, $pk4, $aidD, $mD4, [$da1["hex"]], [$qcDualA]);
 
   echo json_encode([
     "pre_q_cnts" => [
@@ -3360,6 +3404,7 @@ K1_OUT="$(php -r '
     "sub_a2" => [$cSubA2, $vSubA2["status"] ?? "", $vSubA2["receipts"][0]["kind"] ?? ""],
     "dual_ent" => [$cDualEnt, $vDualEnt["status"] ?? "", $vDualEnt["conflict"]["receipt"]["kind"] ?? ""],
     "dual_con" => [$cDualCon, $vDualCon["status"] ?? "", $vDualCon["conflict"]["entry_index"] ?? -1, $vDualCon["conflict"]["receipt"]["kind"] ?? ""],
+    "dual_con_after" => [$cDualConAfter, $vDualConAfter["status"] ?? ""],
   ]);
 ' "$K1_PORT1" "$K1_S1_SK" "$K1_S1_PK" "$K1_PORT2" "$K1_S2_SK" "$K1_S2_PK" "$K1_PORT3" "$K1_S3_SK" "$K1_S3_PK" "$K1_PORT3B" "$K1_PORT4" "$K1_S4_SK" "$K1_S4_PK" "$TMP_DIR")"
 kill "$K1_PID1" "$K1_PID2" "$K1_PID3" "$K1_PID3B" "$K1_PID4" 2>/dev/null || true
@@ -3374,6 +3419,193 @@ assert_contains "$K1_OUT" '"sub_a3":[200,"ok","first_write"]' "K1 PHP: [A3] with
 assert_contains "$K1_OUT" '"sub_a2":[200,"ok","first_write"]' "K1 PHP: retrying [A2_victim] with QC(A1) promotes cleanly"
 assert_contains "$K1_OUT" '"dual_ent":[200,"conflict","conflict_seen"]' "K1 PHP: dual QCs on LOCK_ENTRIES rejected with conflict_seen"
 assert_contains "$K1_OUT" '"dual_con":[200,"conflict",0,"conflict_seen"]' "K1 PHP: dual QCs on LOCK_CONFLICTS rejected with conflict_seen"
+assert_contains "$K1_OUT" '"dual_con_after":[200,"conflict"]' "H3-4 PHP: DualQcLocked blocks subsequent single-QC healing retry"
+
+echo "--- Test Phase 1 Hardening: SignCommit state lock (K3), stateless ?lock_import + T-K4-5 flood, cold-empty H4-1 ---"
+read -r P1_S1_SK P1_S1_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r P1_S2_SK P1_S2_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r P1_S3_SK P1_S3_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r P1_S4_SK P1_S4_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r P1_S5_SK P1_S5_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+read -r P1_S6_SK P1_S6_PK <<< "$("$SERVER_BIN" sign-test keygen)"
+P1_PORT1="$(pick_free_port)"; start_php_server "$TMP_DIR/p1_doc1" "$P1_S1_PK" 50000 8 "$P1_PORT1" "$TMP_DIR/p1_php1.log" 0; P1_PID1="$PHP_PID"; PHP_PID=""
+P1_PORT2="$(pick_free_port)"; start_php_server "$TMP_DIR/p1_doc2" "$P1_S2_PK" 50000 8 "$P1_PORT2" "$TMP_DIR/p1_php2.log" 0; P1_PID2="$PHP_PID"; PHP_PID=""
+P1_PORT3="$(pick_free_port)"; start_php_server "$TMP_DIR/p1_doc3" "$P1_S3_PK" 50000 8 "$P1_PORT3" "$TMP_DIR/p1_php3.log" 0; P1_PID3="$PHP_PID"; PHP_PID=""
+P1_PORT4="$(pick_free_port)"; start_php_server "$TMP_DIR/p1_doc4" "$P1_S4_PK" 50000 8 "$P1_PORT4" "$TMP_DIR/p1_php4.log" 0; P1_PID4="$PHP_PID"; PHP_PID=""
+P1_PORT5="$(pick_free_port)"; start_php_server "$TMP_DIR/p1_doc5" "$P1_S5_PK" 50000 8 "$P1_PORT5" "$TMP_DIR/p1_php5.log" 0; P1_PID5="$PHP_PID"; PHP_PID=""
+P1_PORT6="$(pick_free_port)"; start_php_server "$TMP_DIR/p1_doc6" "$P1_S6_PK" 50000 8 "$P1_PORT6" "$TMP_DIR/p1_php6.log" 0; P1_PID6="$PHP_PID"; PHP_PID=""
+P1_OUT="$(php -r '
+  error_reporting(E_ALL);
+  [, $p1, $sk1, $pk1, $p2, $sk2, $pk2, $p3, $sk3, $pk3, $p4, $sk4, $pk4, $p5, $sk5, $pk5, $p6, $sk6, $pk6, $tmpDir] = $argv;
+  $urls = [
+    "http://127.0.0.1:$p1",
+    "http://127.0.0.1:$p2",
+    "http://127.0.0.1:$p3",
+    "http://127.0.0.1:$p4",
+    "http://127.0.0.1:$p5",
+    "http://127.0.0.1:$p6",
+  ];
+  $req = static function (string $m, string $u, string $b = "", array $h = []): array {
+    $c = curl_init($u);
+    curl_setopt_array($c, [CURLOPT_CUSTOMREQUEST => $m, CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => $h, CURLOPT_POSTFIELDS => $b]);
+    $out = curl_exec($c); $code = curl_getinfo($c, CURLINFO_HTTP_CODE); curl_close($c);
+    return [$code, json_decode((string)$out, true)];
+  };
+  $kp = static function (string $s): array { $k = sodium_crypto_sign_seed_keypair(hash("sha256", $s, true)); return [sodium_crypto_sign_secretkey($k), sodium_crypto_sign_publickey($k), bin2hex(sodium_crypto_sign_publickey($k))]; };
+  $mkSrv = static function (string $u, string $ask, string $apk) use ($req): array {
+    [, $st] = $req("GET", "$u/sync.php?lock_selftest"); $lp = $st["lock_pub"]; $wu = "$u/sync.php"; $ru = "$u/humoco_sync_data"; $ia = 1794916800;
+    return ["write_url" => $wu, "read_url" => $ru, "admin_pub" => $apk, "lock_pub" => $lp, "locator_issued_at" => $ia, "locator_sig" => bin2hex(sodium_crypto_sign_detached("HUMOCO-LOCK-DELEGATE-V1\n{$apk}\n{$lp}\n{$wu}\n{$ru}\n{$ia}", hex2bin($ask) . hex2bin($apk))), "nominated_by" => "creator"];
+  };
+  $encSrv = static fn(array $s): string => hex2bin($s["admin_pub"]) . hex2bin($s["lock_pub"]) . "\x00";
+  $mkRoot = static function (string $aidHex, string $slot32, string $c32, $sendSk, $sendPk, string $recvH32, $cMigSk): array {
+    $a32 = hex2bin($aidHex); $par32 = str_repeat("\0", 32);
+    $cd = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . $a32 . $slot32 . $par32 . "\x00" . pack("V", 0) . $c32 . $sendPk . $recvH32 . "\x00" . str_repeat("\0", 32), true);
+    $cSig = sodium_crypto_sign_detached($cd, $sendSk);
+    $rmSig = sodium_crypto_sign_detached(hash("sha256", "HUMOCO_ROOT_MIG_AUTH_V1" . $a32 . $slot32 . $sendPk, true), $cMigSk);
+    $wire = "HMLK\x01" . $slot32 . $par32 . "\x00" . pack("V", 0) . $c32 . $sendPk . $recvH32 . "\x00" . str_repeat("\0", 32) . $cSig . "\x01" . $rmSig . str_repeat("\x30", 361) . pack("P", 0);
+    return ["hex" => bin2hex($wire), "slot" => $slot32];
+  };
+  $mkChild = static function (string $aidHex, string $slot32, string $par32, string $c32, $sendSk, $sendPk, string $recvH32): array {
+    $a32 = hex2bin($aidHex);
+    $cd = hash("sha256", "HUMOCO_CAUSAL_OUTPUT_V1" . $a32 . $slot32 . $par32 . "\x00" . pack("V", 1) . $c32 . $sendPk . $recvH32 . "\x00" . str_repeat("\0", 32), true);
+    $cSig = sodium_crypto_sign_detached($cd, $sendSk);
+    $wire = "HMLK\x01" . $slot32 . $par32 . "\x00" . pack("V", 1) . $c32 . $sendPk . $recvH32 . "\x00" . str_repeat("\0", 32) . $cSig . "\x00" . str_repeat("\0", 64) . str_repeat("\x31", 361) . pack("P", 0);
+    return ["hex" => bin2hex($wire), "slot" => $slot32];
+  };
+  $postTicket = static function (string $u, string $ask, string $apk, string $aidHex, int $q, ?string $boundHex = null) use ($req): array {
+    $tb = json_encode(["anchor_id" => $aidHex, "retain_until_quarter" => $q, "bound_root_slot" => $boundHex, "pow_timestamp" => null, "pow_nonce" => null]);
+    $ts = time(); $n = bin2hex(random_bytes(16));
+    $tsig = bin2hex(sodium_crypto_sign_detached("HUMOCO-DROP-REQ-V1\nPOST\nlock_ticket\n{$ts}\n{$n}\n" . hash("sha256", $tb), hex2bin($ask) . hex2bin($apk)));
+    [, $tkt] = $req("POST", "$u/sync.php?lock_ticket", $tb, ["Content-Type: application/json", "X-Drop-Pubkey: $apk", "X-Drop-Timestamp: $ts", "X-Drop-Nonce: $n", "X-Drop-Signature: $tsig"]);
+    return $tkt["ticket"];
+  };
+
+  [$cSk, , $cHex] = $kp("P1_C"); [$gSk, $gPk32, $gHex] = $kp("P1_COS");
+  [$oSk, $oPk] = $kp("P1_OWN"); [$rSk, $rPk] = $kp("P1_RCV");
+  $srvs = [
+    $mkSrv($urls[0], $sk1, $pk1),
+    $mkSrv($urls[1], $sk2, $pk2),
+    $mkSrv($urls[2], $sk3, $pk3),
+    $mkSrv($urls[3], $sk4, $pk4),
+    $mkSrv($urls[4], $sk5, $pk5),
+    $mkSrv($urls[5], $sk6, $pk6),
+  ];
+  $q = (int)gmdate("Y") * 4 + intdiv((int)gmdate("n") - 1, 3) + 8; $now = time();
+  $hPk = static fn(string $pk) => hash("sha3-256", $pk, true);
+
+  // Part A: K3-1..2 + K4-1..3 + T-K4-5 (5-server Rev-1 [s1,s2,s3,s5,s6] Q=3 -> [s1,s2,s3,s4,s5] Q=3)
+  $rev1Srvs = [$srvs[0], $srvs[1], $srvs[2], $srvs[4], $srvs[5]];
+  $rev1Urls = [$urls[0], $urls[1], $urls[2], $urls[4], $urls[5]];
+  $rev1Sks = [$sk1, $sk2, $sk3, $sk5, $sk6];
+  $rev1Pks = [$pk1, $pk2, $pk3, $pk5, $pk6];
+  $aidA = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x03\x05" . $encSrv($rev1Srvs[0]) . $encSrv($rev1Srvs[1]) . $encSrv($rev1Srvs[2]) . $encSrv($rev1Srvs[3]) . $encSrv($rev1Srvs[4]) . pack("v", 1) . $encSrv($srvs[3]) . hex2bin($cHex) . "\x00" . pack("P", ($now - 60) * 1000) . pack("v", $q), true));
+  $mA1 = ["revision" => 1, "threshold" => 3, "servers" => $rev1Srvs, "successors" => [$srvs[3]], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => []], "migration_chain" => [], "issued_at_ms" => ($now - 60) * 1000, "retain_until_quarter" => $q];
+  $roots = [];
+  foreach ($rev1Urls as $i => $u) {
+    $sl = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . hex2bin($aidA) . str_repeat(chr(0x60 + $i), 32), true);
+    $rt = $mkRoot($aidA, $sl, str_repeat(chr(0x70 + $i), 32), $oSk, $oPk, $hPk($oPk), $cSk);
+    $roots[] = $rt;
+    $tkt = $postTicket($u, $rev1Sks[$i], $rev1Pks[$i], $aidA, $q);
+    $bHex = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidA) . hex2bin($rev1Srvs[$i]["lock_pub"]));
+    [$bc, ] = $req("POST", "$u/sync.php?lock", json_encode(["anchor_id" => $aidA, "bucket" => $bHex, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$rt["hex"]], "manifest" => $mA1, "genesis_ticket" => $tkt, "known_head_receipt" => null]), ["Content-Type: application/json"]);
+    if ($bc !== 200) exit(2);
+  }
+  $rev2Srvs = [$srvs[0], $srvs[1], $srvs[2], $srvs[3], $srvs[4]];
+  $pADig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aidA) . pack("P", 1) . pack("P", 2) . "\x03\x05" . $encSrv($rev2Srvs[0]) . $encSrv($rev2Srvs[1]) . $encSrv($rev2Srvs[2]) . $encSrv($rev2Srvs[3]) . $encSrv($rev2Srvs[4]) . pack("v", 0) . pack("v", $q) . pack("P", $now - 5) . "\x00", true);
+  $propA = ["anchor_id" => $aidA, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 3, "new_servers" => $rev2Srvs, "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $now - 5, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($pADig, $cSk)), "cosigner_cosigs" => []];
+  $snapsA = [];
+  foreach ($rev1Urls as $u) {
+    [$fc, $fv] = $req("POST", "$u/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $propA, "current_manifest" => $mA1]), ["Content-Type: application/json"]);
+    if ($fc !== 200) exit(3);
+    $snapsA[] = $fv["snapshot_export"];
+  }
+  $h1Snaps = [$snapsA[0], $snapsA[1], $snapsA[2]];
+  $acksH1 = []; $h1 = "";
+  foreach ([$urls[0], $urls[1], $urls[2], $urls[3], $urls[4]] as $u) {
+    [$ic, $iv] = $req("POST", "$u/sync.php?lock_import", json_encode(["anchor_id" => $aidA, "active_manifest" => $mA1, "proposal" => $propA, "snapshots" => $h1Snaps, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+    if ($ic !== 200) exit(4);
+    $acksH1[] = $iv["import_ack"]; $h1 = $iv["import_ack"]["imported_state_hash"];
+  }
+  // K4-1: stateless ?lock_import leaves s4 completely untouched (lock_freeze GET returns 404 before Finalize)
+  [$stBefore4, ] = $req("GET", "{$urls[3]}/sync.php?lock_freeze&anchor_id={$aidA}");
+  // K3-1..2 on s1: sign_commit(H1) idempotent retry, conflicting H2 (409 commit_state_hash_conflict), lock_freeze exposes H1
+  [$cSc1, ] = $req("POST", "{$urls[0]}/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidA, "proposal" => $propA, "imported_state_hash" => $h1, "import_acks" => $acksH1]), ["Content-Type: application/json"]);
+  [$cScRetry, $vScRetry] = $req("POST", "{$urls[0]}/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidA, "proposal" => $propA, "imported_state_hash" => $h1, "import_acks" => $acksH1]), ["Content-Type: application/json"]);
+  $acksH2 = []; $h2 = "";
+  foreach ([$urls[0], $urls[1], $urls[2], $urls[3], $urls[4]] as $u) {
+    [, $ivH2] = $req("POST", "$u/sync.php?lock_import", json_encode(["anchor_id" => $aidA, "active_manifest" => $mA1, "proposal" => $propA, "snapshots" => [$snapsA[0], $snapsA[1], $snapsA[3]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+    $acksH2[] = $ivH2["import_ack"];
+    $h2 = $ivH2["import_ack"]["imported_state_hash"];
+  }
+  [$cScConf, $vScConf] = $req("POST", "{$urls[0]}/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidA, "proposal" => $propA, "imported_state_hash" => $h2, "import_acks" => $acksH2]), ["Content-Type: application/json"]);
+  [, $fzSt1] = $req("GET", "{$urls[0]}/sync.php?lock_freeze&anchor_id={$aidA}");
+
+  [, $c2] = $req("POST", "{$urls[1]}/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidA, "proposal" => $propA, "imported_state_hash" => $h1, "import_acks" => $acksH1]), ["Content-Type: application/json"]);
+  [, $c3] = $req("POST", "{$urls[2]}/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidA, "proposal" => $propA, "imported_state_hash" => $h1, "import_acks" => $acksH1]), ["Content-Type: application/json"]);
+  $mA2 = ["revision" => 2, "threshold" => 3, "servers" => $rev2Srvs, "successors" => [], "authority" => $mA1["authority"], "migration_chain" => [["anchor_id" => $aidA, "genesis_manifest" => $mA1, "proposal" => $propA, "imported_state_hash" => $h1, "import_acks" => $acksH1, "commit_sigs" => [$vScRetry["committee_signature"], $c2["committee_signature"], $c3["committee_signature"]]]], "issued_at_ms" => $propA["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  // K4-3: mismatched snapshots rejected 409 without mutating s4
+  [$cFinMismatch, ] = $req("POST", "{$urls[3]}/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidA, "new_manifest" => $mA2, "import_snapshots" => [$snapsA[0], $snapsA[1], $snapsA[3]], "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
+  [$stAfterMismatch4, ] = $req("GET", "{$urls[3]}/sync.php?lock_freeze&anchor_id={$aidA}");
+
+  // T-K4-5: flood target s4 with 6 distinct valid ?lock_import payloads -> Finalize(H1) STILL succeeds
+  $floodSubs = [[0,1,3],[0,1,4],[0,2,3],[0,2,4],[1,2,3],[1,3,4]];
+  $floodHashes = [];
+  foreach ($floodSubs as [$a, $b, $c]) {
+    [$fc, $fv] = $req("POST", "{$urls[3]}/sync.php?lock_import", json_encode(["anchor_id" => $aidA, "active_manifest" => $mA1, "proposal" => $propA, "snapshots" => [$snapsA[$a], $snapsA[$b], $snapsA[$c]], "quorum_certificates" => []]), ["Content-Type: application/json"]);
+    if ($fc !== 200) exit(5);
+    $fh = $fv["import_ack"]["imported_state_hash"];
+    if ($fh === $h1) exit(6);
+    $floodHashes[$fh] = true;
+  }
+  [$cFinFloodOk, $vFinFloodOk] = $req("POST", "{$urls[3]}/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidA, "new_manifest" => $mA2, "import_snapshots" => $h1Snaps, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
+  $s4Bkt = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidA) . hex2bin($srvs[3]["lock_pub"]));
+  $b4Json = json_decode((string)@file_get_contents("$tmpDir/p1_doc4/humoco_sync_data/.locks_meta/buckets/{$s4Bkt}.json"), true) ?? [];
+
+  // Part B: K3-3 veto blocked after SignCommit + T-H4-1 cold-empty migrated cosigner-anchored bucket on s6 ([s1]->[s1,s6])
+  $aidB = bin2hex(hash("sha256", "HUMOCO_ANCHOR_MANIFEST_V1\x00" . pack("P", 1) . "\x01\x01" . $encSrv($srvs[0]) . pack("v", 1) . $encSrv($srvs[5]) . hex2bin($cHex) . "\x01" . hex2bin($gHex) . pack("P", ($now - 60) * 1000) . pack("v", $q), true));
+  $mB1 = ["revision" => 1, "threshold" => 1, "servers" => [$srvs[0]], "successors" => [$srvs[5]], "authority" => ["creator_mig_pub" => $cHex, "cosigner_mig_pubs" => [$gHex]], "migration_chain" => [], "issued_at_ms" => ($now - 60) * 1000, "retain_until_quarter" => $q];
+  $hbDig = hash("sha256", "HUMOCO_CREATOR_HB_V1" . hex2bin($aidB) . pack("P", $now - 20), true);
+  [$cHb, ] = $req("POST", "{$urls[0]}/sync.php?lock_freeze", json_encode(["action" => "heartbeat", "heartbeat" => ["anchor_id" => $aidB, "timestamp_secs" => $now - 20, "sig" => bin2hex(sodium_crypto_sign_detached($hbDig, $cSk))], "current_manifest" => $mB1]), ["Content-Type: application/json"]);
+  if ($cHb !== 200) exit(7);
+  $pBDig = hash("sha256", "HUMOCO_MIGRATION_PROP_V1" . hex2bin($aidB) . pack("P", 1) . pack("P", 2) . "\x02\x02" . $encSrv($srvs[0]) . $encSrv($srvs[5]) . pack("v", 0) . pack("v", $q) . pack("P", $now - 5) . "\x00", true);
+  $propB = ["anchor_id" => $aidB, "from_rev" => 1, "to_rev" => 2, "new_threshold" => 2, "new_servers" => [$srvs[0], $srvs[5]], "new_successors" => [], "retain_until_quarter" => $q, "proposed_at" => $now - 5, "initiator" => ["kind" => "creator"], "proposer_sig" => bin2hex(sodium_crypto_sign_detached($pBDig, $cSk)), "cosigner_cosigs" => [["cosigner_index" => 0, "sig" => bin2hex(sodium_crypto_sign_detached($pBDig, $gSk))]]];
+  [, $fb1] = $req("POST", "{$urls[0]}/sync.php?lock_freeze", json_encode(["action" => "propose", "proposal" => $propB, "current_manifest" => $mB1]), ["Content-Type: application/json"]);
+  $snapsB = [$fb1["snapshot_export"]];
+  $acksB = []; $ishB = "";
+  foreach ([$urls[0], $urls[5]] as $u) {
+    [, $ivB] = $req("POST", "$u/sync.php?lock_import", json_encode(["anchor_id" => $aidB, "active_manifest" => $mB1, "proposal" => $propB, "snapshots" => $snapsB, "quorum_certificates" => []]), ["Content-Type: application/json"]);
+    $acksB[] = $ivB["import_ack"]; $ishB = $ivB["import_ack"]["imported_state_hash"];
+  }
+  [, $cb1] = $req("POST", "{$urls[0]}/sync.php?lock_commit", json_encode(["action" => "sign_commit", "anchor_id" => $aidB, "proposal" => $propB, "imported_state_hash" => $ishB, "import_acks" => $acksB]), ["Content-Type: application/json"]);
+  // K3-3: after SignCommit, cosigner cannot veto (committed_state_hash guard fires before timelock check)
+  $vDig = hash("sha256", "HUMOCO_MIGRATION_VETO_V1" . hex2bin($aidB) . pack("P", 1) . $pBDig . $gPk32 . pack("P", $now), true);
+  [$cVetoBlocked, $vVetoBlocked] = $req("POST", "{$urls[0]}/sync.php?lock_freeze", json_encode(["action" => "veto", "veto" => ["anchor_id" => $aidB, "from_rev" => 1, "proposal_hash" => bin2hex($pBDig), "vetoer_pub" => $gHex, "vetoed_at" => $now, "sig" => bin2hex(sodium_crypto_sign_detached($vDig, $gSk))]]), ["Content-Type: application/json"]);
+  $mB2 = ["revision" => 2, "threshold" => 2, "servers" => [$srvs[0], $srvs[5]], "successors" => [], "authority" => $mB1["authority"], "migration_chain" => [["anchor_id" => $aidB, "genesis_manifest" => $mB1, "proposal" => $propB, "imported_state_hash" => $ishB, "import_acks" => $acksB, "commit_sigs" => [$cb1["committee_signature"]]]], "issued_at_ms" => $propB["proposed_at"] * 1000, "retain_until_quarter" => $q];
+  [$cFinCold, ] = $req("POST", "{$urls[5]}/sync.php?lock_commit", json_encode(["action" => "finalize", "anchor_id" => $aidB, "new_manifest" => $mB2, "import_snapshots" => $snapsB, "import_quorum_certificates" => []]), ["Content-Type: application/json"]);
+  if ($cFinCold !== 200) exit(8);
+  $r0Sl = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . hex2bin($aidB) . str_repeat("\x91", 32), true);
+  $r0 = $mkRoot($aidB, $r0Sl, str_repeat("\x92", 32), $oSk, $oPk, $hPk($rPk), $cSk);
+  $r1Sl = hash("sha256", "HUMOCO_SYNC_SLOT_V1" . hex2bin($aidB) . str_repeat("\x93", 32), true);
+  $r1 = $mkChild($aidB, $r1Sl, $r0Sl, str_repeat("\x94", 32), $rSk, $rPk, $hPk($oPk));
+  $bktCold = hash("sha256", "HUMOCO_SYNC_BUCKET_V1" . hex2bin($aidB) . hex2bin($srvs[5]["lock_pub"]));
+  $tktCold = $postTicket($urls[5], $sk6, $pk6, $aidB, $q, bin2hex($r0Sl));
+  [$cColdAdmit, ] = $req("POST", "{$urls[5]}/sync.php?lock", json_encode(["anchor_id" => $aidB, "bucket" => $bktCold, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$r0["hex"]], "manifest" => $mB2, "genesis_ticket" => $tktCold, "known_head_receipt" => null]), ["Content-Type: application/json"]);
+  [$cColdNext, ] = $req("POST", "{$urls[5]}/sync.php?lock", json_encode(["anchor_id" => $aidB, "bucket" => $bktCold, "recipient_nonce" => bin2hex(random_bytes(32)), "entries" => [$r1["hex"]], "known_head_receipt" => null]), ["Content-Type: application/json"]);
+
+  echo json_encode([
+    "k3" => [$cSc1, $cScRetry, $cScConf, $vScConf["error"] ?? "", ($vScConf["committed_state_hash"] ?? "") === $h1, ($fzSt1["committed_state_hash"] ?? "") === $h1, $cVetoBlocked, str_contains((string)($vVetoBlocked["error"] ?? ""), "commit already signed")],
+    "k4" => [$stBefore4, $cFinMismatch, $stAfterMismatch4, count($floodHashes), $cFinFloodOk, $vFinFloodOk["bucket_freeze_state"] ?? "", count($b4Json["slots"] ?? []), isset($b4Json["slots"][bin2hex($roots[0]["slot"])]), !isset($b4Json["slots"][bin2hex($roots[3]["slot"])])],
+    "h4_1" => [$cColdAdmit, $cColdNext],
+  ]);
+' "$P1_PORT1" "$P1_S1_SK" "$P1_S1_PK" "$P1_PORT2" "$P1_S2_SK" "$P1_S2_PK" "$P1_PORT3" "$P1_S3_SK" "$P1_S3_PK" "$P1_PORT4" "$P1_S4_SK" "$P1_S4_PK" "$P1_PORT5" "$P1_S5_SK" "$P1_S5_PK" "$P1_PORT6" "$P1_S6_SK" "$P1_S6_PK" "$TMP_DIR")"
+for p1_pid in "$P1_PID1" "$P1_PID2" "$P1_PID3" "$P1_PID4" "$P1_PID5" "$P1_PID6"; do
+  if kill -0 "$p1_pid" 2>/dev/null; then
+    kill "$p1_pid"
+  fi
+done
+assert_contains "$P1_OUT" '"k3":[200,200,409,"commit_state_hash_conflict",true,true,409,true]' "K3-1..3 PHP: SignCommit locks H1, conflicts with 409, blocks Veto"
+assert_contains "$P1_OUT" '"k4":[404,409,404,6,200,"active",3,true,true]' "T-K4-1..3 + T-K4-5 PHP: stateless ?lock_import + 6-import flood before Finalize(H1) succeeds"
+assert_contains "$P1_OUT" '"h4_1":[200,200]' "T-H4-1 PHP: cold-empty migrated Rev-2 bucket admits ticket & persists ticket_admitted"
 
 echo ""
 echo "All PHP lock concurrency, rollback, quota & GC tests passed! (${PASS} assertions)"

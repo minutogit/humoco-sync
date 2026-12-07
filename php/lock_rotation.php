@@ -301,6 +301,15 @@ function lock_manifest_latest_creator_activity_secs(array $m): int {
     return $latest;
 }
 
+function lock_provenance_tag(?string $prov, int $errStatus = 400): string {
+    return match ($prov) {
+        'root_conflict' => "\x01",
+        'descendant_quarantine' => "\x02",
+        'dual_qc_locked' => "\x03",
+        default => lock_fail($errStatus, 'Invalid conflict provenance'),
+    };
+}
+
 function lock_freeze_state_hash(string $a32, int $fromRev, array $entries, array $conflicts): string {
     $sItems = [];
     foreach ($entries as $e) $sItems[] = [$e['slot'], $e['entryHash']];
@@ -308,6 +317,7 @@ function lock_freeze_state_hash(string $a32, int $fromRev, array $entries, array
     $cItems = [];
     foreach ($conflicts as $grpObj) {
         $oRev = $grpObj['origin_rev'] ?? 0;
+        $provTag = lock_provenance_tag(is_string($grpObj['provenance'] ?? null) ? $grpObj['provenance'] : null);
         $grp = $grpObj['entries'] ?? [];
         if (!is_int($oRev) || $oRev < 1 || $oRev > $fromRev) lock_fail(400, 'Conflict group origin_rev out of bounds');
         $hs = []; $sl32 = null;
@@ -318,7 +328,7 @@ function lock_freeze_state_hash(string $a32, int $fromRev, array $entries, array
         }
         if ($sl32 === null) lock_fail(400, 'Empty conflict group');
         usort($hs, 'strcmp');
-        $cItems[] = [$sl32, $oRev, array_values(array_unique($hs))];
+        $cItems[] = [$sl32, $oRev, $provTag, array_values(array_unique($hs))];
     }
     usort($cItems, static fn($a, $b) => strcmp($a[0], $b[0]) ?: ($a[1] <=> $b[1]));
     for ($ci = 1; $ci < count($cItems); $ci++) {
@@ -327,8 +337,8 @@ function lock_freeze_state_hash(string $a32, int $fromRev, array $entries, array
     $pre = 'HUMOCO_FREEZE_STATE_V1' . $a32 . pack('P', $fromRev) . pack('P', count($sItems));
     foreach ($sItems as [$s, $eh]) $pre .= $s . $eh;
     $pre .= pack('P', count($cItems));
-    foreach ($cItems as [$s, $oRev, $hs]) {
-        $pre .= $s . pack('P', $oRev) . pack('P', count($hs));
+    foreach ($cItems as [$s, $oRev, $provTag, $hs]) {
+        $pre .= $s . pack('P', $oRev) . $provTag . pack('P', count($hs));
         foreach ($hs as $h) $pre .= $h;
     }
     return hash('sha256', $pre, true);
@@ -348,9 +358,11 @@ function lock_export_snapshot(array $keys, array $p, array $b, string $bucketHex
     $conflicts = [];
     foreach (array_values($b['conflicts'] ?? []) as $cg) {
         $oRev = (int)($cg['origin_rev'] ?? $fromRev);
+        $prov = is_string($cg['provenance'] ?? null) ? $cg['provenance'] : lock_fail(500, 'Missing conflict provenance');
+        lock_provenance_tag($prov, 500);
         $cHexes = $cg['entries'] ?? [];
-        $confExports[] = ['origin_rev' => $oRev, 'entries' => $cHexes];
-        $conflicts[] = ['origin_rev' => $oRev, 'entries' => array_map('lock_parse_entry', $cHexes)];
+        $confExports[] = ['origin_rev' => $oRev, 'provenance' => $prov, 'entries' => $cHexes];
+        $conflicts[] = ['origin_rev' => $oRev, 'provenance' => $prov, 'entries' => array_map('lock_parse_entry', $cHexes)];
     }
     $a32 = hex2bin($b['anchor_id']);
     $stHash = lock_freeze_state_hash($a32, $fromRev, $entries, $conflicts);
@@ -421,7 +433,7 @@ function lock_bootstrap_anchor(array $cfg, array $keys, array $p, string $aHex, 
         lock_fail(410, 'retention_expired');
     }
     if ($r === null) {
-        $r = ['active_manifest' => $m, 'last_creator_activity_secs' => min($now, lock_manifest_latest_creator_activity_secs($m)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'imported_proposal' => null];
+        $r = ['active_manifest' => $m, 'last_creator_activity_secs' => min($now, lock_manifest_latest_creator_activity_secs($m)), 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []];
         if ($writeAnchorMeta) lock_write_json($rFile, $r);
     }
     if ($writeAnchorMeta && !file_exists($p['anchors'] . "/{$aHex}.bin")) lock_write_json($p['anchors'] . "/{$aHex}.bin", $m);
@@ -444,7 +456,8 @@ function lock_freeze_status(array $keys, array $p, string $aHex, int $now): arra
         $pm = $fs['permanent_proposal'];
         $snap = lock_export_snapshot($keys, $p, $b, $bHex, (int)$pm['from_rev'], true, hex2bin($pm['proposal_hash']), (int)$pm['frozen_at'], null);
     }
-    return ['anchor_id' => $aHex, 'bucket' => $bHex, 'active_manifest' => $r['active_manifest'] ?? null, 'last_creator_activity_secs' => $r['last_creator_activity_secs'] ?? null, 'bucket_freeze_state' => $fs, 'voted_proposal' => $r['voted_proposals_by_rev'][(string)$rev]['proposal'] ?? null, 'snapshot_export' => $snap];
+    $vpRec = $r['voted_proposals_by_rev'][(string)$rev] ?? null;
+    return ['anchor_id' => $aHex, 'bucket' => $bHex, 'active_manifest' => $r['active_manifest'] ?? null, 'last_creator_activity_secs' => $r['last_creator_activity_secs'] ?? null, 'bucket_freeze_state' => $fs, 'voted_proposal' => $vpRec['proposal'] ?? null, 'committed_state_hash' => $vpRec['committed_state_hash'] ?? null, 'snapshot_export' => $snap];
 }
 
 function lock_handle_freeze(string $method, array $cfg, array $keys, string $dataDir, int $now): never {
@@ -559,7 +572,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
             if ($prop['initiator']['kind'] === 'cosigner' && $now < ((int)$r['last_creator_activity_secs'] + $cfg['creator_inactivity_secs'])) lock_fail(403, 'Creator 30-day inactivity window has not elapsed yet');
             if ($prop['initiator']['kind'] === 'creator') $r['last_creator_activity_secs'] = max((int)$r['last_creator_activity_secs'], $now);
             $effAt = $now + lock_effective_timelock_secs($cfg, $r['active_manifest'], $prop);
-            $r['voted_proposals_by_rev'][$revKey] = ['proposal' => $prop, 'proposal_hash' => $pHashHex, 'accepted_at' => $now, 'effective_at' => $effAt];
+            $r['voted_proposals_by_rev'][$revKey] = ['proposal' => $prop, 'proposal_hash' => $pHashHex, 'accepted_at' => $now, 'effective_at' => $effAt, 'committed_state_hash' => null, 'committed_at' => null];
             if (is_array($b['freeze_state']) && isset($b['freeze_state']['self_frozen'])) $r['self_frozen_origin'] = $b['freeze_state']['self_frozen'];
             $b['freeze_state'] = ['permanent_proposal' => ['from_rev' => (int)$prop['from_rev'], 'proposal_hash' => $pHashHex, 'frozen_at' => $now, 'effective_at' => $effAt]];
             lock_write_json($p['meta'] . "/buckets/{$bHex}.json", $b);
@@ -586,6 +599,7 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
             $revKey = (string)$v['from_rev']; $vp = $r['voted_proposals_by_rev'][$revKey] ?? null;
             if ($vp === null) lock_fail(404, 'No pending proposal in this revision');
             if ($vp['proposal_hash'] !== $v['proposal_hash']) lock_fail(409, 'Veto proposal_hash mismatch');
+            if (($vp['committed_state_hash'] ?? null) !== null) lock_fail(409, 'Proposal commit already signed; veto window closed');
             if ($now >= (int)$vp['effective_at']) lock_fail(409, 'Proposal 72h timelock already expired; veto window closed');
             $auth = $r['active_manifest']['authority'];
             $isC = ($v['vetoer_pub'] === $auth['creator_mig_pub']); $gIdx = array_search($v['vetoer_pub'], $auth['cosigner_mig_pubs'], true);
@@ -605,26 +619,53 @@ function lock_handle_freeze(string $method, array $cfg, array $keys, string $dat
     lock_fail(400, 'Unknown lock_freeze action');
 }
 
-function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now): never {
-    lock_check_revoked($dataDir);
-    $p = lock_paths($dataDir);
-    $rawBody = lock_read_bounded_body(8388608, 'Lock import payload too large');
-    $req = lock_json_decode_strict($rawBody, $reqOk);
-    if (!$reqOk) lock_fail(400, 'Invalid lock_import JSON');
-    $a32 = is_array($req) ? lock_hex_bytes($req['anchor_id'] ?? null, 32) : null;
-    $m = is_array($req) ? ($req['active_manifest'] ?? null) : null;
-    $prop = is_array($req) ? ($req['proposal'] ?? null) : null;
-    $snaps = is_array($req) ? ($req['snapshots'] ?? null) : null;
-    $qcs = is_array($req) ? ($req['quorum_certificates'] ?? null) : null;
-    if ($a32 === null || !is_array($m) || !is_array($prop) || !is_array($snaps) || !is_array($qcs) || !array_is_list($snaps) || !array_is_list($qcs)) lock_fail(400, 'Invalid lock_import JSON');
-    $histComms = lock_verify_manifest_chain($m, $a32) ?? lock_fail(400, 'Invalid active_manifest chain');
-    if (!lock_verify_proposal($prop, $a32, $m)) lock_fail(400, 'Invalid MigrationProposal');
-    $newC = lock_validate_committee($prop['new_servers'], (int)$prop['new_threshold']);
-    if ($newC === null || !in_array($keys['pkHex'], $newC['members'], true)) lock_fail(400, 'Target server lock_pub is not in proposal.new_servers');
+function lock_previous_manifest(array $nm): ?array {
+    $rev = $nm['revision'] ?? null;
+    $chain = $nm['migration_chain'] ?? null;
+    if (!is_int($rev) || $rev < 2 || !is_array($chain) || count($chain) !== ($rev - 1)) return null;
+    $lastCert = $chain[count($chain) - 1] ?? null;
+    if (!is_array($lastCert)) return null;
+    $prevChain = array_slice($chain, 0, count($chain) - 1);
+    if ($rev === 2) {
+        $gm = $lastCert['genesis_manifest'] ?? null;
+        if (!is_array($gm) || (int)($gm['revision'] ?? 0) !== 1 || !empty($gm['migration_chain'] ?? null)) return null;
+        return $gm;
+    }
+    $prevCert = $prevChain[count($prevChain) - 1] ?? null;
+    $prevProp = is_array($prevCert) ? ($prevCert['proposal'] ?? null) : null;
+    if (!is_array($prevProp)) return null;
+    return [
+        'revision' => $rev - 1,
+        'threshold' => $prevProp['new_threshold'],
+        'servers' => $prevProp['new_servers'],
+        'successors' => $prevProp['new_successors'],
+        'authority' => $nm['authority'],
+        'migration_chain' => $prevChain,
+        'issued_at_ms' => (int)$prevProp['proposed_at'] * 1000,
+        'retain_until_quarter' => $nm['retain_until_quarter'],
+    ];
+}
+
+function lock_resolve_import_union(
+    array $cfg,
+    string $a32,
+    string $aHex,
+    array $m,
+    array $prop,
+    array $snaps,
+    array $qcs,
+    int $now,
+    bool $enforceTimelock,
+    int $errStatus = 400
+): array {
+    $histComms = lock_verify_manifest_chain($m, $a32) ?? lock_fail($errStatus, 'Invalid active_manifest chain');
+    if (!lock_verify_proposal($prop, $a32, $m)) lock_fail($errStatus, 'Invalid MigrationProposal');
     if (lock_is_retention_expired((int)$prop['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
     if ((int)$prop['retain_until_quarter'] > $cfg['max_retention_quarter']) lock_fail(422, 'Proposal retain_until_quarter exceeds server max_retention_quarter');
     $timelockSecs = lock_effective_timelock_secs($cfg, $m, $prop);
-    if ((int)$prop['proposed_at'] > ($now - $timelockSecs)) lock_fail(409, 'Proposal 72h timelock has not elapsed yet');
+    if ($enforceTimelock && (int)$prop['proposed_at'] > ($now - $timelockSecs)) {
+        lock_fail(409, 'Proposal 72h timelock has not elapsed yet');
+    }
 
     foreach ($qcs as $qc) {
         if (!is_array($qc) || lock_hex_bytes($qc['slot'] ?? null, 32) === null || lock_hex_bytes($qc['child_lock'] ?? null, 32) === null
@@ -641,42 +682,42 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     }
 
     $oldC = $histComms[count($histComms) - 1];
-    if (count($snaps) < $oldC['threshold']) lock_fail(400, 'Fewer than Q_old freeze snapshots supplied');
+    if (count($snaps) < $oldC['threshold']) lock_fail($errStatus, 'Fewer than Q_old freeze snapshots supplied');
     $pHash32 = lock_proposal_digest($prop); $pHashHex = bin2hex($pHash32);
-    $seenSrv = []; $matured = 0; $candBySlot = []; $exportOrigins = []; $boundRootHex = null;
+    $seenSrv = []; $matured = 0; $candBySlot = []; $exportOrigins = []; $exportDualQc = []; $boundRootHex = null;
 
     foreach ($snaps as $exp) {
-        if (!is_array($exp)) lock_fail(400, 'Invalid FreezeSnapshot');
+        if (!is_array($exp)) lock_fail($errStatus, 'Invalid FreezeSnapshot');
         $sn = $exp['snapshot'] ?? null;
-        if (!is_array($sn) || ($sn['anchor_id'] ?? '') !== $req['anchor_id'] || ($sn['from_rev'] ?? 0) !== $m['revision']
+        if (!is_array($sn) || ($sn['anchor_id'] ?? '') !== $aHex || ($sn['from_rev'] ?? 0) !== $m['revision']
             || ($sn['retain_until_quarter'] ?? -1) !== $m['retain_until_quarter']
             || ($sn['permanent'] ?? null) !== true || ($sn['expires_at'] ?? null) !== null
             || !is_int($sn['write_seq'] ?? null) || $sn['write_seq'] < 0
             || !is_int($sn['frozen_at'] ?? null) || $sn['frozen_at'] <= 0
-            || ($sn['proposal_hash'] ?? '') !== $pHashHex || !in_array($sn['lock_pub'] ?? '', $oldC['members'], true) || isset($seenSrv[$sn['lock_pub']])) lock_fail(400, 'Invalid or duplicate FreezeSnapshot');
+            || ($sn['proposal_hash'] ?? '') !== $pHashHex || !in_array($sn['lock_pub'] ?? '', $oldC['members'], true) || isset($seenSrv[$sn['lock_pub']])) lock_fail($errStatus, 'Invalid or duplicate FreezeSnapshot');
         $seenSrv[$sn['lock_pub']] = true;
         $slp = hex2bin($sn['lock_pub']); $sbk = lock_hex_bytes($sn['bucket'] ?? null, 32);
         $sbh = lock_hex_bytes($sn['bucket_head'] ?? null, 32); $ssh = lock_hex_bytes($sn['state_hash'] ?? null, 32); $ssig = lock_hex_bytes($sn['sig'] ?? null, 64);
-        if ($sbk === null || $sbk !== hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $slp, true) || $sbh === null || $ssh === null || $ssig === null) lock_fail(400, 'Invalid FreezeSnapshot fields');
+        if ($sbk === null || $sbk !== hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $slp, true) || $sbh === null || $ssh === null || $ssig === null) lock_fail($errStatus, 'Invalid FreezeSnapshot fields');
         $sBrsRaw = $sn['bound_root_slot'] ?? null; $sBrs32 = null; $sBrsHex = null;
         if ($sBrsRaw !== null) {
             $sBrs32 = lock_hex_bytes($sBrsRaw, 32);
-            if ($sBrs32 === null || $sBrs32 === str_repeat("\0", 32)) lock_fail(400, 'Invalid FreezeSnapshot bound_root_slot');
+            if ($sBrs32 === null || $sBrs32 === str_repeat("\0", 32)) lock_fail($errStatus, 'Invalid FreezeSnapshot bound_root_slot');
             $sBrsHex = bin2hex($sBrs32);
         }
         $sBrsBytes = $sBrs32 !== null ? "\x01" . $sBrs32 : "\x00";
         if ($sBrsHex !== null) {
             if ($boundRootHex === null) $boundRootHex = $sBrsHex;
-            elseif ($boundRootHex !== $sBrsHex) lock_fail(400, 'Conflicting bound_root_slot across FreezeSnapshots');
+            elseif ($boundRootHex !== $sBrsHex) lock_fail($errStatus, 'Conflicting bound_root_slot across FreezeSnapshots');
         }
         $sPre = 'HUMOCO_FREEZE_SNAP_V1' . $a32 . $sbk . pack('P', $sn['from_rev']) . pack('v', $sn['retain_until_quarter']) . pack('P', $sn['write_seq']) . $sbh . $ssh . $sBrsBytes . "\x01\x01" . $pHash32 . pack('P', $sn['frozen_at']) . pack('P', 0) . $slp;
-        if (!lock_verify_sig($slp, $ssig, hash('sha256', $sPre, true))) lock_fail(400, 'Invalid FreezeSnapshot signature');
+        if (!lock_verify_sig($slp, $ssig, hash('sha256', $sPre, true))) lock_fail($errStatus, 'Invalid FreezeSnapshot signature');
         if ((int)$sn['frozen_at'] <= ($now - $timelockSecs)) $matured++;
 
         if (!array_key_exists('entries', $exp) || !array_key_exists('conflicts', $exp)) lock_fail(400, 'Invalid FreezeSnapshot entry lists');
         $expEntries = $exp['entries']; $expConflicts = $exp['conflicts'];
         if (!is_array($expEntries) || !is_array($expConflicts) || !array_is_list($expEntries) || !array_is_list($expConflicts)) lock_fail(400, 'Invalid FreezeSnapshot entry lists');
-        $parsedE = []; $parsedC = []; $slotOrigins = [];
+        $parsedE = []; $parsedC = []; $slotOrigins = []; $slotDualQc = [];
         $addCand = static function (array $e) use (&$candBySlot, $cfg): void {
             $eh = $e['entryHash'];
             if (!isset($candBySlot[$eh])) {
@@ -689,16 +730,21 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         };
         foreach ($expEntries as $h) { $e = is_string($h) ? lock_parse_entry($h) : null; if ($e === null) lock_fail(400, 'Corrupted snapshot entry'); $parsedE[] = $e; $addCand($e); }
         foreach ($expConflicts as $grp) {
-            if (!is_array($grp) || !isset($grp['origin_rev'], $grp['entries']) || !is_int($grp['origin_rev']) || !is_array($grp['entries']) || !array_is_list($grp['entries'])) lock_fail(400, 'Corrupted snapshot conflict group');
+            if (!is_array($grp) || !isset($grp['origin_rev'], $grp['provenance'], $grp['entries']) || !is_int($grp['origin_rev']) || !is_string($grp['provenance']) || !is_array($grp['entries']) || !array_is_list($grp['entries'])) lock_fail(400, 'Corrupted snapshot conflict group');
+            lock_provenance_tag($grp['provenance'], 400);
             $pg = [];
             foreach ($grp['entries'] as $h) { $e = is_string($h) ? lock_parse_entry($h) : null; if ($e === null) lock_fail(400, 'Corrupted conflict entry'); $pg[] = $e; $addCand($e); }
-            if (isset($pg[0])) $slotOrigins[$pg[0]['slot']] = $grp['origin_rev'];
-            $parsedC[] = ['origin_rev' => $grp['origin_rev'], 'entries' => $pg];
+            if (isset($pg[0])) {
+                $slotOrigins[$pg[0]['slot']] = $grp['origin_rev'];
+                if ($grp['provenance'] === 'dual_qc_locked') $slotDualQc[$pg[0]['slot']] = true;
+            }
+            $parsedC[] = ['origin_rev' => $grp['origin_rev'], 'provenance' => $grp['provenance'], 'entries' => $pg];
         }
-        if (lock_freeze_state_hash($a32, (int)$sn['from_rev'], $parsedE, $parsedC) !== $ssh) lock_fail(400, 'FreezeSnapshot state_hash mismatch');
+        if (lock_freeze_state_hash($a32, (int)$sn['from_rev'], $parsedE, $parsedC) !== $ssh) lock_fail($errStatus, 'FreezeSnapshot state_hash mismatch');
         $exportOrigins[] = $slotOrigins;
+        $exportDualQc[] = $slotDualQc;
     }
-    if ($matured < $oldC['threshold']) lock_fail(409, 'Proposal 72h timelock has not elapsed across Q_old freeze snapshots');
+    if ($enforceTimelock && $matured < $oldC['threshold']) lock_fail(409, 'Proposal 72h timelock has not elapsed across Q_old freeze snapshots');
 
     $candList = array_values($candBySlot);
     usort($candList, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
@@ -707,29 +753,33 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         $slot32 = $e['slot']; $eh = $e['entryHash'];
         if ($e['depth'] === 0) {
             $hasRootEntry = true;
-            if ($boundRootHex !== null && bin2hex($slot32) !== $boundRootHex) lock_fail(400, 'Imported root entry violates bound_root_slot');
-            if (lock_verify_entry($e, $a32, $cMig32, $cfg['pow_base_bits'], null) !== null) lock_fail(400, 'Imported root entry fails verification');
+            if ($boundRootHex !== null && bin2hex($slot32) !== $boundRootHex) lock_fail($errStatus, 'Imported root entry violates bound_root_slot');
+            if (lock_verify_entry($e, $a32, $cMig32, $cfg['pow_base_bits'], null) !== null) lock_fail($errStatus, 'Imported root entry fails verification');
         } else {
             $pHashes = [];
             foreach ($verified[$e['parentSlot']] ?? [] as $par) {
                 if (lock_verify_entry($e, $a32, $cMig32, $cfg['pow_base_bits'], $par) === null) $pHashes[] = $par['entryHash'];
             }
-            if (empty($pHashes)) lock_fail(400, 'Imported entry fails causal verification');
+            if (empty($pHashes)) lock_fail($errStatus, 'Imported entry fails causal verification');
             $matchedParents[$eh] = $pHashes;
         }
         $verified[$slot32][] = $e;
     }
-    if ($hasRootEntry && $boundRootHex === null && !empty($m['authority']['cosigner_mig_pubs'])) lock_fail(400, 'Cosigner import with root entries requires bound_root_slot');
+    if ($hasRootEntry && $boundRootHex === null && !empty($m['authority']['cosigner_mig_pubs'])) lock_fail($errStatus, 'Cosigner import with root entries requires bound_root_slot');
 
-    $qcs = $req['quorum_certificates']; $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision'];
+    $q = (int)$prop['retain_until_quarter']; $activeRev = (int)$m['revision'];
     $oldN = count($oldC['members']); $oldQ = (int)$oldC['threshold'];
     $fBoth = min(max(0, 2 * $oldQ - $oldN - 1), max(0, $oldN - $oldQ));
-    $slotOriginRevs = [];
+    $slotOriginRevs = []; $inheritedDualQcSlots = [];
     foreach (array_keys($verified) as $slot32) {
-        $votes = [];
-        foreach ($exportOrigins as $so) { $votes[] = $so[$slot32] ?? $activeRev; }
+        $votes = []; $dualVotes = 0;
+        foreach ($exportOrigins as $idx => $so) {
+            $votes[] = $so[$slot32] ?? $activeRev;
+            if (!empty($exportDualQc[$idx][$slot32])) $dualVotes++;
+        }
         sort($votes, SORT_NUMERIC);
         $slotOriginRevs[$slot32] = $votes[max(0, count($votes) - 1 - $fBoth)];
+        if ($dualVotes > $fBoth) $inheritedDualQcSlots[$slot32] = true;
     }
     $entryHasQcAtRev = static function (array $e, int $rev) use ($histComms, $qcs, $a32, $q, $activeRev): bool {
         $commR = $histComms[$rev - 1] ?? null;
@@ -741,10 +791,14 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         }
         return false;
     };
-    $postQc = [];
+    $postQc = []; $dualQcSlots = [];
     foreach ($verified as $slot32 => $list) {
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
         if (count($list) === 1) { $postQc[] = $list[0]; continue; }
+        if (!empty($inheritedDualQcSlots[$slot32])) {
+            foreach ($list as $e) $postQc[] = $e;
+            continue;
+        }
         $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
         $winner = null; $ambig = false;
         for ($r = $activeRev; $r >= $oRev; $r--) {
@@ -753,7 +807,7 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
                 if ($entryHasQcAtRev($e, $r)) $matches[] = $e;
             }
             if (count($matches) === 1) { $winner = $matches[0]; break; }
-            if (count($matches) >= 2) { $ambig = true; break; }
+            if (count($matches) >= 2) { $ambig = true; $dualQcSlots[$slot32] = true; break; }
         }
         if ($winner !== null && !$ambig) $postQc[] = $winner;
         else foreach ($list as $e) $postQc[] = $e;
@@ -761,8 +815,6 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
 
     usort($postQc, static fn($a, $b) => ($a['depth'] <=> $b['depth']) ?: strcmp($a['slot'], $b['slot']) ?: strcmp($a['entryHash'], $b['entryHash']));
 
-    // Stage 2b (#7a/#7c/R1-F3): collect highest-rev valid QC per (parent_eh, output_branch).
-    // Only an unambiguous single slot at that highest QC revision wins and prunes rivals.
     $qcBranchCandidates = [];
     foreach ($postQc as $e) {
         if ($e['depth'] === 0) continue;
@@ -782,10 +834,12 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             }
         }
     }
-    $qcBranchSlot = [];
+    $qcBranchSlot = []; $dualQcBranches = [];
     foreach ($qcBranchCandidates as $qcK => [$bestRev, $slotSet]) {
         if (count($slotSet) === 1) {
             $qcBranchSlot[$qcK] = (string)array_key_first($slotSet);
+        } elseif (count($slotSet) >= 2) {
+            $dualQcBranches[$qcK] = true;
         }
     }
 
@@ -808,12 +862,11 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
         $survivingInTopoOrder[] = [$e['depth'], $e['slot'], $eh];
     }
 
-    // Seed unresolved-conflict quarantine on slots with >=2 competing entries AND distinct
-    // competing child slots sharing (parent_eh, output_branch), then propagate causally.
-    $quarantinedEntryHashes = [];
+    $quarantinedEntryHashes = []; $rootConflictSlots = []; $dualQcEntryHashes = [];
     foreach ($liveBySlot as $slot32 => $list) {
-        if (count($list) >= 2) {
+        if (count($list) >= 2 || !empty($inheritedDualQcSlots[$slot32]) || !empty($dualQcSlots[$slot32])) {
             $oRev = $slotOriginRevs[$slot32] ?? $activeRev;
+            $rootConflictSlots[$slot32] = true;
             foreach ($list as $e) {
                 $quarantinedEntryHashes[$e['entryHash']] = $oRev;
             }
@@ -828,16 +881,20 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
             $byOutputBranch[$pEh . ':' . $e['ob']][$slot32][] = $e['entryHash'];
         }
     }
-    foreach ($byOutputBranch as $slotMap) {
+    foreach ($byOutputBranch as $branchKey => $slotMap) {
         if (count($slotMap) >= 2) {
             $groupOrigin = $activeRev;
             foreach (array_keys($slotMap) as $compSlot) {
                 $groupOrigin = min($groupOrigin, $slotOriginRevs[$compSlot] ?? $activeRev);
+                $rootConflictSlots[$compSlot] = true;
             }
             foreach ($slotMap as $ehList) {
                 foreach ($ehList as $eh) {
                     if (!isset($quarantinedEntryHashes[$eh]) || $groupOrigin < $quarantinedEntryHashes[$eh]) {
                         $quarantinedEntryHashes[$eh] = $groupOrigin;
+                    }
+                    if (!empty($dualQcBranches[$branchKey])) {
+                        $dualQcEntryHashes[$eh] = true;
                     }
                 }
             }
@@ -864,24 +921,25 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     foreach ($liveBySlot as $slot32 => $list) {
         usort($list, static fn($a, $b) => strcmp($a['entryHash'], $b['entryHash']));
         $slotQuarantineRev = null;
+        $hasDualEntry = !empty($inheritedDualQcSlots[$slot32]) || !empty($dualQcSlots[$slot32]);
         foreach ($list as $e) {
+            if (!empty($dualQcEntryHashes[$e['entryHash']])) $hasDualEntry = true;
             $qRev = $quarantinedEntryHashes[$e['entryHash']] ?? null;
             if ($qRev !== null && ($slotQuarantineRev === null || $qRev < $slotQuarantineRev)) {
                 $slotQuarantineRev = $qRev;
             }
             if ($e['depth'] === 0) continue;
             $pEh = $liveParents[$e['entryHash']] ?? null;
-            if ($pEh === null) lock_fail(400, 'Imported entry parent mismatch');
+            if ($pEh === null) lock_fail($errStatus, 'Imported entry parent mismatch');
             $k = bin2hex($pEh) . ':' . $e['ob']; $sH = bin2hex($e['slot']);
-            // Lossless union (#7a): without QC neither slot was settled; track min(slot) canonically
-            // while keeping all surviving non-QC slots in $slotsResolved.
             if (!isset($outClaims[$k])) $outClaims[$k] = $sH;
         }
-        if (count($list) === 1 && $slotQuarantineRev === null) {
+        if (count($list) === 1 && $slotQuarantineRev === null && !$hasDualEntry) {
             $slotsResolved[$slot32] = ['single', $list[0]];
         } else {
             $oRev = $slotQuarantineRev ?? ($slotOriginRevs[$slot32] ?? $activeRev);
-            $slotsResolved[$slot32] = ['conflict', $oRev, $list];
+            $prov = $hasDualEntry ? 'dual_qc_locked' : (!empty($rootConflictSlots[$slot32]) ? 'root_conflict' : 'descendant_quarantine');
+            $slotsResolved[$slot32] = ['conflict', $oRev, $prov, $list];
         }
     }
 
@@ -890,99 +948,152 @@ function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now):
     foreach ($slotsResolved as $s32 => $item) {
         $impPre .= $s32;
         if ($item[0] === 'single') $impPre .= "\x01" . $item[1]['entryHash'];
-        else { $impPre .= "\x02" . pack('P', $item[1]) . pack('P', count($item[2])); foreach ($item[2] as $e) $impPre .= $e['entryHash']; }
+        else {
+            $impPre .= "\x02" . pack('P', $item[1]) . lock_provenance_tag($item[2]) . pack('P', count($item[3]));
+            foreach ($item[3] as $e) $impPre .= $e['entryHash'];
+        }
     }
-    $impHash32 = hash('sha256', $impPre, true); $impHashHex = bin2hex($impHash32); $aHex = $req['anchor_id'];
-    $b32 = hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $keys['pk32'], true); $bHex = bin2hex($b32); $qStr = lock_format_quarter($q);
+    $impHash32 = hash('sha256', $impPre, true);
+    return [
+        'slotsResolved' => $slotsResolved,
+        'outClaims' => $outClaims,
+        'boundRootHex' => $boundRootHex,
+        'impHash32' => $impHash32,
+        'impHashHex' => bin2hex($impHash32),
+        'q' => $q,
+        'pHash32' => $pHash32,
+        'pHashHex' => $pHashHex,
+    ];
+}
 
-    $ackedAt = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $p, $m, $prop, $a32, $b32, $aHex, $bHex, $pHashHex, $impHashHex, $q, $qStr, $slotsResolved, $outClaims, $boundRootHex, $now): int {
-        $bFile = $p['meta'] . "/buckets/{$bHex}.json"; $rFile = $p['meta'] . "/rotations/{$aHex}.json";
-        $existingR = lock_read_json($rFile);
-        $incomingAct = min($now, lock_manifest_latest_creator_activity_secs($m));
-        if ($existingR !== null) {
-            if ((int)$prop['to_rev'] <= (int)$existingR['active_manifest']['revision']) lock_fail(409, 'Target revision has already been finalized');
-            if (!lock_manifests_share_chain_prefix($existingR['active_manifest'], $m)) lock_fail(409, 'Active manifest conflicts with finalized history on this server');
-            $existingR['last_creator_activity_secs'] = max((int)($existingR['last_creator_activity_secs'] ?? 0), $incomingAct);
-        }
-        $r = $existingR ?? ['active_manifest' => $m, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'imported_proposal' => null];
-        if (in_array($pHashHex, $r['vetoed_proposal_hashes'] ?? [], true)) lock_fail(409, 'Proposal was vetoed on this server');
-        $ei = $r['imported_proposal'] ?? null;
-        if (is_array($ei) && $ei['proposal_hash'] === $pHashHex && (int)$ei['to_rev'] === (int)$prop['to_rev'] && $ei['imported_state_hash'] === $impHashHex) return (int)$ei['acked_at'];
-        $oldB = lock_read_json($bFile);
-        if ($oldB !== null && lock_is_retention_expired((int)$oldB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
-        $oldBrs = $oldB['bound_root_slot'] ?? null;
-        if ($oldBrs !== null && $boundRootHex !== null && $oldBrs !== $boundRootHex) lock_fail(409, 'Imported bound_root_slot conflicts with existing bucket bound_root_slot');
-        $resolvedBoundRoot = $boundRootHex ?? $oldBrs;
-        $ticketAdmitted = ($oldB !== null && !empty($oldB['ticket_admitted'])) || $resolvedBoundRoot !== null || empty($m['authority']['cosigner_mig_pubs']);
-        if ($oldB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
-        $oldInodes = $oldB ? (count($oldB['slots'] ?? []) + count($oldB['conflicts'] ?? [])) : 0; $newInodes = count($slotsResolved);
-        $used = max(0, lock_used_inodes_get($p) - $oldInodes);
-        if ($newInodes > 0 && ($used + $newInodes) > $cfg['max_inodes'] && $oldB === null && $used >= $cfg['max_inodes']) lock_fail(507, 'Lock inode budget exhausted');
-        $slotDir = $p['locks'] . "/{$qStr}/{$bHex}";
-        if (!is_dir($slotDir) && !mkdir($slotDir, 0755, true) && !is_dir($slotDir)) lock_fail(500, 'Failed to create target slot dir');
-        $prevSingleHashes = [];
-        if ($oldB !== null) {
-            foreach (($oldB['slots'] ?? []) as $prevFHex) {
-                $prevWire = @file_get_contents("{$slotDir}/{$prevFHex}.lock");
-                if ($prevWire !== false && strlen($prevWire) === LOCK_ENTRY_WIRE_LEN) {
-                    $prevSingleHashes[substr($prevWire, 5, 32)] = hash('sha256', 'HUMOCO_LOCK_ENTRY_V1' . substr($prevWire, 0, LOCK_ENTRY_ID_LEN), true);
-                }
+function lock_apply_import_union_to_bucket(
+    array $cfg,
+    array $keys,
+    array $p,
+    array $nm,
+    array $r,
+    array $union,
+    string $aHex,
+    string $b32,
+    string $bHex,
+    int $now
+): string|array {
+    $q = (int)$nm['retain_until_quarter']; $qStr = lock_format_quarter($q);
+    $bFile = $p['meta'] . "/buckets/{$bHex}.json";
+    $oldB = lock_read_json($bFile);
+    if ($oldB !== null && lock_is_retention_expired((int)$oldB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
+    $oldBrs = $oldB['bound_root_slot'] ?? null; $boundRootHex = $union['boundRootHex'];
+    if ($oldBrs !== null && $boundRootHex !== null && $oldBrs !== $boundRootHex) lock_fail(409, 'Imported bound_root_slot conflicts with existing bucket bound_root_slot');
+    $resolvedBoundRoot = $boundRootHex ?? $oldBrs;
+    $ticketAdmitted = ($oldB !== null && !empty($oldB['ticket_admitted'])) || $resolvedBoundRoot !== null || empty($nm['authority']['cosigner_mig_pubs']);
+    if ($oldB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
+    $slotsResolved = $union['slotsResolved'];
+    $oldInodes = $oldB ? (count($oldB['slots'] ?? []) + count($oldB['conflicts'] ?? [])) : 0; $newInodes = count($slotsResolved);
+    $used = max(0, lock_used_inodes_get($p) - $oldInodes);
+    if ($newInodes > 0 && ($used + $newInodes) > $cfg['max_inodes'] && $oldB === null && $used >= $cfg['max_inodes']) lock_fail(507, 'Lock inode budget exhausted');
+    $slotDir = $p['locks'] . "/{$qStr}/{$bHex}";
+    if (!is_dir($slotDir) && !mkdir($slotDir, 0755, true) && !is_dir($slotDir)) lock_fail(500, 'Failed to create target slot dir');
+    $prevSingleHashes = [];
+    if ($oldB !== null) {
+        foreach (($oldB['slots'] ?? []) as $prevFHex) {
+            $prevWire = @file_get_contents("{$slotDir}/{$prevFHex}.lock");
+            if ($prevWire !== false && strlen($prevWire) === LOCK_ENTRY_WIRE_LEN) {
+                $prevSingleHashes[substr($prevWire, 5, 32)] = hash('sha256', 'HUMOCO_LOCK_ENTRY_V1' . substr($prevWire, 0, LOCK_ENTRY_ID_LEN), true);
             }
-            $ws = $oldB['write_seq'] ?? null;
-            $bh = lock_hex_bytes($oldB['bucket_head'] ?? null, 32);
-            if (!is_int($ws) || $ws < 0 || $bh === null) lock_fail(500, 'Corrupted stored bucket head state');
+        }
+        $ws = $oldB['write_seq'] ?? null;
+        $bh = lock_hex_bytes($oldB['bucket_head'] ?? null, 32);
+        if (!is_int($ws) || $ws < 0 || $bh === null) lock_fail(500, 'Corrupted stored bucket head state');
+    } else {
+        $ws = 0;
+        $bh = hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q), true);
+    }
+    $newSlots = []; $newConflicts = []; $keptFiles = [];
+    foreach ($slotsResolved as $s32 => $item) {
+        $sHex = bin2hex($s32);
+        if ($item[0] === 'single') {
+            $e = $item[1]; $fHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $s32 . $keys['pk32']);
+            if (!lock_atomic_write("{$slotDir}/{$fHex}.lock", $e['wire'])) lock_fail(500, 'Failed to persist imported slot');
+            $keptFiles["{$fHex}.lock"] = true;
+            $newSlots[$sHex] = $fHex;
+            if (!isset($prevSingleHashes[$s32]) || $prevSingleHashes[$s32] !== $e['entryHash']) {
+                $ws++;
+                $bh = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . $bh . pack('P', $ws) . $s32 . $e['entryHash'], true);
+            }
         } else {
-            $ws = 0;
-            $bh = hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q), true);
+            $e0 = $item[3][0]; $fHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $s32 . $keys['pk32']);
+            if (!lock_atomic_write("{$slotDir}/{$fHex}.lock", $e0['wire'])) lock_fail(500, 'Failed to persist conflict slot');
+            $keptFiles["{$fHex}.lock"] = true;
+            $newConflicts[$sHex] = [
+                'origin_rev' => $item[1],
+                'provenance' => $item[2],
+                'resolved_winner' => null,
+                'entries' => array_map(static fn($e) => $e['hex'], $item[3]),
+            ];
         }
-        $newSlots = []; $newConflicts = []; $keptFiles = [];
-        foreach ($slotsResolved as $s32 => $item) {
-            $sHex = bin2hex($s32);
-            if ($item[0] === 'single') {
-                $e = $item[1]; $fHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $s32 . $keys['pk32']);
-                if (!lock_atomic_write("{$slotDir}/{$fHex}.lock", $e['wire'])) lock_fail(500, 'Failed to persist imported slot');
-                $keptFiles["{$fHex}.lock"] = true;
-                $newSlots[$sHex] = $fHex;
-                if (!isset($prevSingleHashes[$s32]) || $prevSingleHashes[$s32] !== $e['entryHash']) {
-                    $ws++;
-                    $bh = hash('sha256', 'HUMOCO_BUCKET_STEP_V1' . $bh . pack('P', $ws) . $s32 . $e['entryHash'], true);
-                }
-            } else {
-                $e0 = $item[2][0]; $fHex = hash('sha256', 'HUMOCO_SYNC_FILE_V1' . $s32 . $keys['pk32']);
-                if (!lock_atomic_write("{$slotDir}/{$fHex}.lock", $e0['wire'])) lock_fail(500, 'Failed to persist conflict slot');
-                $keptFiles["{$fHex}.lock"] = true;
-                $newConflicts[$sHex] = [
-                    'origin_rev' => $item[1],
-                    'resolved_winner' => null,
-                    'entries' => array_map(static fn($e) => $e['hex'], $item[2]),
-                ];
-            }
-        }
-        $fState = 'active';
-        if ($oldB !== null && is_array($oldB['freeze_state'])) {
-            $ofs = $oldB['freeze_state'];
-            if (isset($ofs['self_frozen']) || isset($ofs['permanent_proposal']) || isset($ofs['epoch_frozen'])) $fState = $ofs;
-            elseif (isset($ofs['pre_proposal']) && $now < (int)$ofs['pre_proposal']['expires_at']) $fState = $ofs;
-        }
-        lock_write_json($bFile, ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $m['authority']['creator_mig_pub'], 'write_seq' => $ws, 'bucket_head' => bin2hex($bh), 'bound_root_slot' => $resolvedBoundRoot, 'ticket_admitted' => $ticketAdmitted, 'freeze_state' => $fState, 'slots' => $newSlots, 'conflicts' => $newConflicts, 'output_claims' => $outClaims]);
-        lock_used_inodes_add($p, $newInodes - $oldInodes);
-        $r['imported_proposal'] = ['proposal_hash' => $pHashHex, 'to_rev' => (int)$prop['to_rev'], 'imported_state_hash' => $impHashHex, 'acked_at' => $now];
-        lock_write_json($rFile, $r);
-        if (!file_exists($p['anchors'] . "/{$aHex}.bin")) lock_write_json($p['anchors'] . "/{$aHex}.bin", $m);
-        foreach (glob("{$slotDir}/*.lock") ?: [] as $oldF) {
-            if (!isset($keptFiles[basename($oldF)])) @unlink($oldF);
-        }
-        return $now;
-    });
+    }
+    foreach (glob("{$slotDir}/*.lock") ?: [] as $oldF) {
+        if (!isset($keptFiles[basename($oldF)])) @unlink($oldF);
+    }
+    $fState = 'active';
+    if ($oldB !== null && is_array($oldB['freeze_state']) && isset($oldB['freeze_state']['self_frozen'])) {
+        $fState = $oldB['freeze_state'];
+    } elseif ($oldB !== null) {
+        $fState = lock_restore_non_proposal_freeze_state($r);
+    }
+    $newBucket = ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $nm['authority']['creator_mig_pub'], 'write_seq' => $ws, 'bucket_head' => bin2hex($bh), 'bound_root_slot' => $resolvedBoundRoot, 'ticket_admitted' => $ticketAdmitted, 'freeze_state' => $fState, 'slots' => $newSlots, 'conflicts' => $newConflicts, 'output_claims' => $union['outClaims']];
+    lock_write_json($bFile, $newBucket);
+    lock_used_inodes_add($p, $newInodes - $oldInodes);
+    return $fState;
+}
 
-    $ackDig = hash('sha256', 'HUMOCO_IMPORT_ACK_V1' . $a32 . $pHash32 . pack('P', (int)$prop['to_rev']) . $impHash32 . pack('v', $q) . $keys['pk32'] . pack('P', $ackedAt), true);
-    lock_ok(200, ['status' => 'imported', 'imported_slots' => count($slotsResolved), 'import_ack' => ['anchor_id' => $aHex, 'proposal_hash' => $pHashHex, 'to_rev' => (int)$prop['to_rev'], 'imported_state_hash' => $impHashHex, 'retain_until_quarter' => $q, 'lock_pub' => $keys['pkHex'], 'acked_at' => $ackedAt, 'sig' => bin2hex(lock_sign($keys['sk64'], $ackDig))]]);
+function lock_handle_import(array $cfg, array $keys, string $dataDir, int $now): never {
+    lock_check_revoked($dataDir);
+    $p = lock_paths($dataDir);
+    $rawBody = lock_read_bounded_body(8388608, 'Lock import payload too large');
+    $req = lock_json_decode_strict($rawBody, $reqOk);
+    if (!$reqOk) lock_fail(400, 'Invalid lock_import JSON');
+    $a32 = is_array($req) ? lock_hex_bytes($req['anchor_id'] ?? null, 32) : null;
+    $m = is_array($req) ? ($req['active_manifest'] ?? null) : null;
+    $prop = is_array($req) ? ($req['proposal'] ?? null) : null;
+    $snaps = is_array($req) ? ($req['snapshots'] ?? null) : null;
+    $qcs = is_array($req) ? ($req['quorum_certificates'] ?? null) : null;
+    if ($a32 === null || !is_array($m) || !is_array($prop) || !is_array($snaps) || !is_array($qcs) || !array_is_list($snaps) || !array_is_list($qcs)) lock_fail(400, 'Invalid lock_import JSON');
+    lock_verify_manifest_chain($m, $a32) ?? lock_fail(400, 'Invalid active_manifest chain');
+    if (!lock_verify_proposal($prop, $a32, $m)) lock_fail(400, 'Invalid MigrationProposal');
+    $newC = lock_validate_committee($prop['new_servers'], (int)$prop['new_threshold']);
+    if ($newC === null || !in_array($keys['pkHex'], $newC['members'], true)) lock_fail(400, 'Target server lock_pub is not in proposal.new_servers');
+
+    $aHex = $req['anchor_id'];
+    $union = lock_resolve_import_union($cfg, $a32, $aHex, $m, $prop, $snaps, $qcs, $now, true, 400);
+    $b32 = hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $keys['pk32'], true); $bHex = bin2hex($b32);
+    $pHashHex = $union['pHashHex']; $pHash32 = $union['pHash32']; $impHash32 = $union['impHash32']; $impHashHex = $union['impHashHex']; $q = $union['q'];
+    $slotsResolved = $union['slotsResolved']; $boundRootHex = $union['boundRootHex'];
+
+    // Stateless read-only validation: ?lock_import performs ZERO disk writes.
+    $existingR = lock_read_json($p['meta'] . "/rotations/{$aHex}.json");
+    if ($existingR !== null) {
+        if ((int)$prop['to_rev'] <= (int)$existingR['active_manifest']['revision']) lock_fail(409, 'Target revision has already been finalized');
+        if (!lock_manifests_share_chain_prefix($existingR['active_manifest'], $m)) lock_fail(409, 'Active manifest conflicts with finalized history on this server');
+        if (in_array($pHashHex, $existingR['vetoed_proposal_hashes'] ?? [], true)) lock_fail(409, 'Proposal was vetoed on this server');
+    }
+    $oldB = lock_read_json($p['meta'] . "/buckets/{$bHex}.json");
+    if ($oldB !== null && lock_is_retention_expired((int)$oldB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
+    $oldBrs = $oldB['bound_root_slot'] ?? null;
+    if ($oldBrs !== null && $boundRootHex !== null && $oldBrs !== $boundRootHex) lock_fail(409, 'Imported bound_root_slot conflicts with existing bucket bound_root_slot');
+    if ($oldB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
+    $oldInodes = $oldB ? (count($oldB['slots'] ?? []) + count($oldB['conflicts'] ?? [])) : 0; $newInodes = count($slotsResolved);
+    $used = max(0, lock_used_inodes_get($p) - $oldInodes);
+    if ($newInodes > 0 && ($used + $newInodes) > $cfg['max_inodes'] && $oldB === null && $used >= $cfg['max_inodes']) lock_fail(507, 'Lock inode budget exhausted');
+
+    $ackDig = hash('sha256', 'HUMOCO_IMPORT_ACK_V1' . $a32 . $pHash32 . pack('P', (int)$prop['to_rev']) . $impHash32 . pack('v', $q) . $keys['pk32'] . pack('P', $now), true);
+    lock_ok(200, ['status' => 'imported', 'imported_slots' => count($slotsResolved), 'import_ack' => ['anchor_id' => $aHex, 'proposal_hash' => $pHashHex, 'to_rev' => (int)$prop['to_rev'], 'imported_state_hash' => $impHashHex, 'retain_until_quarter' => $q, 'lock_pub' => $keys['pkHex'], 'acked_at' => $now, 'sig' => bin2hex(lock_sign($keys['sk64'], $ackDig))]]);
 }
 
 function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now): never {
     lock_check_revoked($dataDir);
     $p = lock_paths($dataDir);
-    $rawBody = lock_read_bounded_body(2097152, 'Lock commit payload too large');
+    $rawBody = lock_read_bounded_body(8388608, 'Lock commit payload too large');
     $req = lock_json_decode_strict($rawBody, $reqOk);
     if (!$reqOk || !is_array($req)) lock_fail(400, 'Invalid lock_commit JSON');
     $act = $req['action'] ?? null;
@@ -998,24 +1109,47 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
         $pHash32 = lock_proposal_digest($prop);
         if ($pHash32 === null || lock_decode_quarter((int)$prop['retain_until_quarter']) === null) lock_fail(400, 'Invalid MigrationProposal');
         if (lock_is_retention_expired((int)$prop['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
-        $pHashHex = bin2hex($pHash32);
-        $r = lock_read_json($p['meta'] . "/rotations/{$aHex}.json") ?? lock_fail(404, 'Anchor rotation record not found');
-        $am = $r['active_manifest'];
-        if ((int)$am['revision'] !== (int)$prop['from_rev']) lock_fail(409, 'Manifest revision mismatch');
-        $oldC = lock_validate_committee($am['servers'], (int)$am['threshold']);
-        if (!in_array($keys['pkHex'], $oldC['members'], true)) lock_fail(400, 'Server is not in previous committee');
-        $vp = $r['voted_proposals_by_rev'][(string)$prop['from_rev']] ?? null;
-        if ($vp === null || $vp['proposal_hash'] !== $pHashHex) lock_fail(409, 'Proposal does not match voted_proposal[rev]');
-        $timelockSecs = lock_effective_timelock_secs($cfg, $am, $vp['proposal']);
-        if ($timelockSecs > 0 && $now < (int)$vp['effective_at']) lock_fail(409, 'Proposal 72h timelock has not elapsed yet');
-        $newC = lock_validate_committee($prop['new_servers'], (int)$prop['new_threshold']);
-        if ($newC === null || !lock_verify_import_acks($acks, $newC, $a32, $pHash32, (int)$prop['to_rev'], $ish32, (int)$prop['retain_until_quarter'])) lock_fail(401, 'Invalid ImportAck');
-        $cDig = hash('sha256', 'HUMOCO_MIGRATION_CERT_V1' . $a32 . $pHash32 . pack('P', $prop['to_rev']) . $ish32, true);
-        lock_ok(200, ['status' => 'commit_signed', 'committee_signature' => ['lock_pub' => $keys['pkHex'], 'committed_at' => $now, 'sig' => bin2hex(lock_sign($keys['sk64'], $cDig))]]);
+        $pHashHex = bin2hex($pHash32); $ishHex = bin2hex($ish32);
+        $b32 = hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $keys['pk32'], true); $bHex = bin2hex($b32);
+        $rFile = $p['meta'] . "/rotations/{$aHex}.json";
+
+        $res = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $keys, $rFile, $a32, $prop, $pHash32, $pHashHex, $ish32, $ishHex, $acks, $now): array {
+            $r = lock_read_json($rFile) ?? lock_fail(404, 'Anchor rotation record not found');
+            $am = $r['active_manifest'];
+            if ((int)$am['revision'] !== (int)$prop['from_rev']) lock_fail(409, 'Manifest revision mismatch');
+            $oldC = lock_validate_committee($am['servers'], (int)$am['threshold']);
+            if (!in_array($keys['pkHex'], $oldC['members'], true)) lock_fail(400, 'Server is not in previous committee');
+            $revKey = (string)$prop['from_rev'];
+            $vp = $r['voted_proposals_by_rev'][$revKey] ?? null;
+            if ($vp === null || $vp['proposal_hash'] !== $pHashHex) lock_fail(409, 'Proposal does not match voted_proposal[rev]');
+            $timelockSecs = lock_effective_timelock_secs($cfg, $am, $vp['proposal']);
+            if ($timelockSecs > 0 && $now < (int)$vp['effective_at']) lock_fail(409, 'Proposal 72h timelock has not elapsed yet');
+            $newC = lock_validate_committee($prop['new_servers'], (int)$prop['new_threshold']);
+            if ($newC === null || !lock_verify_import_acks($acks, $newC, $a32, $pHash32, (int)$prop['to_rev'], $ish32, (int)$prop['retain_until_quarter'])) lock_fail(401, 'Invalid ImportAck');
+
+            $lockedHash = $vp['committed_state_hash'] ?? null;
+            if ($lockedHash !== null) {
+                if (!hash_equals($lockedHash, $ishHex)) {
+                    return ['code' => 409, 'body' => ['error' => 'commit_state_hash_conflict', 'committed_state_hash' => $lockedHash]];
+                }
+                $committedAt = (int)($vp['committed_at'] ?? $now);
+            } else {
+                $r['voted_proposals_by_rev'][$revKey]['committed_state_hash'] = $ishHex;
+                $r['voted_proposals_by_rev'][$revKey]['committed_at'] = $now;
+                lock_write_json($rFile, $r);
+                $committedAt = $now;
+            }
+            $cDig = hash('sha256', 'HUMOCO_MIGRATION_CERT_V1' . $a32 . $pHash32 . pack('P', $prop['to_rev']) . $ish32, true);
+            return ['code' => 200, 'body' => ['status' => 'commit_signed', 'committee_signature' => ['lock_pub' => $keys['pkHex'], 'committed_at' => $committedAt, 'sig' => bin2hex(lock_sign($keys['sk64'], $cDig))]]];
+        });
+        lock_ok($res['code'], $res['body']);
     }
     if ($act === 'finalize') {
         $nm = $req['new_manifest'] ?? null;
         if (!is_array($nm) || !is_int($nm['revision'] ?? null) || $nm['revision'] <= 1) lock_fail(400, 'Finalize requires migrated manifest revision >= 2');
+        $impSnaps = $req['import_snapshots'] ?? [];
+        $impQcs = $req['import_quorum_certificates'] ?? [];
+        if (!is_array($impSnaps) || !array_is_list($impSnaps) || !is_array($impQcs) || !array_is_list($impQcs)) lock_fail(400, 'Invalid import_snapshots or import_quorum_certificates');
         $comms = lock_verify_manifest_chain($nm, $a32) ?? lock_fail(400, 'Invalid new_manifest chain');
         $inChain = false;
         foreach ($comms as $hc) { if (in_array($keys['pkHex'], $hc['members'], true)) { $inChain = true; break; } }
@@ -1024,11 +1158,10 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
         if (lock_is_retention_expired($q, $now)) lock_fail(410, 'retention_expired');
         if ($q > $cfg['max_retention_quarter']) lock_fail(422, 'Manifest retain_until_quarter exceeds server limit');
         $latest = $nm['migration_chain'][count($nm['migration_chain']) - 1];
-        $lpHashHex = bin2hex(lock_proposal_digest($latest['proposal']));
         $b32 = hash('sha256', 'HUMOCO_SYNC_BUCKET_V1' . $a32 . $keys['pk32'], true); $bHex = bin2hex($b32);
         $inNew = in_array($keys['pkHex'], $comms[count($comms) - 1]['members'], true);
 
-        $newState = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $p, $keys, $nm, $aHex, $bHex, $b32, $q, $inNew, $lpHashHex, $latest, $now) {
+        $newState = lock_with_lock($p['meta'] . "/buckets/{$bHex}.lockdir", static function () use ($cfg, $p, $keys, $nm, $a32, $aHex, $bHex, $b32, $q, $inNew, $latest, $impSnaps, $impQcs, $now) {
             $bFile = $p['meta'] . "/buckets/{$bHex}.json"; $rFile = $p['meta'] . "/rotations/{$aHex}.json";
             $existingR = lock_read_json($rFile);
             $incomingAct = min($now, lock_manifest_latest_creator_activity_secs($nm));
@@ -1043,20 +1176,33 @@ function lock_handle_commit(array $cfg, array $keys, string $dataDir, int $now):
                 $r = $existingR;
                 $r['last_creator_activity_secs'] = max((int)($r['last_creator_activity_secs'] ?? 0), $incomingAct);
             } else {
-                $r = ['active_manifest' => $nm, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => [], 'imported_proposal' => null];
+                $r = ['active_manifest' => $nm, 'last_creator_activity_secs' => $incomingAct, 'voted_proposals_by_rev' => [], 'vetoed_proposal_hashes' => []];
             }
+
+            $union = null;
             if ($inNew) {
-                $imp = $r['imported_proposal'] ?? null;
-                if (!is_array($imp) || $imp['proposal_hash'] !== $lpHashHex || (int)$imp['to_rev'] !== (int)$nm['revision'] || $imp['imported_state_hash'] !== $latest['imported_state_hash']) lock_fail(409, 'Target server must complete ?lock_import for this revision before Finalize');
+                $prevM = lock_previous_manifest($nm) ?? lock_fail(400, 'Cannot reconstruct previous manifest from migration_chain');
+                $union = lock_resolve_import_union($cfg, $a32, $aHex, $prevM, $latest['proposal'], $impSnaps, $impQcs, $now, false, 409);
+                if (!hash_equals($union['impHashHex'], (string)$latest['imported_state_hash'])) {
+                    lock_fail(409, 'Finalize import union hash does not match MigrationCert imported_state_hash');
+                }
             }
+
+            $r['active_manifest'] = $nm;
+            if ($union !== null) {
+                $newState = lock_apply_import_union_to_bucket($cfg, $keys, $p, $nm, $r, $union, $aHex, $b32, $bHex, $now);
+                lock_write_json($rFile, $r);
+                lock_write_json($p['anchors'] . "/{$aHex}.bin", $nm);
+                return $newState;
+            }
+
             $existingB = lock_read_json($bFile);
             if ($existingB !== null && lock_is_retention_expired((int)$existingB['retain_until_quarter'], $now)) lock_fail(410, 'retention_expired');
             if ($existingB === null && lock_bucket_count($p) >= $cfg['max_buckets']) lock_fail(507, 'Lock bucket budget exhausted');
-            $r['active_manifest'] = $nm; $r['imported_proposal'] = null;
             lock_write_json($rFile, $r);
             lock_write_json($p['anchors'] . "/{$aHex}.bin", $nm);
             $b = $existingB ?? ['anchor_id' => $aHex, 'retain_until_quarter' => $q, 'creator_mig_pub' => $nm['authority']['creator_mig_pub'], 'write_seq' => 0, 'bucket_head' => hash('sha256', 'HUMOCO_BUCKET_INIT_V1' . $b32 . pack('v', $q)), 'bound_root_slot' => null, 'ticket_admitted' => false, 'freeze_state' => 'active', 'slots' => [], 'conflicts' => [], 'output_claims' => []];
-            $b['freeze_state'] = $inNew ? ((is_array($b['freeze_state']) && isset($b['freeze_state']['self_frozen'])) ? $b['freeze_state'] : lock_restore_non_proposal_freeze_state($r)) : ['epoch_frozen' => ['committed_rev' => (int)$nm['revision'], 'frozen_at' => $now]];
+            $b['freeze_state'] = ['epoch_frozen' => ['committed_rev' => (int)$nm['revision'], 'frozen_at' => $now]];
             lock_write_json($bFile, $b);
             return $b['freeze_state'];
         });
