@@ -1,6 +1,6 @@
 # Project Status: `humoco-sync`
 
-**Version:** `v0.2.0`  
+**Version:** `v0.2.1`  
 **Last Updated:** 2026-12-07
 
 ## Overview

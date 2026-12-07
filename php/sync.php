@@ -21,7 +21,7 @@ if (!function_exists('sodium_crypto_sign_verify_detached') || !in_array('sha3-25
 }
 
 define('HUMOCO_SYNC_PROTOCOL_VERSION', 1);
-define('HUMOCO_SYNC_SERVER_VERSION', '0.2.0');
+define('HUMOCO_SYNC_SERVER_VERSION', '0.2.1');
 define('HUMOCO_SYNC_ADMIN_MEMBER_CHANNELS', ['card', 'wot', 'backup', 'post', 'media', 'lock']);
 define('HUMOCO_SYNC_INDEX_CHANNELS', ['card', 'card_delta', 'wot', 'post']);
 
