@@ -134,6 +134,11 @@ Both `php/sync.php` and `rust/humoco-sync-server` respond identically to `HEAD /
   - `X-Channel-Max-Bytes`, `X-Channel-Ttl-Days` *(if `ttl_days > 0`)*, `X-Slot-Occupied` (`true|false`), and `ETag` (`"<sha256_hex>"`, when slot exists and is owned by `X-Drop-Pubkey`) *(when authorized/configured and `X-Channel` is provided)*.
   - `X-Media-Count`, `X-Media-Bytes`, plus `X-Media-Max-Count` and `X-Media-Max-Bytes` *(when authorized)*.
 - **Static Conditional Reads (`GET <read_url>/...`):** Servers emit `ETag: "<sha256_hex>"` and return `304 Not Modified` when `If-None-Match` matches. Default PHP quotas align `card` and `wot` at `524288` bytes (512 KiB).
+- **Atomic Companion Precondition (`X-If-Companion-Match`, strictly `backup` ↔ `backup_delta`):**
+  - Permitted **only** on `PUT` requests for `X-Channel: backup` (companion `backup_delta`) and `X-Channel: backup_delta` (companion `backup`). Any `X-If-Companion-Match` header on any other channel (including `card`, `card_delta`, `wot`, `post`, `media`) or with invalid syntax returns `400 Bad Request`.
+  - Value must be a single header equal (after whitespace trim) to unquoted/double-quoted `none` or a 64-hex SHA-256 ETag (`"<64-hex>"` or `<64-hex>`); empty values, wildcards (`*`), weak `W/` tags, unbalanced quotes, or comma-joined multi-values return `400 Bad Request`.
+  - Evaluated atomically after nonce consumption together with primary `If-Match` / `If-None-Match`. On mismatch (`412 Precondition Failed`), the nonce stays consumed, no quota/media eviction runs, and the server responds with `X-Companion-ETag: "<64-hex>"` (or `""` when absent) and JSON `{"error": "Precondition failed (companion ETag mismatch)", "companion_etag": "<64-hex>" | null}`.
+  - On `PUT backup` with `X-If-Companion-Match`, quota accounting credits any deleted `backup_delta` footprint, and committing `backup` atomically deletes `backup_delta` in the same transaction/lock (`"companion_cleared": true` when a live `backup_delta` was removed, `false` otherwise). On `PUT backup_delta`, `backup` is asserted but never deleted (`"companion_cleared": false`).
 
 ### 2.4 Signed Slot Upload Receipt (`HUMOCO-SLOT-ACK-V1`)
 

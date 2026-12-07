@@ -103,7 +103,10 @@ use crate::crypto::{
     unix_now, validate_admin_member_channel, validate_channel, validate_nonce_hex,
     verify_ed25519_hex, verify_revocation_notice, RevocationNotice,
 };
-use crate::db::{normalize_etag, AdminConfigOverrides, ConditionalPrecondition};
+use crate::db::{
+    channel_companion, normalize_etag, AdminConfigOverrides, CompanionPrecondition,
+    ConditionalPrecondition,
+};
 use crate::lock_rotation::{LockCommitRequest, LockFreezeRequest, LockImportRequest};
 use crate::locks::{LockBatchRequest, LockDelegation, LockTicketRequest, TicketCallerAuth};
 use crate::ratelimit::extract_client_ip;
@@ -714,6 +717,36 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
         (channel.clone(), None)
     };
 
+    let companion_precondition = {
+        let vals: Vec<_> = headers.get_all("x-if-companion-match").iter().collect();
+        if vals.is_empty() {
+            CompanionPrecondition::None
+        } else {
+            if channel_companion(&channel).is_none() {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "X-If-Companion-Match is only valid on backup and backup_delta channels",
+                );
+            }
+            if vals.len() > 1 {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Duplicate X-If-Companion-Match headers",
+                );
+            }
+            let Ok(raw) = vals[0].to_str() else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid X-If-Companion-Match header",
+                );
+            };
+            match CompanionPrecondition::parse_strict(raw) {
+                Ok(p) => p,
+                Err(e) => return db_err_to_response(e),
+            }
+        }
+    };
+
     // Enforce channel membership and resolve exact per-channel byte budget BEFORE buffering body.
     let access = match state.db.resolve_member_access(&state.config, &pubkey, now) {
         Ok(Some(a)) if a.allowed_channels.contains(&channel) => a,
@@ -779,9 +812,15 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
             .db
             .put_media(&state.config, &pubkey, mid, &bytes, &precondition, now)
     } else {
-        state
-            .db
-            .put_slot(&state.config, &pubkey, &channel, &bytes, &precondition, now)
+        state.db.put_slot_with_companion(
+            &state.config,
+            &pubkey,
+            &channel,
+            &bytes,
+            &precondition,
+            &companion_precondition,
+            now,
+        )
     };
 
     match outcome {
@@ -793,6 +832,7 @@ async fn handle_put_slot(state: &AppState, headers: &HeaderMap, body: Body) -> R
                 "bytes": out.bytes,
                 "etag": out.etag,
                 "evicted_media": out.evicted_media,
+                "companion_cleared": out.companion_cleared,
             });
             if media_id_opt.is_none() {
                 match state.db.sign_slot_ack(&pubkey, &channel, &etag, now) {

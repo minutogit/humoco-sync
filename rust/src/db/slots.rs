@@ -16,6 +16,28 @@ impl SyncDb {
         precondition: &ConditionalPrecondition,
         now_secs: u64,
     ) -> Result<PutOutcome, DbError> {
+        self.put_slot_with_companion(
+            cfg,
+            pubkey,
+            channel,
+            data,
+            precondition,
+            &CompanionPrecondition::None,
+            now_secs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_slot_with_companion(
+        &self,
+        cfg: &Config,
+        pubkey: &str,
+        channel: &str,
+        data: &[u8],
+        precondition: &ConditionalPrecondition,
+        companion_precondition: &CompanionPrecondition,
+        now_secs: u64,
+    ) -> Result<PutOutcome, DbError> {
         if channel == "media" {
             return Err(DbError::http(
                 400,
@@ -25,6 +47,16 @@ impl SyncDb {
         if data.is_empty() {
             return Err(DbError::http(400, "Empty payload"));
         }
+        let companion_spec = if companion_precondition.is_active() {
+            Some(channel_companion(channel).ok_or_else(|| {
+                DbError::http(
+                    400,
+                    "X-If-Companion-Match is only valid on backup and backup_delta channels",
+                )
+            })?)
+        } else {
+            None
+        };
         let skey = slot_key(channel, pubkey);
 
         let write_txn = self.db.begin_write()?;
@@ -78,11 +110,41 @@ impl SyncDb {
 
             precondition.evaluate(live_meta.map(|em| em.etag.as_str()))?;
 
+            let mut companion_delete_key: Option<String> = None;
+            let mut companion_reclaimed = 0usize;
+            let mut companion_cleared = false;
+            if let Some((companion_ch, delete_on_commit)) = companion_spec {
+                let comp_skey = slot_key(companion_ch, pubkey);
+                let comp_existing: Option<SlotMetaRecord> =
+                    match slot_meta.get(comp_skey.as_str())? {
+                        Some(g) => Some(serde_json::from_slice(g.value())?),
+                        None => None,
+                    };
+                let comp_ttl_days = access
+                    .profile
+                    .channels
+                    .get(companion_ch)
+                    .map(|q| q.ttl_days)
+                    .unwrap_or(ch_ttl_days);
+                let comp_live = comp_existing
+                    .as_ref()
+                    .filter(|em| !is_ttl_expired(em.mtime, comp_ttl_days, now_secs));
+                companion_precondition.evaluate(comp_live.map(|em| em.etag.as_str()))?;
+                if delete_on_commit {
+                    if let Some(ref em) = comp_existing {
+                        companion_reclaimed = em.size;
+                        companion_delete_key = Some(comp_skey);
+                        companion_cleared = comp_live.is_some();
+                    }
+                }
+            }
+
             let old_size = existing_meta.as_ref().map(|m| m.size).unwrap_or(0);
+            let reclaimed_total = old_size.saturating_add(companion_reclaimed);
             let mut evicted_media = 0usize;
 
-            if data.len() > old_size {
-                let delta_u = (data.len() - old_size) as u64;
+            if data.len() > reclaimed_total {
+                let delta_u = (data.len() - reclaimed_total) as u64;
                 evicted_media = ensure_quota_with_media_eviction(
                     cfg,
                     &admin_table,
@@ -109,6 +171,10 @@ impl SyncDb {
             };
             slot_meta.insert(skey.as_str(), serde_json::to_vec(&new_meta)?.as_slice())?;
             slot_data.insert(skey.as_str(), data)?;
+            if let Some(comp_skey) = companion_delete_key {
+                slot_meta.remove(comp_skey.as_str())?;
+                slot_data.remove(comp_skey.as_str())?;
+            }
             Self::bump_registered_activity_in_txn(&mut reg_table, pubkey, now_secs)?;
 
             PutOutcome {
@@ -116,6 +182,7 @@ impl SyncDb {
                 bytes: data.len(),
                 etag,
                 evicted_media,
+                companion_cleared,
             }
         };
         write_txn.commit()?;

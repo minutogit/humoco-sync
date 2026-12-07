@@ -193,6 +193,7 @@ impl SyncDb {
                 bytes: data.len(),
                 etag,
                 evicted_media: evicted,
+                companion_cleared: false,
             }
         };
         write_txn.commit()?;

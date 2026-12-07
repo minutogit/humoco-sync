@@ -766,6 +766,69 @@ run_blackbox_protocol_suite() {
       -H "X-Drop-Pubkey: $admin_pk" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $ch_sig" \
       --data-binary "@$TMP_ROOT/members.json" "${endpoint}?members&channel=${re_ch}")" "200" "Re-authorize friend on ${re_ch}"
   done
+
+  # Parity check: X-If-Companion-Match atomic rollover (backup <-> backup_delta only)
+  printf 'parity-bkp-v1' > "$TMP_ROOT/bkp_p1.bin"
+  printf 'parity-delta-v1' > "$TMP_ROOT/bkp_d1.bin"
+  printf 'parity-bkp-v2' > "$TMP_ROOT/bkp_p2.bin"
+  local b1_etag d1_etag wrong_etag
+  b1_etag="$(sha256_file_hex "$TMP_ROOT/bkp_p1.bin")"
+  d1_etag="$(sha256_file_hex "$TMP_ROOT/bkp_d1.bin")"
+  wrong_etag="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_p1.bin")"
+  assert_eq "$(curl -s -o "$TMP_ROOT/comp_r1.json" -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" -H "If-Match: none" -H "X-If-Companion-Match: none" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_p1.bin" "$endpoint")" "200" "PUT backup with X-If-Companion-Match: none"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup_delta --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_d1.bin")"
+  assert_eq "$(curl -s -o "$TMP_ROOT/comp_r2.json" -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup_delta" -H "X-If-Companion-Match: \"${b1_etag}\"" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_d1.bin" "$endpoint")" "200" "PUT backup_delta pinned to backup ETag"
+  assert_contains "$(cat "$TMP_ROOT/comp_r2.json")" '"companion_cleared":false' "PUT backup_delta preserves base (companion_cleared=false)"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_p2.bin")"
+  assert_eq "$(curl -s -D "$TMP_ROOT/comp_412.hdr" -o "$TMP_ROOT/comp_412.json" -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" -H "If-Match: \"${b1_etag}\"" -H "X-If-Companion-Match: \"${wrong_etag}\"" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_p2.bin" "$endpoint")" "412" "PUT backup with stale X-If-Companion-Match returns 412"
+  assert_contains "$(tr -d '\r' < "$TMP_ROOT/comp_412.hdr" | tr '[:upper:]' '[:lower:]')" "x-companion-etag: \"${d1_etag}\"" "412 emits X-Companion-ETag header"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.backup_delta.bin")" "200" "412 leaves backup_delta untouched"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_p2.bin")"
+  assert_eq "$(curl -s -o "$TMP_ROOT/comp_r5.json" -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" -H "If-Match: \"${b1_etag}\"" -H "X-If-Companion-Match: \"${d1_etag}\"" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_p2.bin" "$endpoint")" "200" "PUT backup atomic rollover succeeds"
+  assert_contains "$(cat "$TMP_ROOT/comp_r5.json")" '"companion_cleared":true' "Atomic rollover clears backup_delta (companion_cleared=true)"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "${data_url}/${friend_pk}.backup_delta.bin")" "404" "Atomic rollover removes backup_delta (404)"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_p1.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: card" -H "X-If-Companion-Match: none" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_p1.bin" "$endpoint")" "400" "X-If-Companion-Match rejected on card (400)"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel backup --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/bkp_p1.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" -H "X-If-Companion-Match: *" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    --data-binary "@$TMP_ROOT/bkp_p1.bin" "$endpoint")" "400" "Malformed X-If-Companion-Match '*' rejected (400)"
+
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method DELETE --channel backup --ts "$ts" --nonce "$nonce")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+    -H "X-Drop-Pubkey: $friend_pk" -H "X-Channel: backup" \
+    -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" \
+    "$endpoint")" "200" "Clean up backup slot after companion parity check"
   ts="$(date +%s)"; nonce="$(rand_nonce)"
   sig="$("$helper_bin" sign-test sign-member --sk "$friend_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$TMP_ROOT/card2.bin")"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \

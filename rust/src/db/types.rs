@@ -211,6 +211,74 @@ pub struct PutOutcome {
     pub bytes: usize,
     pub etag: String,
     pub evicted_media: usize,
+    pub companion_cleared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompanionPrecondition {
+    None,
+    Absent,
+    IfMatch(String),
+}
+
+pub fn channel_companion(channel: &str) -> Option<(&'static str, bool)> {
+    match channel {
+        "backup" => Some(("backup_delta", true)),
+        "backup_delta" => Some(("backup", false)),
+        _ => None,
+    }
+}
+
+impl CompanionPrecondition {
+    pub fn parse_strict(raw: &str) -> Result<Self, DbError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+            return Err(DbError::http(400, "Invalid X-If-Companion-Match header"));
+        }
+        let inner = if trimmed.starts_with('"') || trimmed.ends_with('"') {
+            if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
+                return Err(DbError::http(400, "Invalid X-If-Companion-Match header"));
+            }
+            &trimmed[1..trimmed.len() - 1]
+        } else {
+            trimmed
+        };
+        if inner.is_empty() || inner.contains('"') || inner.contains(',') || inner == "*" {
+            return Err(DbError::http(400, "Invalid X-If-Companion-Match header"));
+        }
+        if inner == "none" {
+            return Ok(Self::Absent);
+        }
+        if inner.len() == 64 && inner.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Self::IfMatch(inner.to_ascii_lowercase()));
+        }
+        Err(DbError::http(400, "Invalid X-If-Companion-Match header"))
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn evaluate(&self, live_companion_etag: Option<&str>) -> Result<(), DbError> {
+        match self {
+            Self::None => Ok(()),
+            Self::Absent => match live_companion_etag {
+                Some(cur) => Err(DbError::http(
+                    412,
+                    format!("COMPANION_ETAG_MISMATCH:{}", cur),
+                )),
+                None => Ok(()),
+            },
+            Self::IfMatch(expected) => match live_companion_etag {
+                Some(cur) if cur == expected => Ok(()),
+                Some(cur) => Err(DbError::http(
+                    412,
+                    format!("COMPANION_ETAG_MISMATCH:{}", cur),
+                )),
+                None => Err(DbError::http(412, "COMPANION_ETAG_MISMATCH:")),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -75,6 +75,28 @@ pub fn db_err_to_response(err: DbError) -> Response {
                     }
                     return resp;
                 }
+                if let Some(comp_etag) = message.strip_prefix("COMPANION_ETAG_MISMATCH:") {
+                    let mut resp = (
+                        StatusCode::PRECONDITION_FAILED,
+                        Json(serde_json::json!({
+                            "error": "Precondition failed (companion ETag mismatch)",
+                            "companion_etag": if comp_etag.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(comp_etag.to_string()) },
+                        })),
+                    )
+                        .into_response();
+                    let header_val = if comp_etag.is_empty() {
+                        "\"\"".to_string()
+                    } else {
+                        format!("\"{}\"", comp_etag)
+                    };
+                    if let Ok(hv) = header_val.parse() {
+                        resp.headers_mut().insert(
+                            axum::http::header::HeaderName::from_static("x-companion-etag"),
+                            hv,
+                        );
+                    }
+                    return resp;
+                }
             }
             let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             json_error(code, &message)

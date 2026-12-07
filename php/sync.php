@@ -261,6 +261,64 @@ function sync_normalize_etag_token(string $raw): string {
     return trim($t, "\" \t\n\r\0\x0B");
 }
 
+function sync_channel_companion(string $channel): ?array {
+    if ($channel === 'backup') {
+        return ['channel' => 'backup_delta', 'delete_on_commit' => true];
+    }
+    if ($channel === 'backup_delta') {
+        return ['channel' => 'backup', 'delete_on_commit' => false];
+    }
+    return null;
+}
+
+function sync_parse_companion_precondition(string $raw, $lockFp, array $commonHeaders): array {
+    $trimmed = trim($raw);
+    if ($trimmed === '' || str_starts_with($trimmed, 'W/') || str_starts_with($trimmed, 'w/')) {
+        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-If-Companion-Match header', $commonHeaders);
+    }
+    if (str_starts_with($trimmed, '"') || str_ends_with($trimmed, '"')) {
+        if (!(str_starts_with($trimmed, '"') && str_ends_with($trimmed, '"') && strlen($trimmed) >= 2)) {
+            sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-If-Companion-Match header', $commonHeaders);
+        }
+        $inner = substr($trimmed, 1, -1);
+    } else {
+        $inner = $trimmed;
+    }
+    if ($inner === '' || strpos($inner, '"') !== false || strpos($inner, ',') !== false || $inner === '*') {
+        sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-If-Companion-Match header', $commonHeaders);
+    }
+    if ($inner === 'none') {
+        return ['kind' => 'none', 'etag' => null];
+    }
+    if (preg_match('/\A[0-9a-fA-F]{64}\z/', $inner) === 1) {
+        return ['kind' => 'etag', 'etag' => strtolower($inner)];
+    }
+    sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: Invalid X-If-Companion-Match header', $commonHeaders);
+}
+
+function sync_check_companion_precondition(?array $companionPrecond, ?string $companionEtag, $lockFp, string $stateFile, array &$state, array $commonHeaders): void {
+    if ($companionPrecond === null) {
+        return;
+    }
+    $ok = false;
+    if ($companionPrecond['kind'] === 'none') {
+        $ok = ($companionEtag === null);
+    } elseif ($companionPrecond['kind'] === 'etag') {
+        $ok = ($companionEtag !== null && hash_equals($companionEtag, $companionPrecond['etag']));
+    }
+    if (!$ok) {
+        $hdrVal = ($companionEtag !== null) ? '"' . $companionEtag . '"' : '""';
+        $payload = json_encode([
+            'error'          => 'Precondition failed (companion ETag mismatch)',
+            'companion_etag' => $companionEtag,
+        ], JSON_UNESCAPED_SLASHES);
+        sync_save_and_respond(412, $lockFp, $stateFile, $state, $payload, array_merge($commonHeaders, [
+            'Content-Type'     => 'application/json; charset=utf-8',
+            'X-Companion-ETag' => $hdrVal,
+        ]));
+    }
+}
+
 function sync_check_put_preconditions(?string $currentEtag, $lockFp, string $stateFile, array &$state, array $commonHeaders): void {
     if (isset($_SERVER['HTTP_IF_NONE_MATCH'])) {
         $rawInm = (string)$_SERVER['HTTP_IF_NONE_MATCH'];
@@ -900,7 +958,7 @@ function evict_oldest_media_for_space($dataDir, array &$state, $neededBytes, $ma
 }
 
 // Helper: enforce per-user storage budget with Priority-3 media eviction
-function ensure_user_quota_with_media_eviction($dataDir, array &$state, $pubkey, $newSize, $maxUserBytesLimit, $skipSlotBase = null, $skipMediaId = null) {
+function ensure_user_quota_with_media_eviction($dataDir, array &$state, $pubkey, $newSize, $maxUserBytesLimit, $skipSlotBase = null, $skipMediaId = null, $skipCompanionBase = null) {
     if ($maxUserBytesLimit <= 0) {
         return true;
     }
@@ -910,6 +968,9 @@ function ensure_user_quota_with_media_eviction($dataDir, array &$state, $pubkey,
         foreach ($userFiles as $uf) {
             $base = basename($uf);
             if ($skipSlotBase !== null && $base === $skipSlotBase) {
+                continue;
+            }
+            if ($skipCompanionBase !== null && $base === $skipCompanionBase) {
                 continue;
             }
             $parsed = parse_slot_filename($base);
@@ -1712,6 +1773,16 @@ if ($method === 'PUT' && empty($_GET)) {
         sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: X-Media-Id is only valid on media channel', $commonHeaders);
     }
 
+    $companionPrecondition = null;
+    $companionSpec = null;
+    if (isset($_SERVER['HTTP_X_IF_COMPANION_MATCH'])) {
+        $companionSpec = sync_channel_companion($channel);
+        if ($companionSpec === null) {
+            sync_fail_ip_and_respond(400, $lockFp, 'Bad Request: X-If-Companion-Match is only valid on backup and backup_delta channels', $commonHeaders);
+        }
+        $companionPrecondition = sync_parse_companion_precondition((string)$_SERVER['HTTP_X_IF_COMPANION_MATCH'], $lockFp, $commonHeaders);
+    }
+
     $channelCfg = $channels[$channel];
     $maxBytes = (int)$channelCfg['max_bytes'];
 
@@ -1960,6 +2031,38 @@ if ($method === 'PUT' && empty($_GET)) {
 
     sync_check_put_preconditions($currentEtag, $lockFp, $stateFile, $state, $commonHeaders);
 
+    $companionFile = null;
+    $companionBaseName = null;
+    $companionDiskSize = 0;
+    $companionReclaimedSize = 0;
+    $companionLiveExisted = false;
+    $companionDeleteOnCommit = false;
+    if ($companionPrecondition !== null && $companionSpec !== null) {
+        $companionCh = $companionSpec['channel'];
+        $companionDeleteOnCommit = (bool)$companionSpec['delete_on_commit'];
+        $companionBaseName = build_slot_filename($pubkey, $companionCh);
+        $companionFile = $dataDir . DIRECTORY_SEPARATOR . $companionBaseName;
+        $companionEtag = null;
+        if (file_exists($companionFile)) {
+            clearstatcache(true, $companionFile);
+            $compMtime = filemtime($companionFile);
+            $compTtlDays = isset($channels[$companionCh]['ttl_days']) ? (int)$channels[$companionCh]['ttl_days'] : (int)$channelCfg['ttl_days'];
+            $csz = filesize($companionFile);
+            $companionDiskSize = ($csz !== false) ? $csz : 0;
+            if ($compMtime !== false && ($compTtlDays <= 0 || ($now - $compMtime <= $compTtlDays * 86400))) {
+                $companionEtag = hash_file('sha256', $companionFile);
+                $companionLiveExisted = ($companionEtag !== false);
+                if ($companionEtag === false) {
+                    $companionEtag = null;
+                }
+            }
+        }
+        sync_check_companion_precondition($companionPrecondition, $companionEtag, $lockFp, $stateFile, $state, $commonHeaders);
+        if ($companionDeleteOnCommit && $companionDiskSize > 0) {
+            $companionReclaimedSize = $companionDiskSize;
+        }
+    }
+
     // Verify lock signing key availability (anti-amnesia) BEFORE evicting media or committing slot
     try {
         $lockKeys = lock_load_or_init_keys($dataDir);
@@ -1969,7 +2072,7 @@ if ($method === 'PUT' && empty($_GET)) {
 
     // Hard quota check with active priority eviction of oldest media blobs
     $newSize = strlen($rawBody);
-    $delta = $newSize - $oldSize;
+    $delta = $newSize - $oldSize - $companionReclaimedSize;
     $totalAllMediaBytes = 0;
     if (isset($state['media_blobs']) && is_array($state['media_blobs'])) {
         foreach ($state['media_blobs'] as $mId => $mInfo) {
@@ -1989,7 +2092,8 @@ if ($method === 'PUT' && empty($_GET)) {
     }
 
     $slotBaseName = build_slot_filename($pubkey, $channel);
-    if (!ensure_user_quota_with_media_eviction($dataDir, $state, $pubkey, $newSize, $maxUserBytesLimit, $slotBaseName, null)) {
+    $skipCompanionBase = $companionDeleteOnCommit ? $companionBaseName : null;
+    if (!ensure_user_quota_with_media_eviction($dataDir, $state, $pubkey, $newSize, $maxUserBytesLimit, $slotBaseName, null, $skipCompanionBase)) {
         sync_save_and_respond(507, $lockFp, $stateFile, $state, 'Insufficient Storage: Account total quota exceeded', $commonHeaders);
     }
     if ($state['used_bytes'] + $delta > $maxTotalBytes) {
@@ -2002,7 +2106,16 @@ if ($method === 'PUT' && empty($_GET)) {
         sync_save_and_respond(500, $lockFp, $stateFile, $state, 'Internal Server Error: Failed to write slot', $commonHeaders);
     }
 
-    $state['used_bytes'] = max(0, $state['used_bytes'] + $delta);
+    $actualCompanionReclaimed = 0;
+    $companionCleared = false;
+    if ($companionDeleteOnCommit && $companionFile !== null && file_exists($companionFile)) {
+        if (@unlink($companionFile)) {
+            $actualCompanionReclaimed = $companionDiskSize;
+            $companionCleared = $companionLiveExisted;
+        }
+    }
+
+    $state['used_bytes'] = max(0, $state['used_bytes'] + ($newSize - $oldSize - $actualCompanionReclaimed));
     rebuild_index($dataDir, $channels);
     if (!save_state($stateFile, $state)) {
         sync_respond(500, $lockFp, 'Internal Server Error: Failed to persist state', $commonHeaders);
@@ -2012,11 +2125,12 @@ if ($method === 'PUT' && empty($_GET)) {
     $ackMsg = "HUMOCO-SLOT-ACK-V1\n{$lockKeys['pkHex']}\n{$pubkey}\n{$channel}\n{$newEtag}\n{$now}";
     $ackSig = bin2hex(sodium_crypto_sign_detached($ackMsg, $lockKeys['sk64']));
     sync_respond(200, $lockFp, json_encode([
-        'status'   => 'ok',
-        'channel'  => $channel,
-        'bytes'    => $newSize,
-        'etag'     => $newEtag,
-        'slot_ack' => [
+        'status'            => 'ok',
+        'channel'           => $channel,
+        'bytes'             => $newSize,
+        'etag'              => $newEtag,
+        'companion_cleared' => $companionCleared,
+        'slot_ack'          => [
             'lock_pub'  => $lockKeys['pkHex'],
             'pubkey'    => $pubkey,
             'channel'   => $channel,

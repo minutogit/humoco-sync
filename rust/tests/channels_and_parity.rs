@@ -2967,3 +2967,539 @@ async fn test_delta_channels_inheritance_pruning_index_and_revocation_write_url(
         "revocation notice bound to a different write_url must be rejected with 400"
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn send_member_put_with_headers(
+    srv: &TestServer,
+    sk: &SigningKey,
+    pk: &str,
+    channel: &str,
+    body: &[u8],
+    ts: i64,
+    nonce: &str,
+    extra_headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let target = if channel == "media" {
+        extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("X-Media-Id"))
+            .map(|(_, mid)| format!("media:{}", mid))
+            .unwrap_or_else(|| "media".to_string())
+    } else {
+        channel.to_string()
+    };
+    let msg = parse_member_message("PUT", &target, ts, nonce, &sha256_hex(body));
+    let sig = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
+    let mut req = srv
+        .client
+        .put(format!("{}/sync.php", srv.base_url))
+        .header("X-Drop-Pubkey", pk)
+        .header("X-Channel", channel)
+        .header("X-Drop-Timestamp", ts.to_string())
+        .header("X-Drop-Nonce", nonce)
+        .header("X-Drop-Signature", sig);
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    req.body(body.to_vec()).send().await.unwrap()
+}
+
+async fn authorize_member_channel(
+    srv: &TestServer,
+    admin_sk: &SigningKey,
+    admin_pk: &str,
+    member_pk: &str,
+    channel: &str,
+    now: i64,
+) {
+    let members_body = serde_json::json!({ "pubkeys": [member_pk] }).to_string();
+    let m_nonce = random_hex(16);
+    let m_sig = hex::encode(
+        admin_sk
+            .sign(
+                format_admin_put_members_message(
+                    channel,
+                    now,
+                    &m_nonce,
+                    &sha256_hex(members_body.as_bytes()),
+                )
+                .as_bytes(),
+            )
+            .to_bytes(),
+    );
+    assert_eq!(
+        srv.client
+            .put(format!(
+                "{}/sync.php?members&channel={}",
+                srv.base_url, channel
+            ))
+            .header("X-Drop-Pubkey", admin_pk)
+            .header("X-Drop-Timestamp", now.to_string())
+            .header("X-Drop-Nonce", &m_nonce)
+            .header("X-Drop-Signature", &m_sig)
+            .body(members_body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn test_companion_match_412_mismatch_and_replay_guard() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now() as i64;
+
+    authorize_member_channel(&srv, &admin_sk, &admin_pk, &member_pk, "backup", now).await;
+
+    let base_v1 = b"backup-base-v1";
+    let base_v1_etag = sha256_hex(base_v1);
+    let quoted_base_v1 = format!("\"{}\"", base_v1_etag);
+    let r1 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        base_v1,
+        now,
+        &random_hex(16),
+        &[("If-Match", "none"), ("X-If-Companion-Match", "none")],
+    )
+    .await;
+    assert_eq!(r1.status().as_u16(), 200);
+
+    let delta_v1 = b"backup-delta-v1";
+    let delta_v1_etag = sha256_hex(delta_v1);
+    let r2 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup_delta",
+        delta_v1,
+        now,
+        &random_hex(16),
+        &[("X-If-Companion-Match", &quoted_base_v1)],
+    )
+    .await;
+    assert_eq!(r2.status().as_u16(), 200);
+    let j2: serde_json::Value = r2.json().await.unwrap();
+    assert_eq!(j2["companion_cleared"], serde_json::json!(false));
+
+    // Stale X-If-Companion-Match on PUT backup -> 412 + X-Companion-ETag + consumed nonce
+    let base_v2 = b"backup-base-v2";
+    let wrong_etag = format!("\"{}\"", "ff".repeat(32));
+    let stale_nonce = random_hex(16);
+    let r3 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        base_v2,
+        now,
+        &stale_nonce,
+        &[
+            ("If-Match", &quoted_base_v1),
+            ("X-If-Companion-Match", &wrong_etag),
+        ],
+    )
+    .await;
+    assert_eq!(r3.status().as_u16(), 412);
+    assert_eq!(
+        r3.headers()
+            .get("x-companion-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{}\"", delta_v1_etag).as_str())
+    );
+    let j3: serde_json::Value = r3.json().await.unwrap();
+    assert_eq!(j3["companion_etag"], serde_json::json!(delta_v1_etag));
+
+    // Consumed nonce must replay-reject with 409
+    let r3_replay = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        base_v2,
+        now,
+        &stale_nonce,
+        &[
+            ("If-Match", &quoted_base_v1),
+            ("X-If-Companion-Match", &wrong_etag),
+        ],
+    )
+    .await;
+    assert_eq!(r3_replay.status().as_u16(), 409);
+
+    // X-If-Companion-Match: none fails with 412 while delta exists
+    let r3_none = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        base_v2,
+        now,
+        &random_hex(16),
+        &[
+            ("If-Match", &quoted_base_v1),
+            ("X-If-Companion-Match", "none"),
+        ],
+    )
+    .await;
+    assert_eq!(r3_none.status().as_u16(), 412);
+
+    // Stale companion ETag on PUT backup_delta -> 412 with X-Companion-ETag = base_v1
+    let r4 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup_delta",
+        b"backup-delta-v2",
+        now,
+        &random_hex(16),
+        &[("X-If-Companion-Match", &wrong_etag)],
+    )
+    .await;
+    assert_eq!(r4.status().as_u16(), 412);
+    assert_eq!(
+        r4.headers()
+            .get("x-companion-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(quoted_base_v1.as_str())
+    );
+}
+
+#[tokio::test]
+async fn test_companion_match_atomic_rollover_clears_delta() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now() as i64;
+
+    authorize_member_channel(&srv, &admin_sk, &admin_pk, &member_pk, "backup", now).await;
+
+    let base_v1 = b"backup-base-v1";
+    let quoted_base_v1 = format!("\"{}\"", sha256_hex(base_v1));
+    let r1 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        base_v1,
+        now,
+        &random_hex(16),
+        &[("If-Match", "none"), ("X-If-Companion-Match", "none")],
+    )
+    .await;
+    assert_eq!(r1.status().as_u16(), 200);
+    let j1: serde_json::Value = r1.json().await.unwrap();
+    assert_eq!(j1["companion_cleared"], serde_json::json!(false));
+
+    let delta_v1 = b"backup-delta-v1";
+    let quoted_delta_v1 = format!("\"{}\"", sha256_hex(delta_v1));
+    let r2 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup_delta",
+        delta_v1,
+        now,
+        &random_hex(16),
+        &[("X-If-Companion-Match", &quoted_base_v1)],
+    )
+    .await;
+    assert_eq!(r2.status().as_u16(), 200);
+
+    // Atomic rollover: PUT backup base-v2 with matching If-Match + X-If-Companion-Match
+    let base_v2 = b"backup-base-v2";
+    let r5 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        base_v2,
+        now,
+        &random_hex(16),
+        &[
+            ("If-Match", &quoted_base_v1),
+            ("X-If-Companion-Match", &quoted_delta_v1),
+        ],
+    )
+    .await;
+    assert_eq!(r5.status().as_u16(), 200);
+    let j5: serde_json::Value = r5.json().await.unwrap();
+    assert_eq!(j5["companion_cleared"], serde_json::json!(true));
+
+    let got_base = srv
+        .client
+        .get(format!(
+            "{}/humoco_sync_data/{}.backup.bin",
+            srv.base_url, member_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got_base.status().as_u16(), 200);
+    assert_eq!(got_base.bytes().await.unwrap().as_ref(), base_v2);
+
+    let got_delta = srv
+        .client
+        .get(format!(
+            "{}/humoco_sync_data/{}.backup_delta.bin",
+            srv.base_url, member_pk
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        got_delta.status().as_u16(),
+        404,
+        "backup_delta must be deleted atomically during backup rollover"
+    );
+
+    // Expecting deleted companion ETag afterwards -> 412 with empty X-Companion-ETag
+    let quoted_base_v2 = format!("\"{}\"", sha256_hex(base_v2));
+    let r6 = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        b"backup-base-v3",
+        now,
+        &random_hex(16),
+        &[
+            ("If-Match", &quoted_base_v2),
+            ("X-If-Companion-Match", &quoted_delta_v1),
+        ],
+    )
+    .await;
+    assert_eq!(r6.status().as_u16(), 412);
+    assert_eq!(
+        r6.headers()
+            .get("x-companion-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some("\"\"")
+    );
+}
+
+#[tokio::test]
+async fn test_companion_match_rejects_disallowed_channels_and_bad_syntax() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let srv = TestServer::start(base_hybrid_config(&admin_pk)).await;
+    let now = unix_now() as i64;
+
+    for ch in ["card", "wot", "post", "backup", "media"] {
+        let members_body = serde_json::json!({ "pubkeys": [member_pk] }).to_string();
+        let m_nonce = random_hex(16);
+        let m_sig = hex::encode(
+            admin_sk
+                .sign(
+                    format_admin_put_members_message(
+                        ch,
+                        now,
+                        &m_nonce,
+                        &sha256_hex(members_body.as_bytes()),
+                    )
+                    .as_bytes(),
+                )
+                .to_bytes(),
+        );
+        assert_eq!(
+            srv.client
+                .put(format!("{}/sync.php?members&channel={}", srv.base_url, ch))
+                .header("X-Drop-Pubkey", &admin_pk)
+                .header("X-Drop-Timestamp", now.to_string())
+                .header("X-Drop-Nonce", &m_nonce)
+                .header("X-Drop-Signature", &m_sig)
+                .body(members_body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+
+    // All non-backup channels (including card, card_delta, wot, post, media) must return 400
+    for ch in ["card", "card_delta", "wot", "post", "media"] {
+        let mid = sha256_hex(b"mid");
+        let extra: Vec<(&str, &str)> = if ch == "media" {
+            vec![("X-Media-Id", &mid), ("X-If-Companion-Match", "none")]
+        } else {
+            vec![("X-If-Companion-Match", "none")]
+        };
+        let r = send_member_put_with_headers(
+            &srv,
+            &member_sk,
+            &member_pk,
+            ch,
+            b"payload",
+            now,
+            &random_hex(16),
+            &extra,
+        )
+        .await;
+        assert_eq!(
+            r.status().as_u16(),
+            400,
+            "X-If-Companion-Match must be rejected on channel {ch}"
+        );
+    }
+
+    // Invalid header syntax values on backup must all return 400
+    let valid_hex = "aa".repeat(32);
+    let weak = format!("W/\"{}\"", valid_hex);
+    let unbalanced = format!("\"{}", valid_hex);
+    let comma = format!("{},{}", valid_hex, valid_hex);
+    for bad in ["", "   ", "*", &weak, &unbalanced, &comma, "short", "zzzz"] {
+        let r = send_member_put_with_headers(
+            &srv,
+            &member_sk,
+            &member_pk,
+            "backup",
+            b"payload",
+            now,
+            &random_hex(16),
+            &[("X-If-Companion-Match", bad)],
+        )
+        .await;
+        assert_eq!(
+            r.status().as_u16(),
+            400,
+            "Malformed X-If-Companion-Match {bad:?} must return 400"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_companion_match_reclaims_delta_quota_without_media_eviction() {
+    let (admin_sk, admin_pk) = gen_keypair();
+    let (member_sk, member_pk) = gen_keypair();
+    let mut cfg = base_hybrid_config(&admin_pk);
+    cfg.profiles.get_mut("friends").unwrap().max_total_bytes = 1600;
+    let srv = TestServer::start(cfg).await;
+    let now = unix_now() as i64;
+
+    for ch in ["backup", "media"] {
+        authorize_member_channel(&srv, &admin_sk, &admin_pk, &member_pk, ch, now).await;
+    }
+
+    // 600B backup + 400B backup_delta + 500B media = 1500B / 1600B budget
+    let base_600 = vec![0x11u8; 600];
+    let delta_400 = vec![0x22u8; 400];
+    let media_500 = vec![0x33u8; 500];
+    let mid = sha256_hex(b"quota-media");
+
+    assert_eq!(
+        send_member_put_with_headers(
+            &srv,
+            &member_sk,
+            &member_pk,
+            "backup",
+            &base_600,
+            now,
+            &random_hex(16),
+            &[],
+        )
+        .await
+        .status()
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        send_member_put_with_headers(
+            &srv,
+            &member_sk,
+            &member_pk,
+            "backup_delta",
+            &delta_400,
+            now,
+            &random_hex(16),
+            &[],
+        )
+        .await
+        .status()
+        .as_u16(),
+        200
+    );
+    assert_eq!(
+        send_member_put_with_headers(
+            &srv,
+            &member_sk,
+            &member_pk,
+            "media",
+            &media_500,
+            now,
+            &random_hex(16),
+            &[("X-Media-Id", &mid)],
+        )
+        .await
+        .status()
+        .as_u16(),
+        200
+    );
+
+    // Rollover to 1100B backup atomically deleting 400B delta: delta = 1100 - 1000 = +100 -> 1600B exact fit, 0 media evicted!
+    let base_1100 = vec![0x44u8; 1100];
+    let quoted_base_600 = format!("\"{}\"", sha256_hex(&base_600));
+    let quoted_delta_400 = format!("\"{}\"", sha256_hex(&delta_400));
+    let r_roll = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        &base_1100,
+        now,
+        &random_hex(16),
+        &[
+            ("If-Match", &quoted_base_600),
+            ("X-If-Companion-Match", &quoted_delta_400),
+        ],
+    )
+    .await;
+    assert_eq!(r_roll.status().as_u16(), 200);
+    let j_roll: serde_json::Value = r_roll.json().await.unwrap();
+    assert_eq!(j_roll["companion_cleared"], serde_json::json!(true));
+    assert_eq!(j_roll["evicted_media"], serde_json::json!(0));
+
+    // Media must still be present
+    assert_eq!(
+        srv.client
+            .get(format!(
+                "{}/humoco_sync_data/{}.media.bin",
+                srv.base_url, mid
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Growing to 1200B (> 1100B reclaimed) must evict 500B media to stay within 1600B cap
+    let base_1200 = vec![0x55u8; 1200];
+    let quoted_base_1100 = format!("\"{}\"", sha256_hex(&base_1100));
+    let r_grow = send_member_put_with_headers(
+        &srv,
+        &member_sk,
+        &member_pk,
+        "backup",
+        &base_1200,
+        now,
+        &random_hex(16),
+        &[
+            ("If-Match", &quoted_base_1100),
+            ("X-If-Companion-Match", "none"),
+        ],
+    )
+    .await;
+    assert_eq!(r_grow.status().as_u16(), 200);
+    let j_grow: serde_json::Value = r_grow.json().await.unwrap();
+    assert_eq!(j_grow["evicted_media"], serde_json::json!(1));
+}
