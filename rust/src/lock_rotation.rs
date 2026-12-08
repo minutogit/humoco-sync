@@ -31,19 +31,20 @@ pub(crate) fn effective_proposal_timelock_secs(
     if !matches!(proposal.initiator, ProposalInitiator::Creator) {
         return cfg.lock.proposal_timelock_secs;
     }
-    let cosigner_count = active_manifest.authority.cosigner_mig_pubs.len();
-    if cosigner_count == 0 {
+    // B3: Active co-signers are strictly those still holding >= 1 seat in `active_manifest.servers`.
+    let active_cosigners = active_manifest.active_cosigner_indices();
+    if active_cosigners.is_empty() {
         return if humoco_proto::is_pure_committee_growth(active_manifest, proposal) {
             0
         } else {
             cfg.lock.proposal_timelock_secs
         };
     }
-    let unanimous = (0..cosigner_count).all(|idx| {
+    let unanimous = active_cosigners.iter().all(|idx| {
         proposal
             .cosigner_cosigs
             .iter()
-            .any(|c| usize::from(c.cosigner_index) == idx)
+            .any(|c| c.cosigner_index == *idx)
     });
     if unanimous {
         0

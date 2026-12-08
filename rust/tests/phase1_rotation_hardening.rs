@@ -1572,7 +1572,6 @@ async fn setup_three_way_rival_committee() -> ThreeWayRivalFixture {
         revision: 2,
         threshold: 2,
         servers: vec![e1, e2, e4.clone()],
-        successors: Vec::new(),
         authority: m1.authority.clone(),
         migration_chain: vec![MigrationCert {
             anchor_id: aid,

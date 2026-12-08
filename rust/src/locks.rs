@@ -2819,7 +2819,6 @@ mod tests {
             revision: 1,
             threshold: 1,
             servers: vec![se1.clone()],
-            successors: Vec::new(),
             authority: humoco_proto::AnchorAuthority {
                 creator_mig_pub,
                 cosigner_mig_pubs: Vec::new(),
@@ -2836,15 +2835,14 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![se1.clone(), se2.clone(), se3.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: quarter,
             proposed_at: now + 1,
             initiator: humoco_proto::ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: Vec::new(),
         };
         let pd = prop.core_digest().unwrap();
-        prop.proposer_sig = Some(creator_mig_sk.sign(&pd).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&pd).to_bytes();
         let prop_hash = prop.core_digest().unwrap();
         let imp_state = humoco_proto::rotation::compute_import_union_state_hash(
             &aid,
@@ -2895,6 +2893,7 @@ mod tests {
             let slot = humoco_proto::derive_slot(&aid, &[tag_b; 32]);
             let cl = [cl_b; 32];
             let sp = s_sk.verifying_key().to_bytes();
+            let enc = [0x11; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
             let causal = humoco_proto::CausalOutputProof {
                 anchor_id: aid,
                 slot,
@@ -2905,6 +2904,7 @@ mod tests {
                 sender_pubkey: sp,
                 receiver_pubkey_hash: r_hash,
                 change_pubkey_hash: None,
+                encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
                 causal_sig: [0u8; 64],
             };
             let rm_digest = humoco_proto::compute_root_mig_auth_digest(&aid, &slot, &sp);
@@ -2919,7 +2919,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: s_sk.sign(&causal.digest().unwrap()).to_bytes(),
                 root_mig_sig: is_root.then(|| creator_mig_sk.sign(&rm_digest).to_bytes()),
-                encrypted_payload: [0x11; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc,
                 pow_nonce: 0,
             };
             e.pow_nonce = humoco_proto::solve_lock_pow(
@@ -3157,7 +3157,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![se1.clone(), se2.clone(), se3.clone()],
-            successors: Vec::new(),
             authority: humoco_proto::AnchorAuthority {
                 creator_mig_pub,
                 cosigner_mig_pubs: Vec::new(),
@@ -3169,6 +3168,7 @@ mod tests {
         let aid = manifest.rev1_anchor_id().unwrap();
         let mk_root = |child_b: u8, r_hash: [u8; 32]| {
             let slot = derive_slot(&aid, &[0x91; 32]);
+            let enc = [0x11; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
             let causal = humoco_proto::CausalOutputProof {
                 anchor_id: aid,
                 slot,
@@ -3179,6 +3179,7 @@ mod tests {
                 sender_pubkey: r0_sk.verifying_key().to_bytes(),
                 receiver_pubkey_hash: r_hash,
                 change_pubkey_hash: None,
+                encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
                 causal_sig: [0; 64],
             };
             let rm_dig = humoco_proto::compute_root_mig_auth_digest(
@@ -3197,7 +3198,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: r0_sk.sign(&causal.digest().unwrap()).to_bytes(),
                 root_mig_sig: Some(creator_mig_sk.sign(&rm_dig).to_bytes()),
-                encrypted_payload: [0x11; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc,
                 pow_nonce: 0,
             }
         };
@@ -3212,6 +3213,7 @@ mod tests {
         );
         let mk_child = |tag_b: u8, parent_slot: [u8; 32], child_b: u8, sk: &SigningKey| {
             let slot = derive_slot(&aid, &[tag_b; 32]);
+            let enc = [0x12; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
             let causal = humoco_proto::CausalOutputProof {
                 anchor_id: aid,
                 slot,
@@ -3222,6 +3224,7 @@ mod tests {
                 sender_pubkey: sk.verifying_key().to_bytes(),
                 receiver_pubkey_hash: [0x94; 32],
                 change_pubkey_hash: None,
+                encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
                 causal_sig: [0; 64],
             };
             humoco_proto::LockEntry {
@@ -3235,7 +3238,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: sk.sign(&causal.digest().unwrap()).to_bytes(),
                 root_mig_sig: None,
-                encrypted_payload: [0x12; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc,
                 pow_nonce: 0,
             }
         };
@@ -3418,7 +3421,6 @@ mod tests {
             revision: 1,
             threshold: 2,
             servers: vec![se1.clone(), se2.clone(), se3.clone()],
-            successors: Vec::new(),
             authority: humoco_proto::AnchorAuthority {
                 creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
                 cosigner_mig_pubs: Vec::new(),
@@ -3433,6 +3435,7 @@ mod tests {
         cfg.lock.proposal_timelock_secs = 0;
         let mk_root = |tag: u8, cb: u8, recv: &SigningKey| -> humoco_proto::LockEntry {
             let slot = derive_slot(&aid, &[tag; 32]);
+            let enc = [0x21; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
             let mut causal = humoco_proto::CausalOutputProof {
                 anchor_id: aid,
                 slot,
@@ -3445,6 +3448,7 @@ mod tests {
                     &recv.verifying_key().to_bytes(),
                 ),
                 change_pubkey_hash: None,
+                encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
                 causal_sig: [0; 64],
             };
             let rm_dig = humoco_proto::compute_root_mig_auth_digest(
@@ -3473,7 +3477,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: causal.causal_sig,
                 root_mig_sig: Some(creator_mig_sk.sign(&rm_dig).to_bytes()),
-                encrypted_payload: [0x21; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc,
                 pow_nonce,
             }
         };
@@ -3541,14 +3545,13 @@ mod tests {
             to_rev: 2,
             new_threshold: 2,
             new_servers: vec![se1.clone(), se2.clone(), se3.clone()],
-            new_successors: Vec::new(),
             retain_until_quarter: quarter,
             proposed_at: now - 1,
             initiator: humoco_proto::ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
         let mut snaps = Vec::new();
         for db in [&db1, &db2, &db3] {
             let (code, v) = db
@@ -3625,7 +3628,6 @@ mod tests {
             revision: 2,
             threshold: 2,
             servers: vec![se1, se2, se3],
-            successors: Vec::new(),
             authority: rev1.authority.clone(),
             migration_chain: vec![cert],
             issued_at_ms: prop.proposed_at * 1_000,
@@ -3712,6 +3714,7 @@ mod tests {
 
         let mk_child = |tag: u8, cb: u8, sender: &SigningKey| -> humoco_proto::LockEntry {
             let slot = derive_slot(&aid, &[tag; 32]);
+            let enc = [0x22; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
             let mut causal = humoco_proto::CausalOutputProof {
                 anchor_id: aid,
                 slot,
@@ -3724,6 +3727,7 @@ mod tests {
                     &leaf_sk.verifying_key().to_bytes(),
                 ),
                 change_pubkey_hash: None,
+                encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
                 causal_sig: [0; 64],
             };
             causal.causal_sig = sender.sign(&causal.digest().unwrap()).to_bytes();
@@ -3747,7 +3751,7 @@ mod tests {
                 change_pubkey_hash: None,
                 causal_sig: causal.causal_sig,
                 root_mig_sig: None,
-                encrypted_payload: [0x22; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+                encrypted_payload: enc,
                 pow_nonce,
             }
         };
@@ -3829,6 +3833,7 @@ mod tests {
         creator_mig_sk: Option<&SigningKey>,
         pow_bits: u32,
     ) -> humoco_proto::LockEntry {
+        let enc = [0x22; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut causal = humoco_proto::CausalOutputProof {
             anchor_id: aid,
             slot,
@@ -3839,6 +3844,7 @@ mod tests {
             sender_pubkey: sender.verifying_key().to_bytes(),
             receiver_pubkey_hash: humoco_proto::hash_pubkey_sha3(&recv.verifying_key().to_bytes()),
             change_pubkey_hash: None,
+            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
             causal_sig: [0; 64],
         };
         causal.causal_sig = sender.sign(&causal.digest().unwrap()).to_bytes();
@@ -3861,7 +3867,7 @@ mod tests {
             change_pubkey_hash: None,
             causal_sig: causal.causal_sig,
             root_mig_sig,
-            encrypted_payload: [0x22; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+            encrypted_payload: enc,
             pow_nonce: humoco_proto::solve_lock_pow(
                 &slot,
                 &causal.child_lock,
@@ -4054,18 +4060,15 @@ mod tests {
             to_rev: 3,
             new_threshold: 2,
             new_servers: rev2.servers.clone(),
-            new_successors: Vec::new(),
             retain_until_quarter: quarter,
             proposed_at: now + 1,
             initiator: humoco_proto::ProposalInitiator::Creator,
-            proposer_sig: None,
+            proposer_sig: [0u8; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_2_3.proposer_sig = Some(
-            creator_mig_sk
-                .sign(&prop_2_3.core_digest().unwrap())
-                .to_bytes(),
-        );
+        prop_2_3.proposer_sig = creator_mig_sk
+            .sign(&prop_2_3.core_digest().unwrap())
+            .to_bytes();
         let mut snaps = Vec::new();
         for db in [&db1, &db2, &db3] {
             let (_, v) = db

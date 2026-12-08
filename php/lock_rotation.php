@@ -27,13 +27,28 @@ function lock_is_pure_committee_growth(array $prev, array $prop): bool {
     return true;
 }
 
+function lock_active_cosigner_indices(array $manifest): array {
+    $gCnt = count($manifest['authority']['cosigner_mig_pubs'] ?? []);
+    $active = [];
+    for ($idx = 0; $idx < $gCnt; $idx++) {
+        foreach ($manifest['servers'] ?? [] as $s) {
+            if (($s['nominated_by'] ?? null) === ['cosigner' => $idx]) {
+                $active[] = $idx;
+                break;
+            }
+        }
+    }
+    return $active;
+}
+
 function lock_effective_timelock_secs(array $cfg, array $activeManifest, array $prop): int {
     $isCreator = (($prop['initiator']['kind'] ?? '') === 'creator');
     if (!$isCreator) {
         return (int)$cfg['proposal_timelock_secs'];
     }
-    $cosignerCount = count($activeManifest['authority']['cosigner_mig_pubs'] ?? []);
-    if ($cosignerCount === 0) {
+    // B3: Active co-signers are strictly those still holding >= 1 seat in `activeManifest.servers`.
+    $activeCosigners = lock_active_cosigner_indices($activeManifest);
+    if (empty($activeCosigners)) {
         return lock_is_pure_committee_growth($activeManifest, $prop) ? 0 : (int)$cfg['proposal_timelock_secs'];
     }
     $signedIndices = [];
@@ -42,7 +57,7 @@ function lock_effective_timelock_secs(array $cfg, array $activeManifest, array $
             $signedIndices[$cs['cosigner_index']] = true;
         }
     }
-    for ($idx = 0; $idx < $cosignerCount; $idx++) {
+    foreach ($activeCosigners as $idx) {
         if (!isset($signedIndices[$idx])) {
             return (int)$cfg['proposal_timelock_secs'];
         }
@@ -74,17 +89,13 @@ function lock_proposal_digest(array $prop): ?string {
     $k = $init['kind'] ?? null;
     if ($k === 'creator') $initBytes = "\x00";
     elseif ($k === 'cosigner' && is_int($init['cosigner_index'] ?? null) && $init['cosigner_index'] >= 0 && $init['cosigner_index'] <= 255) $initBytes = "\x01" . chr($init['cosigner_index']);
-    elseif ($k === 'holder_standby') $initBytes = "\x02";
     else return null;
     $srvs = $prop['new_servers'] ?? null;
-    $succs = $prop['new_successors'] ?? null;
-    if (!is_array($srvs) || !is_array($succs) || !array_is_list($srvs) || !array_is_list($succs) || count($srvs) > 5 || count($succs) > 65535) return null;
+    if (!is_array($srvs) || !array_is_list($srvs) || count($srvs) > 5) return null;
     $sBin = '';
     foreach ($srvs as $s) { $e = is_array($s) ? lock_encode_server($s, 32) : null; if ($e === null) return null; $sBin .= $e; }
-    $suBin = '';
-    foreach ($succs as $s) { $e = is_array($s) ? lock_encode_server($s, 32) : null; if ($e === null) return null; $suBin .= $e; }
     $pre = 'HUMOCO_MIGRATION_PROP_V1' . $aid . pack('P', $fromRev) . pack('P', $toRev) . chr($newThr)
-        . chr(count($srvs)) . $sBin . pack('v', count($succs)) . $suBin . pack('v', $retQ) . pack('P', $propAt) . $initBytes;
+        . chr(count($srvs)) . $sBin . pack('v', $retQ) . pack('P', $propAt) . $initBytes;
     return hash('sha256', $pre, true);
 }
 
@@ -93,18 +104,12 @@ function lock_check_role_nomination(mixed $role, array $prev, array $prop): bool
     $prevA = $matchRole($prev['servers']);
     $newA = $matchRole($prop['new_servers']);
     if (count($newA) > count($prevA)) return false;
-    $prevSu = $matchRole($prev['successors']);
-    $newSu = $matchRole($prop['new_successors']);
     $prevSet = [];
     foreach ($prevA as $s) $prevSet[$s['admin_pub'] . ':' . $s['lock_pub']] = true;
-    $added = array_values(array_filter($newA, static fn($s) => !isset($prevSet[$s['admin_pub'] . ':' . $s['lock_pub']])));
-    if (count($added) > count($prevSu)) return false;
-    foreach ($added as $i => $s) {
-        if (lock_encode_server($s, 32) !== lock_encode_server($prevSu[$i], 32)) return false;
+    foreach ($newA as $s) {
+        if (!isset($prevSet[$s['admin_pub'] . ':' . $s['lock_pub']])) return false;
     }
-    $rem = array_slice($prevSu, count($added));
-    if (lock_encode_server_list($newSu, 32) !== lock_encode_server_list($rem, 32)) return false;
-    return !(count($newA) < count($prevA) && count($rem) > 0);
+    return true;
 }
 
 function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool {
@@ -118,17 +123,10 @@ function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool 
     if (!is_array($gPubs)) return false;
     $gCnt = count($gPubs);
     $newSrvs = $prop['new_servers'] ?? null;
-    $newSucc = $prop['new_successors'] ?? null;
-    if (!is_array($newSrvs) || !is_array($newSucc) || !array_is_list($newSrvs) || !array_is_list($newSucc)) return false;
+    if (!is_array($newSrvs) || !array_is_list($newSrvs)) return false;
     $comm = lock_validate_committee($newSrvs, $prop['new_threshold']);
     if ($comm === null) return false;
-    $activeMap = array_flip($comm['members']);
-    $succMap = [];
     foreach ($newSrvs as $s) { if (!is_array($s) || lock_encode_server($s, $gCnt) === null) return false; }
-    foreach ($newSucc as $s) {
-        if (!is_array($s) || lock_encode_server($s, $gCnt) === null || isset($activeMap[$s['lock_pub']]) || isset($succMap[$s['lock_pub']])) return false;
-        $succMap[$s['lock_pub']] = true;
-    }
     $digest = lock_proposal_digest($prop);
     if ($digest === null) return false;
     $init = $prop['initiator'];
@@ -136,6 +134,8 @@ function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool 
     $pSigHex = $prop['proposer_sig'];
     $cosigs = $prop['cosigner_cosigs'];
     if (!is_array($cosigs) || !array_is_list($cosigs)) return false;
+    $activeCosigners = lock_active_cosigner_indices($prev);
+    $activeCosignerMap = array_flip($activeCosigners);
     $signedG = [];
     $seenCosig = [];
     if ($init['kind'] === 'creator') {
@@ -144,25 +144,13 @@ function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool 
         if ($sig === null || $cpk === null || !lock_verify_sig($cpk, $sig, $digest)) return false;
     } elseif ($init['kind'] === 'cosigner') {
         $gi = $init['cosigner_index'];
+        if (!isset($activeCosignerMap[$gi])) return false;
         $sig = lock_hex_bytes($pSigHex, 64);
         $gpk = isset($gPubs[$gi]) ? lock_hex_bytes($gPubs[$gi], 32) : null;
         if ($sig === null || $gpk === null || !lock_verify_sig($gpk, $sig, $digest)) return false;
         $signedG[$gi] = true;
     } else {
-        if ($pSigHex !== null || !empty($cosigs)) return false;
-        if ((int)$prop['new_threshold'] !== (int)$prev['threshold'] || count($newSrvs) !== count($prev['servers'])) return false;
-        if (lock_encode_server_list($newSrvs, $gCnt) === lock_encode_server_list($prev['servers'], $gCnt)) return false;
-        $pool = $prev['successors'];
-        foreach ($prev['servers'] as $i => $oldS) {
-            if (lock_encode_server($newSrvs[$i], $gCnt) === lock_encode_server($oldS, $gCnt)) continue;
-            $pos = null;
-            foreach ($pool as $pi => $cand) { if ($cand['nominated_by'] === $oldS['nominated_by']) { $pos = $pi; break; } }
-            if ($pos === null) return false;
-            $exp = $pool[$pos];
-            array_splice($pool, $pos, 1);
-            if (lock_encode_server($newSrvs[$i], $gCnt) !== lock_encode_server($exp, $gCnt)) return false;
-        }
-        return lock_encode_server_list($newSucc, $gCnt) === lock_encode_server_list($pool, $gCnt);
+        return false;
     }
     foreach ($cosigs as $cs) {
         if (!is_array($cs)) return false;
@@ -180,20 +168,26 @@ function lock_verify_proposal(array $prop, string $anchor32, array $prev): bool 
     if ((int)($prev['threshold'] ?? 0) >= 2 && (int)($prop['new_threshold'] ?? 0) < 2) {
         return false;
     }
-    if ($gCnt > 0 && ($init['kind'] !== 'creator' || count($signedG) < $gCnt)) {
+    $hasActiveCosigners = count($activeCosigners) > 0;
+    $allActiveCosignersSigned = $hasActiveCosigners;
+    foreach ($activeCosigners as $gi) {
+        if (!isset($signedG[$gi])) { $allActiveCosignersSigned = false; break; }
+    }
+    $unanimous = ($init['kind'] === 'creator') && (!$hasActiveCosigners || $allActiveCosignersSigned);
+    if ($hasActiveCosigners && !$unanimous) {
         if ((int)$prop['new_threshold'] !== (int)$prev['threshold']) return false;
         $pCnt = count(array_filter($prev['servers'], static fn($s) => $s['nominated_by'] === 'creator'));
         $nCnt = count(array_filter($newSrvs, static fn($s) => $s['nominated_by'] === 'creator'));
         if ($nCnt > $pCnt) return false;
         $emergencyTakeover = $init['kind'] !== 'creator'
-            && count($signedG) === $gCnt
+            && $allActiveCosignersSigned
             && $nCnt === 0
-            && count($newSrvs) === (int)$prev['threshold']
+            && count($newSrvs) >= (int)$prev['threshold']
             && count($newSrvs) <= count($prev['servers']);
         for ($gi = 0; $gi < $gCnt; $gi++) {
             $pGCnt = count(array_filter($prev['servers'], static fn($s) => ($s['nominated_by']['cosigner'] ?? -1) === $gi));
             $nGCnt = count(array_filter($newSrvs, static fn($s) => ($s['nominated_by']['cosigner'] ?? -1) === $gi));
-            if ($nGCnt > $pGCnt && !$emergencyTakeover) return false;
+            if ($nGCnt > $pGCnt && !($emergencyTakeover && isset($activeCosignerMap[$gi]))) return false;
         }
     }
     return true;
@@ -229,11 +223,10 @@ function lock_verify_manifest_chain(array $m, string $expectedAnchor32): ?array 
     $issMs = $m['issued_at_ms'] ?? null;
     $retQ = $m['retain_until_quarter'] ?? null;
     $mSrvs = $m['servers'] ?? null;
-    $mSuccs = $m['successors'] ?? null;
     $mAuth = $m['authority'] ?? null;
     if (!is_int($rev) || $rev < 1 || !is_int($thr) || !is_int($issMs) || $issMs <= 0
         || !is_int($retQ) || lock_decode_quarter($retQ) === null
-        || !is_array($mSrvs) || !is_array($mSuccs) || !array_is_list($mSrvs) || !array_is_list($mSuccs)
+        || !is_array($mSrvs) || !array_is_list($mSrvs)
         || !is_array($mAuth) || !is_array($mAuth['cosigner_mig_pubs'] ?? null) || !array_is_list($mAuth['cosigner_mig_pubs'])
         || !is_array($chain) || !array_is_list($chain) || count($chain) > LOCK_MAX_CHAIN_LEN) return null;
     if ($rev === 1) {
@@ -270,14 +263,13 @@ function lock_verify_manifest_chain(array $m, string $expectedAnchor32): ?array 
             $cSeen[$cs['lock_pub']] = true;
         }
         if (count($cSeen) < $prevC['threshold']) return null;
-        $cur = ['revision' => $prop['to_rev'], 'threshold' => $prop['new_threshold'], 'servers' => $prop['new_servers'], 'successors' => $prop['new_successors'], 'authority' => $cur['authority'], 'issued_at_ms' => $prop['proposed_at'] * 1000, 'retain_until_quarter' => $cur['retain_until_quarter']];
+        $cur = ['revision' => $prop['to_rev'], 'threshold' => $prop['new_threshold'], 'servers' => $prop['new_servers'], 'authority' => $cur['authority'], 'issued_at_ms' => $prop['proposed_at'] * 1000, 'retain_until_quarter' => $cur['retain_until_quarter']];
         $comms[] = $newC;
     }
     $gCnt = count($mAuth['cosigner_mig_pubs']);
     if ($cur['revision'] !== $rev || $cur['threshold'] !== $thr || lock_validate_committee($mSrvs, $thr) === null
         || $cur['issued_at_ms'] !== $issMs
         || lock_encode_server_list($cur['servers'], $gCnt) !== lock_encode_server_list($mSrvs, $gCnt)
-        || lock_encode_server_list($cur['successors'], $gCnt) !== lock_encode_server_list($mSuccs, $gCnt)
         || ($cur['authority']['creator_mig_pub'] ?? '') !== ($mAuth['creator_mig_pub'] ?? '')
         || ($cur['authority']['cosigner_mig_pubs'] ?? []) !== $mAuth['cosigner_mig_pubs']
         || $cur['retain_until_quarter'] !== $retQ) return null;
@@ -638,7 +630,6 @@ function lock_previous_manifest(array $nm): ?array {
         'revision' => $rev - 1,
         'threshold' => $prevProp['new_threshold'],
         'servers' => $prevProp['new_servers'],
-        'successors' => $prevProp['new_successors'],
         'authority' => $nm['authority'],
         'migration_chain' => $prevChain,
         'issued_at_ms' => (int)$prevProp['proposed_at'] * 1000,

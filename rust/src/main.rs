@@ -877,7 +877,6 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
                 locator_sig,
                 nominated_by: NominatedBy::Creator,
             }],
-            successors: Vec::new(),
             authority: AnchorAuthority {
                 creator_mig_pub,
                 cosigner_mig_pubs: Vec::new(),
@@ -1023,6 +1022,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
             (slot0, [0x11; 32], false, false)
         };
 
+    let enc0 = [0x55; HOP_ENCRYPTED_PAYLOAD_LEN];
     let mut causal0 = CausalOutputProof {
         anchor_id,
         slot: target_slot,
@@ -1033,6 +1033,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
         sender_pubkey: genesis_pub,
         receiver_pubkey_hash: recv1_hash,
         change_pubkey_hash: None,
+        encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc0),
         causal_sig: [0u8; 64],
     };
     let causal0_dig = match causal0.digest() {
@@ -1060,7 +1061,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
         change_pubkey_hash: None,
         causal_sig: causal0.causal_sig,
         root_mig_sig: Some(root_mig_sig),
-        encrypted_payload: [0x55; HOP_ENCRYPTED_PAYLOAD_LEN],
+        encrypted_payload: enc0,
         pow_nonce: pow0,
     };
 
@@ -1076,6 +1077,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
         let slot1 = derive_slot(&anchor_id, &[0x22; 32]);
         let child1 = [0x22; 32];
         let recv2_hash = [0x77; 32];
+        let enc1 = [0x66; HOP_ENCRYPTED_PAYLOAD_LEN];
         let mut causal1 = CausalOutputProof {
             anchor_id,
             slot: slot1,
@@ -1086,6 +1088,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
             sender_pubkey: recv1_pub,
             receiver_pubkey_hash: recv2_hash,
             change_pubkey_hash: None,
+            encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc1),
             causal_sig: [0u8; 64],
         };
         let causal1_dig = match causal1.digest() {
@@ -1111,7 +1114,7 @@ fn run_make_lock_sample(args: MakeLockSampleArgs<'_>) -> i32 {
             change_pubkey_hash: None,
             causal_sig: causal1.causal_sig,
             root_mig_sig: None,
-            encrypted_payload: [0x66; HOP_ENCRYPTED_PAYLOAD_LEN],
+            encrypted_payload: enc1,
             pow_nonce: pow1,
         };
         let (h0, h1) = match (entry0.to_wire_hex(), entry1.to_wire_hex()) {
@@ -1205,6 +1208,15 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                     .as_bytes(),
                 )
                 .to_bytes();
+            let target_server = ServerEntry {
+                write_url: s2_wu,
+                read_url: s2_ru,
+                admin_pub: s2_ap,
+                lock_pub: s2_lp,
+                locator_issued_at,
+                locator_sig: s2_sig,
+                nominated_by: NominatedBy::Creator,
+            };
             let manifest = AnchorManifest {
                 revision: 1,
                 threshold: 1,
@@ -1215,15 +1227,6 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                     lock_pub: s1_lp,
                     locator_issued_at,
                     locator_sig: s1_sig,
-                    nominated_by: NominatedBy::Creator,
-                }],
-                successors: vec![ServerEntry {
-                    write_url: s2_wu,
-                    read_url: s2_ru,
-                    admin_pub: s2_ap,
-                    lock_pub: s2_lp,
-                    locator_issued_at,
-                    locator_sig: s2_sig,
                     nominated_by: NominatedBy::Creator,
                 }],
                 authority: AnchorAuthority {
@@ -1239,6 +1242,7 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                 "anchor_id": hex::encode(anchor_id),
                 "anchor_tag": tag.unwrap_or(""),
                 "manifest": manifest,
+                "target_server": target_server,
             })
             .to_string())
         }
@@ -1265,6 +1269,12 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
             let manifest: AnchorManifest =
                 serde_json::from_value(v.get("manifest").cloned().unwrap_or_else(|| v.clone()))
                     .map_err(|e| e.to_string())?;
+            let target_server: ServerEntry = serde_json::from_value(
+                v.get("target_server")
+                    .cloned()
+                    .ok_or("Missing target_server s2")?,
+            )
+            .map_err(|e| e.to_string())?;
             let anchor_id = manifest.rev1_anchor_id()?;
             let mut prop = MigrationProposal {
                 anchor_id,
@@ -1274,20 +1284,15 @@ fn run_rotation_test(sub: RotationTestCmd) -> i32 {
                     .checked_add(1)
                     .ok_or("Manifest revision overflow")?,
                 new_threshold: 1,
-                new_servers: vec![manifest
-                    .successors
-                    .first()
-                    .ok_or("Missing successor s2")?
-                    .clone()],
-                new_successors: Vec::new(),
+                new_servers: vec![target_server],
                 retain_until_quarter: manifest.retain_until_quarter,
                 proposed_at: ts,
                 initiator: ProposalInitiator::Creator,
-                proposer_sig: None,
+                proposer_sig: [0u8; 64],
                 cosigner_cosigs: Vec::new(),
             };
             let dig = prop.core_digest().map_err(|e| e.to_string())?;
-            prop.proposer_sig = Some(c_sk.sign(&dig).to_bytes());
+            prop.proposer_sig = c_sk.sign(&dig).to_bytes();
             Ok(serde_json::json!({
                 "action": "propose",
                 "proposal": prop,

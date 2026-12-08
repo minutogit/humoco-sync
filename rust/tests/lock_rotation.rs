@@ -603,11 +603,11 @@ async fn test_sync007_authority_veto_during_timelock_and_blacklisting() {
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
     let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
     let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
-    let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Creator);
 
     let man = build_multi_server_manifest(
         vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
-        vec![e_s5.clone()],
+        Vec::new(),
         2,
         creator_mig_pub,
         vec![g_mig_pub],
@@ -665,7 +665,7 @@ async fn test_sync007_authority_veto_during_timelock_and_blacklisting() {
         aid,
         1,
         2,
-        vec![e_s1, e_s2, e_s5],
+        vec![e_s1, e_s5, e_s3],
         Vec::new(),
         quarter,
         t0 + 10,
@@ -893,6 +893,7 @@ async fn test_sync007_nomination_binding_rejects_malicious_guarantor_replacement
 #[tokio::test]
 async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     let (a1_sk, _, s1) = start_lock_test_server(true, None).await;
+    let (a2_sk, _, s2) = start_lock_test_server(true, None).await;
     let (a5_sk, _, s5) = start_lock_test_server(true, None).await;
     assert_eq!(s1.state.config.lock.creator_inactivity_secs, 2_592_000);
 
@@ -904,11 +905,12 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     let t0 = 1_795_000_000u64;
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
     let e_s5 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Cosigner(0));
     let man = build_multi_server_manifest(
-        vec![e_s1.clone()],
+        vec![e_s1.clone(), e_s2.clone()],
         Vec::new(),
-        1,
+        2,
         creator_mig_pub,
         vec![g_mig_pub],
         t0 * 1_000,
@@ -968,8 +970,8 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     let g_prop_early = build_signed_proposal(
         aid,
         1,
-        1,
-        vec![e_s5.clone()],
+        2,
+        vec![e_s2.clone(), e_s5.clone()],
         Vec::new(),
         quarter,
         t0 + 2_591_999,
@@ -1021,8 +1023,8 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     let g_prop_mid = build_signed_proposal(
         aid,
         1,
-        1,
-        vec![e_s5.clone()],
+        2,
+        vec![e_s2.clone(), e_s5.clone()],
         Vec::new(),
         quarter,
         t0 + 2_592_000,
@@ -1052,8 +1054,8 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
     let g_prop_ok = build_signed_proposal(
         aid,
         1,
-        1,
-        vec![e_s5],
+        2,
+        vec![e_s2, e_s5],
         Vec::new(),
         quarter,
         t_ok,
@@ -1077,101 +1079,78 @@ async fn test_sync007_creator_30d_inactivity_takeover_and_heartbeat() {
 }
 
 #[tokio::test]
-async fn test_sync007_holder_standby_successor_rotation_without_authority_sig() {
+async fn test_law3_b3_dead_cosigner_shrink_unlocks_active_unanimous_timelock_and_takeover() {
     let (a1_sk, _, s1) = start_lock_test_server(true, None).await;
     let (a2_sk, _, s2) = start_lock_test_server(true, None).await;
     let (a3_sk, _, s3) = start_lock_test_server(true, None).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, None).await;
     let (a5_sk, _, s5) = start_lock_test_server(true, None).await;
-    let (a6_sk, _, s6) = start_lock_test_server(true, None).await;
 
     let creator_mig_sk = SigningKey::from_bytes(&[121u8; 32]);
-    let g_mig_sk = SigningKey::from_bytes(&[122u8; 32]);
+    let g0_mig_sk = SigningKey::from_bytes(&[122u8; 32]);
+    let g1_mig_sk = SigningKey::from_bytes(&[123u8; 32]);
     let creator_mig_pub = creator_mig_sk.verifying_key().to_bytes();
-    let g_mig_pub = g_mig_sk.verifying_key().to_bytes();
+    let g0_mig_pub = g0_mig_sk.verifying_key().to_bytes();
+    let g1_mig_pub = g1_mig_sk.verifying_key().to_bytes();
     let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
     let t0 = 1_795_000_000u64;
 
-    let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
-    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
-    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
-    let e_s5_g_succ = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Cosigner(0));
-    let e_s6_c_succ = server_entry_for_test(&s6, &a6_sk, humoco_proto::NominatedBy::Creator);
+    let e_c1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
+    let e_g0 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_g1 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(1));
+    let e_g1_extra = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Cosigner(1));
+    let e_c2 = server_entry_for_test(&s5, &a5_sk, humoco_proto::NominatedBy::Creator);
 
-    let man = build_multi_server_manifest(
-        vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
-        vec![e_s5_g_succ.clone(), e_s6_c_succ.clone()],
+    let rev1 = build_multi_server_manifest(
+        vec![e_c1.clone(), e_g0, e_g1.clone()],
+        Vec::new(),
         2,
         creator_mig_pub,
-        vec![g_mig_pub],
+        vec![g0_mig_pub, g1_mig_pub],
         t0 * 1_000,
         quarter,
     );
-    let aid = man.rev1_anchor_id().unwrap();
+    let aid = rev1.rev1_anchor_id().unwrap();
 
-    // Negative: HolderStandby trying to promote Creator successor into Guarantor(0) slot MUST fail (400)
-    let bad_standby = build_signed_proposal(
+    // Step 1 (Rev 1 -> Rev 2): Dead Cosigner(0) shrunk by Creator + active Cosigner(1) -> 72h timelock
+    let prop12 = build_signed_proposal(
         aid,
         1,
         2,
-        vec![e_s1.clone(), e_s2.clone(), e_s6_c_succ.clone()],
-        vec![e_s5_g_succ.clone()],
+        vec![e_c1.clone(), e_g1.clone()],
+        Vec::new(),
         quarter,
         t0,
-        humoco_proto::ProposalInitiator::HolderStandby,
-        None,
-        Vec::new(),
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&g1_mig_sk, 1)],
     );
-    assert!(matches!(
-        s1.state.db.process_lock_freeze(
-            &s1.state.config,
-            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
-                proposal: bad_standby,
-                current_manifest: Some(man.clone()),
-            },
-            t0,
-        ),
-        Err(humoco_sync_server::db::DbError::Http { status: 400, .. })
-    ));
-
-    // Positive: Unsigned HolderStandby promotes S5 (Guarantor(0) successor) into S3's slot, leaving [S6]
-    let standby_prop = build_signed_proposal(
-        aid,
-        1,
-        2,
-        vec![e_s1.clone(), e_s2.clone(), e_s5_g_succ],
-        vec![e_s6_c_succ],
-        quarter,
-        t0,
-        humoco_proto::ProposalInitiator::HolderStandby,
-        None,
-        Vec::new(),
-    );
-
-    let mut snaps = Vec::new();
-    for srv in [&s1, &s2] {
+    let mut snaps12 = Vec::new();
+    for srv in [&s1, &s3] {
         let (code, val) = srv
             .state
             .db
             .process_lock_freeze(
                 &srv.state.config,
                 humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
-                    proposal: standby_prop.clone(),
-                    current_manifest: Some(man.clone()),
+                    proposal: prop12.clone(),
+                    current_manifest: Some(rev1.clone()),
                 },
                 t0,
             )
             .unwrap();
         assert_eq!(code, 200);
-        snaps.push(
+        // Cosigner(0) is still active in Rev 1 -> 72h timelock MUST apply
+        assert_eq!(val["effective_at"].as_u64(), Some(t0 + 259_200));
+        snaps12.push(
             serde_json::from_value::<humoco_proto::SnapshotExport>(val["snapshot_export"].clone())
                 .unwrap(),
         );
     }
-
-    let t_mature = t0 + 259_200;
-    let mut acks = Vec::new();
-    let mut imported_state_hash = [0u8; 32];
-    for srv in [&s1, &s2, &s5] {
+    let t_mature12 = t0 + 259_200;
+    let mut acks12 = Vec::new();
+    let mut ish12 = [0u8; 32];
+    for srv in [&s1, &s3] {
         let (code, val) = srv
             .state
             .db
@@ -1179,23 +1158,22 @@ async fn test_sync007_holder_standby_successor_rotation_without_authority_sig() 
                 &srv.state.config,
                 humoco_sync_server::lock_rotation::LockImportRequest {
                     anchor_id: aid,
-                    active_manifest: man.clone(),
-                    proposal: standby_prop.clone(),
-                    snapshots: snaps.clone(),
+                    active_manifest: rev1.clone(),
+                    proposal: prop12.clone(),
+                    snapshots: snaps12.clone(),
                     quorum_certificates: Vec::new(),
                 },
-                t_mature,
+                t_mature12,
             )
             .unwrap();
         assert_eq!(code, 200);
         let ack: humoco_proto::ImportAck =
             serde_json::from_value(val["import_ack"].clone()).unwrap();
-        imported_state_hash = ack.imported_state_hash;
-        acks.push(ack);
+        ish12 = ack.imported_state_hash;
+        acks12.push(ack);
     }
-
-    let mut commit_sigs = Vec::new();
-    for srv in [&s1, &s2] {
+    let mut csigs12 = Vec::new();
+    for srv in [&s1, &s3] {
         let (code, val) = srv
             .state
             .db
@@ -1203,34 +1181,101 @@ async fn test_sync007_holder_standby_successor_rotation_without_authority_sig() 
                 &srv.state.config,
                 humoco_sync_server::lock_rotation::LockCommitRequest::SignCommit {
                     anchor_id: aid,
-                    proposal: standby_prop.clone(),
-                    imported_state_hash,
-                    import_acks: acks.clone(),
+                    proposal: prop12.clone(),
+                    imported_state_hash: ish12,
+                    import_acks: acks12.clone(),
                 },
-                t_mature,
+                t_mature12,
             )
             .unwrap();
         assert_eq!(code, 200);
-        commit_sigs.push(
-            serde_json::from_value::<humoco_proto::CommitteeSignature>(
-                val["committee_signature"].clone(),
+        csigs12.push(serde_json::from_value(val["committee_signature"].clone()).unwrap());
+    }
+    let cert12 = humoco_proto::MigrationCert {
+        anchor_id: aid,
+        genesis_manifest: Some(Box::new(rev1.clone())),
+        proposal: prop12,
+        imported_state_hash: ish12,
+        import_acks: acks12,
+        commit_sigs: csigs12,
+    };
+    let (rev2, reduced) = cert12.verify_step(&aid, &rev1).unwrap();
+    assert!(reduced);
+    for srv in [&s1, &s3] {
+        let (fc, _) = srv
+            .state
+            .db
+            .process_lock_commit(
+                &srv.state.config,
+                humoco_sync_server::lock_rotation::LockCommitRequest::Finalize {
+                    anchor_id: aid,
+                    new_manifest: rev2.clone(),
+                    import_snapshots: snaps12.clone(),
+                    import_quorum_certificates: Vec::new(),
+                },
+                t_mature12,
             )
-            .unwrap(),
-        );
+            .unwrap();
+        assert_eq!(fc, 200);
     }
 
-    let cert = humoco_proto::MigrationCert {
-        anchor_id: aid,
-        genesis_manifest: Some(Box::new(man.clone())),
-        proposal: standby_prop,
-        imported_state_hash,
-        import_acks: acks,
-        commit_sigs,
-    };
-    let (new_manifest, reduced) = cert.verify_step(&aid, &man).unwrap();
-    assert!(!reduced);
-    new_manifest.verify_anchor_id(&aid).unwrap();
-    assert_eq!(new_manifest.successors.len(), 1);
+    // Step 2 (Rev 2 -> Rev 3): B3 — Dead Cosigner(0) holds 0 seats, so Creator + active Cosigner(1)
+    // is UNANIMOUS (0s timelock!) and can grow back to 2-of-3 without dead Cosigner(0)!
+    let t_rev2_grow = t_mature12 + 10;
+    let prop23_unanimous = build_signed_proposal(
+        aid,
+        2,
+        2,
+        vec![e_c1, e_g1, e_c2],
+        Vec::new(),
+        quarter,
+        t_rev2_grow,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
+        vec![(&g1_mig_sk, 1)],
+    );
+    let (c_unam, v_unam) = s1
+        .state
+        .db
+        .process_lock_freeze(
+            &s1.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: prop23_unanimous,
+                current_manifest: None,
+            },
+            t_rev2_grow,
+        )
+        .unwrap();
+    assert_eq!(c_unam, 200);
+    assert_eq!(
+        v_unam["effective_at"].as_u64(),
+        Some(t_rev2_grow),
+        "B3: removed dead Cosigner(0) must NOT block 0s unanimous timelock with surviving active Cosigner(1)"
+    );
+    // And inactive Cosigner(0) trying to propose on s3 MUST be rejected (400)
+    let bad_inactive = build_signed_proposal(
+        aid,
+        2,
+        2,
+        vec![e_g1_extra],
+        Vec::new(),
+        quarter,
+        t_rev2_grow + 2_600_000,
+        humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
+        Some(&g0_mig_sk),
+        Vec::new(),
+    );
+    assert!(matches!(
+        s3.state.db.process_lock_freeze(
+            &s3.state.config,
+            humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
+                proposal: bad_inactive,
+                current_manifest: None,
+            },
+            t_rev2_grow + 2_600_000,
+        ),
+        Err(humoco_sync_server::db::DbError::Http { status: 400, .. })
+    ));
 }
 
 #[tokio::test]
@@ -2548,7 +2593,7 @@ async fn test_lock_import_rejects_invalid_proposal_with_400_during_72h_window() 
         Some(&creator_mig_sk),
         vec![(&cosigner_mig_sk, 0)],
     );
-    bad_prop.proposer_sig = Some([0xEE; 64]);
+    bad_prop.proposer_sig = [0xEE; 64];
 
     let err = s3
         .state
@@ -2594,6 +2639,7 @@ async fn setup_two_cosigner_option_x_fixture() -> (
     let (a1_sk, _, s1) = start_lock_test_server(true, None).await;
     let (a2_sk, _, s2) = start_lock_test_server(true, None).await;
     let (a3_sk, _, s3) = start_lock_test_server(true, None).await;
+    let (a4_sk, _, s4) = start_lock_test_server(true, None).await;
     let creator_mig_sk = SigningKey::from_bytes(&[121u8; 32]);
     let cosigner0_sk = SigningKey::from_bytes(&[122u8; 32]);
     let cosigner1_sk = SigningKey::from_bytes(&[123u8; 32]);
@@ -2601,10 +2647,11 @@ async fn setup_two_cosigner_option_x_fixture() -> (
     let t0 = 1_795_000_000u64;
     let _e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
     let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Cosigner(1));
     let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
     let man = build_multi_server_manifest(
-        vec![_e_s1, e_s2.clone()],
-        vec![e_s3.clone()],
+        vec![_e_s1, e_s2.clone(), e_s4],
+        Vec::new(),
         2,
         creator_mig_sk.verifying_key().to_bytes(),
         vec![
@@ -2849,7 +2896,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
     let quarter = humoco_proto::encode_quarter(2031, 4).unwrap();
     let t0 = 1_795_000_000u64;
 
-    let (lp1, manifest, anchor_id, bucket1, ticket1, e0, e1, e2, receipt_seq2) = {
+    let (lp1, manifest, e_s4, anchor_id, bucket1, ticket1, e0, e1, e2, receipt_seq2) = {
         let db1 = humoco_sync_server::db::SyncDb::open(&db1_path, "").unwrap();
         let lp1 = db1.lock_pubkey_bytes().unwrap();
         let e_s1 = signed_server_entry(
@@ -2864,7 +2911,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
         let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Cosigner(0));
         let manifest = build_multi_server_manifest(
             vec![e_s1, e_s2, e_s3],
-            vec![e_s4],
+            Vec::new(),
             2,
             creator_mig_pub,
             vec![g_mig_pub],
@@ -2968,6 +3015,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
         (
             lp1,
             manifest,
+            e_s4,
             anchor_id,
             bucket1,
             ticket1,
@@ -3007,16 +3055,12 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
         anchor_id,
         1,
         2,
-        vec![
-            manifest.servers[0].clone(),
-            manifest.servers[1].clone(),
-            manifest.successors[0].clone(),
-        ],
+        vec![manifest.servers[0].clone(), manifest.servers[1].clone()],
         Vec::new(),
         quarter,
         t0 + 20,
-        humoco_proto::ProposalInitiator::HolderStandby,
-        None,
+        humoco_proto::ProposalInitiator::Creator,
+        Some(&creator_mig_sk),
         Vec::new(),
     );
     let p_veto_hash = p_veto.core_digest().unwrap();
@@ -3105,7 +3149,7 @@ async fn test_s02_self_frozen_persists_across_propose_veto_and_finalize() {
         vec![
             manifest.servers[0].clone(),
             manifest.servers[1].clone(),
-            manifest.successors[0].clone(),
+            e_s4,
         ],
         Vec::new(),
         quarter,
@@ -5644,7 +5688,6 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
         "to_rev": 2,
         "new_threshold": 2,
         "new_servers": [cold2_man.servers[0]],
-        "new_successors": [],
         "retain_until_quarter": quarter,
         "proposed_at": now,
         "initiator": {"kind": "creator"},
@@ -5743,7 +5786,6 @@ async fn test_s09_f3_cold_self_frozen_pre_freeze_no_leak_and_schema_400_parity()
                 "revision": 2,
                 "threshold": 1,
                 "servers": cold2_man.servers,
-                "successors": [],
                 "authority": cold2_man.authority,
                 "migration_chain": [{
                     "anchor_id": cold2_ahex,
@@ -6082,14 +6124,13 @@ async fn test_10a_imported_conflict_slot_serves_static_group0() {
         to_rev: 2,
         new_threshold: 2,
         new_servers: vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
-        new_successors: Vec::new(),
         retain_until_quarter: quarter,
         proposed_at: now - 10,
         initiator: humoco_proto::ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+    prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
     let mut snaps = Vec::new();
     for srv in [&s1, &s2] {
         let (pc, pv) = srv
@@ -6201,7 +6242,7 @@ async fn test_10a_imported_conflict_slot_serves_static_group0() {
 }
 
 #[tokio::test]
-async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
+async fn test_13a_cold_bootstrap_finalize_preserves_cosigner_takeover_creator_activity() {
     let (a1_sk, _, s1) = start_lock_test_server(true, Some(0)).await;
     let (a2_sk, _, s2) = start_lock_test_server(true, Some(0)).await;
     let (a3_sk, _, s3) = start_lock_test_server(true, Some(0)).await;
@@ -6212,12 +6253,12 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
     let t0 = unix_now().saturating_sub(32 * 86_400);
 
     let e_s1 = server_entry_for_test(&s1, &a1_sk, humoco_proto::NominatedBy::Creator);
-    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Creator);
-    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Creator);
-    let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Creator);
+    let e_s2 = server_entry_for_test(&s2, &a2_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s3 = server_entry_for_test(&s3, &a3_sk, humoco_proto::NominatedBy::Cosigner(0));
+    let e_s4 = server_entry_for_test(&s4, &a4_sk, humoco_proto::NominatedBy::Cosigner(0));
     let rev1 = build_multi_server_manifest(
         vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
-        vec![e_s4.clone()],
+        Vec::new(),
         2,
         creator_mig_sk.verifying_key().to_bytes(),
         vec![cosigner_sk.verifying_key().to_bytes()],
@@ -6225,22 +6266,20 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
         quarter,
     );
     let aid = rev1.rev1_anchor_id().unwrap();
-    let t_standby = t0 + 20 * 86_400;
-    let prop12 = humoco_proto::MigrationProposal {
+    let t_takeover = t0 + 30 * 86_400 + 100;
+    let mut prop12 = humoco_proto::MigrationProposal {
         anchor_id: aid,
         from_rev: 1,
         to_rev: 2,
         new_threshold: 2,
-        new_servers: vec![e_s1.clone(), e_s2.clone(), e_s4.clone()],
-        new_successors: Vec::new(),
+        new_servers: vec![e_s2.clone(), e_s4.clone()],
         retain_until_quarter: quarter,
-        proposed_at: t_standby,
-        initiator: humoco_proto::ProposalInitiator::HolderStandby,
-        proposer_sig: None,
+        proposed_at: t_takeover,
+        initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    let prop12_hash = prop12.core_digest().unwrap();
-    let _ = prop12_hash;
+    prop12.proposer_sig = cosigner_sk.sign(&prop12.core_digest().unwrap()).to_bytes();
     let ish12 = humoco_proto::compute_import_union_state_hash(
         &aid,
         2,
@@ -6259,7 +6298,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
                     proposal: prop12.clone(),
                     current_manifest: Some(rev1.clone()),
                 },
-                t_standby,
+                t_takeover,
             )
             .unwrap();
         snaps12.push(
@@ -6268,7 +6307,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
         );
     }
     let mut acks12 = Vec::new();
-    for srv in [&s1, &s2, &s4] {
+    for srv in [&s2, &s4] {
         let (_, iv) = srv
             .state
             .db
@@ -6281,7 +6320,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
                     snapshots: snaps12.clone(),
                     quorum_certificates: Vec::new(),
                 },
-                t_standby + 259_201,
+                t_takeover + 259_201,
             )
             .unwrap();
         acks12.push(
@@ -6301,7 +6340,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
                     imported_state_hash: ish12,
                     import_acks: acks12.clone(),
                 },
-                t_standby + 259_202,
+                t_takeover + 259_202,
             )
             .unwrap();
         csigs12.push(
@@ -6321,7 +6360,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
     };
     let (rev2, _) = cert12.verify_step(&aid, &rev1).unwrap();
 
-    let now = t0 + 31 * 86_400;
+    let now = t0 + 34 * 86_400;
     for srv in [&s3, &s4] {
         let (fc, _) = srv
             .state
@@ -6354,7 +6393,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
     assert_eq!(
         st3_val["last_creator_activity_secs"].as_u64(),
         Some(t0),
-        "#13a: cold Finalize on HolderStandby Rev-2 must preserve Genesis creator activity"
+        "#13a: cold Finalize on Cosigner Rev-2 must preserve Genesis creator activity"
     );
 
     let mut prop23 = humoco_proto::MigrationProposal {
@@ -6362,15 +6401,14 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
         from_rev: 2,
         to_rev: 3,
         new_threshold: 2,
-        new_servers: vec![e_s1, e_s2, e_s4],
-        new_successors: Vec::new(),
+        new_servers: vec![e_s2, e_s4],
         retain_until_quarter: quarter,
         proposed_at: now,
         initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    prop23.proposer_sig = Some(cosigner_sk.sign(&prop23.core_digest().unwrap()).to_bytes());
+    prop23.proposer_sig = cosigner_sk.sign(&prop23.core_digest().unwrap()).to_bytes();
     let (p4c, _) = s4
         .state
         .db
@@ -6383,7 +6421,7 @@ async fn test_13a_cold_bootstrap_finalize_preserves_standby_creator_activity() {
             now,
         )
         .unwrap();
-    assert_eq!(p4c, 200, "#13a: Finalize onto Rev-2 HolderStandby must preserve genesis creator activity for 30d cosigner timer");
+    assert_eq!(p4c, 200, "#13a: Finalize onto Rev-2 Cosigner rotation must preserve genesis creator activity for 30d cosigner timer");
 }
 
 async fn seed_and_import_non_qc_branch(
@@ -6439,14 +6477,13 @@ async fn seed_and_import_non_qc_branch(
         to_rev: 2,
         new_threshold,
         new_servers,
-        new_successors: Vec::new(),
         retain_until_quarter: quarter,
         proposed_at: now - 10,
         initiator: humoco_proto::ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+    prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
     let mut snaps = Vec::new();
     for (srv, _, _, _) in pairs {
         let req = humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {
@@ -6743,39 +6780,21 @@ async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_dr
         other => panic!("expected 400 error on threshold collapse, got {other:?}"),
     }
 
-    let prop_keep_q2 = humoco_proto::MigrationProposal {
+    let mut prop_keep_q2 = humoco_proto::MigrationProposal {
         anchor_id: aid2,
         from_rev: 1,
         to_rev: 2,
         new_threshold: 2,
         new_servers: vec![e_s1.clone(), e_s2.clone()],
-        new_successors: Vec::new(),
         retain_until_quarter: quarter,
         proposed_at: now - 8,
         initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
-        proposer_sig: Some(
-            cosigner_sk
-                .sign(
-                    &humoco_proto::MigrationProposal {
-                        anchor_id: aid2,
-                        from_rev: 1,
-                        to_rev: 2,
-                        new_threshold: 2,
-                        new_servers: vec![e_s1.clone(), e_s2.clone()],
-                        new_successors: Vec::new(),
-                        retain_until_quarter: quarter,
-                        proposed_at: now - 8,
-                        initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
-                        proposer_sig: None,
-                        cosigner_cosigs: Vec::new(),
-                    }
-                    .core_digest()
-                    .unwrap(),
-                )
-                .to_bytes(),
-        ),
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
+    prop_keep_q2.proposer_sig = cosigner_sk
+        .sign(&prop_keep_q2.core_digest().unwrap())
+        .to_bytes();
     let (keep_q2_c, _) = s2
         .state
         .db
@@ -6809,18 +6828,15 @@ async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_dr
         to_rev: 2,
         new_threshold: 2,
         new_servers: vec![e_s1.clone(), e_s2.clone(), e_s3.clone()],
-        new_successors: Vec::new(),
         retain_until_quarter: quarter,
         proposed_at: now - 10,
         initiator: humoco_proto::ProposalInitiator::Cosigner { cosigner_index: 0 },
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    prop_cos_drop.proposer_sig = Some(
-        cosigner_sk
-            .sign(&prop_cos_drop.core_digest().unwrap())
-            .to_bytes(),
-    );
+    prop_cos_drop.proposer_sig = cosigner_sk
+        .sign(&prop_cos_drop.core_digest().unwrap())
+        .to_bytes();
     let err_cos_drop = s1
         .state
         .db
@@ -6840,7 +6856,7 @@ async fn test_8a_rotation_enforces_universal_q2_floor_and_unanimous_threshold_dr
         } => {
             assert!(
                 message.contains(
-                    "cannot reduce committee threshold without creator and all cosigners signing"
+                    "cannot reduce committee threshold without creator and all active cosigners signing"
                 ),
                 "unexpected #8a cosigner threshold-drop error: {message}"
             );
@@ -7821,14 +7837,13 @@ async fn seed_and_import_non_qc_branch_snaps(
         to_rev: 2,
         new_threshold: 3,
         new_servers,
-        new_successors: Vec::new(),
         retain_until_quarter: rev1.retain_until_quarter,
         proposed_at: now - 10,
         initiator: humoco_proto::ProposalInitiator::Creator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
-    prop.proposer_sig = Some(creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes());
+    prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
     let mut snaps = Vec::new();
     for srv in from {
         let req = humoco_sync_server::lock_rotation::LockFreezeRequest::Propose {

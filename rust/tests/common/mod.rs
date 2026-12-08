@@ -122,6 +122,7 @@ pub fn sign_lock_entry_helper(
 ) -> humoco_proto::LockEntry {
     let slot = humoco_proto::derive_slot(&anchor_id, &ds_tag);
     let sender_pub = sender_sk.verifying_key().to_bytes();
+    let enc = [0x5A; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN];
     let mut causal = humoco_proto::CausalOutputProof {
         anchor_id,
         slot,
@@ -132,6 +133,7 @@ pub fn sign_lock_entry_helper(
         sender_pubkey: sender_pub,
         receiver_pubkey_hash,
         change_pubkey_hash,
+        encrypted_payload_hash: humoco_proto::hash_encrypted_payload(&enc),
         causal_sig: [0u8; 64],
     };
     causal.causal_sig = sender_sk.sign(&causal.digest().unwrap()).to_bytes();
@@ -156,7 +158,7 @@ pub fn sign_lock_entry_helper(
         change_pubkey_hash,
         causal_sig: causal.causal_sig,
         root_mig_sig,
-        encrypted_payload: [0x5A; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+        encrypted_payload: enc,
         pow_nonce,
     }
 }
@@ -207,7 +209,6 @@ pub fn build_single_server_manifest(
             lock_pub,
             humoco_proto::NominatedBy::Creator,
         )],
-        successors: Vec::new(),
         authority: humoco_proto::AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs: Vec::new(),
@@ -280,7 +281,7 @@ pub fn server_entry_for_test(
 
 pub fn build_multi_server_manifest(
     servers: Vec<humoco_proto::ServerEntry>,
-    successors: Vec<humoco_proto::ServerEntry>,
+    _unused_successors: Vec<humoco_proto::ServerEntry>,
     threshold: u8,
     creator_mig_pub: [u8; 32],
     cosigner_mig_pubs: Vec<[u8; 32]>,
@@ -291,7 +292,6 @@ pub fn build_multi_server_manifest(
         revision: 1,
         threshold,
         servers,
-        successors,
         authority: humoco_proto::AnchorAuthority {
             creator_mig_pub,
             cosigner_mig_pubs,
@@ -308,7 +308,7 @@ pub fn build_signed_proposal(
     from_rev: u64,
     new_threshold: u8,
     new_servers: Vec<humoco_proto::ServerEntry>,
-    new_successors: Vec<humoco_proto::ServerEntry>,
+    _unused_new_successors: Vec<humoco_proto::ServerEntry>,
     retain_until_quarter: u16,
     proposed_at: u64,
     initiator: humoco_proto::ProposalInitiator,
@@ -321,16 +321,15 @@ pub fn build_signed_proposal(
         to_rev: from_rev + 1,
         new_threshold,
         new_servers,
-        new_successors,
         retain_until_quarter,
         proposed_at,
         initiator,
-        proposer_sig: None,
+        proposer_sig: [0u8; 64],
         cosigner_cosigs: Vec::new(),
     };
     let digest = prop.core_digest().unwrap();
     if let Some(sk) = signer_sk {
-        prop.proposer_sig = Some(sk.sign(&digest).to_bytes());
+        prop.proposer_sig = sk.sign(&digest).to_bytes();
     }
     for (g_sk, g_idx) in cosigs {
         prop.cosigner_cosigs.push(humoco_proto::CosignerCosig {

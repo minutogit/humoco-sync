@@ -480,17 +480,11 @@ function lock_rev1_anchor_id(array $m): ?string {
     if ($cMig === null || !is_array($gPubs) || !array_is_list($gPubs) || count($gPubs) > 32) return null;
     $gBin = ''; $seenAuth = [$cMig => true];
     foreach ($gPubs as $gp) { $gb = lock_hex_bytes($gp, 32); if ($gb === null || isset($seenAuth[$gb])) return null; $seenAuth[$gb] = true; $gBin .= $gb; }
-    $gCnt = count($gPubs); $srvs = $m['servers'] ?? null; $succs = $m['successors'] ?? null;
-    if (!is_array($srvs) || !is_array($succs) || !array_is_list($srvs) || !array_is_list($succs) || lock_validate_committee($srvs, $thr) === null) return null;
-    $sBin = ''; $activePks = [];
-    foreach ($srvs as $s) { $enc = is_array($s) ? lock_encode_server($s, $gCnt) : null; if ($enc === null) return null; $sBin .= $enc; $activePks[$s['lock_pub']] = true; }
-    $suBin = ''; $suPks = [];
-    foreach ($succs as $s) {
-        $enc = is_array($s) ? lock_encode_server($s, $gCnt) : null;
-        if ($enc === null || isset($activePks[$s['lock_pub']]) || isset($suPks[$s['lock_pub']])) return null;
-        $suPks[$s['lock_pub']] = true; $suBin .= $enc;
-    }
-    return hash('sha256', "HUMOCO_ANCHOR_MANIFEST_V1\0" . pack('P', 1) . chr($thr) . chr(count($srvs)) . $sBin . pack('v', count($succs)) . $suBin . $cMig . chr($gCnt) . $gBin . pack('P', $m['issued_at_ms']) . pack('v', $q), true);
+    $gCnt = count($gPubs); $srvs = $m['servers'] ?? null;
+    if (!is_array($srvs) || !array_is_list($srvs) || lock_validate_committee($srvs, $thr) === null) return null;
+    $sBin = '';
+    foreach ($srvs as $s) { $enc = is_array($s) ? lock_encode_server($s, $gCnt) : null; if ($enc === null) return null; $sBin .= $enc; }
+    return hash('sha256', "HUMOCO_ANCHOR_MANIFEST_V1\0" . pack('P', 1) . chr($thr) . chr(count($srvs)) . $sBin . $cMig . chr($gCnt) . $gBin . pack('P', $m['issued_at_ms']) . pack('v', $q), true);
 }
 
 function lock_parse_entry(string $wireHex): ?array {
@@ -511,7 +505,8 @@ function lock_parse_entry(string $wireHex): ?array {
         'slot' => substr($wire, 5, 32), 'parentSlot' => $parentSlot, 'ob' => $ob, 'depth' => $depth,
         'childLock' => substr($wire, 74, 32), 'senderPub' => substr($wire, 106, 32), 'recvHash' => substr($wire, 138, 32),
         'hasChange' => $hasChange, 'changeHash' => $hasChange === 1 ? substr($wire, 171, 32) : null,
-        'causalSig' => substr($wire, 203, 64), 'rootMigSig' => $hasRoot === 1 ? substr($wire, 268, 64) : null, 'powNonceLe' => substr($wire, LOCK_ENTRY_ID_LEN, 8),
+        'causalSig' => substr($wire, 203, 64), 'rootMigSig' => $hasRoot === 1 ? substr($wire, 268, 64) : null,
+        'encPayload' => substr($wire, 332, 361), 'powNonceLe' => substr($wire, LOCK_ENTRY_ID_LEN, 8),
     ];
 }
 
@@ -519,7 +514,8 @@ function lock_verify_entry(array $e, string $anchor32, string $creatorMig32, int
     $reqBits = min(16, max(0, $powBaseBits));
     if ($reqBits > 0 && lock_zero_bits(hash('sha256', 'HUMOCO_LOCK_POW_V1' . $e['slot'] . $e['childLock'] . pack('V', $e['depth']) . $e['powNonceLe'], true)) < $reqBits) return 'Insufficient lock entry proof-of-work';
     $ch = $e['changeHash'] ?? str_repeat("\0", 32);
-    $cDig = hash('sha256', 'HUMOCO_CAUSAL_OUTPUT_V1' . $anchor32 . $e['slot'] . $e['parentSlot'] . chr($e['ob']) . pack('V', $e['depth']) . $e['childLock'] . $e['senderPub'] . $e['recvHash'] . chr($e['hasChange']) . $ch, true);
+    $encHash = hash('sha256', $e['encPayload'], true);
+    $cDig = hash('sha256', 'HUMOCO_CAUSAL_OUTPUT_V1' . $anchor32 . $e['slot'] . $e['parentSlot'] . chr($e['ob']) . pack('V', $e['depth']) . $e['childLock'] . $e['senderPub'] . $e['recvHash'] . chr($e['hasChange']) . $ch . $encHash, true);
     if (!lock_verify_sig($e['senderPub'], $e['causalSig'], $cDig)) return 'Invalid causal_sig';
     if ($e['depth'] === 0) {
         if ($parent !== null || $e['rootMigSig'] === null) return 'Invalid depth 0 root entry';

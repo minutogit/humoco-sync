@@ -1896,6 +1896,9 @@ async fn test_plan03_flat_pow_defaults_and_entry_limits() {
         sender_pubkey: s0.verifying_key().to_bytes(),
         receiver_pubkey_hash: [0x77; 32],
         change_pubkey_hash: None,
+        encrypted_payload_hash: humoco_proto::hash_encrypted_payload(
+            &[0u8; humoco_proto::HOP_ENCRYPTED_PAYLOAD_LEN],
+        ),
         causal_sig: [0; 64],
     };
     d16.causal_sig = s0.sign(&d16.digest().unwrap()).to_bytes();
