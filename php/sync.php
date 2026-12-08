@@ -799,6 +799,22 @@ function sync_fail_ip_and_respond($statusCode, $lockFp, $message, array $commonH
     sync_respond($statusCode, $lockFp, $message, $commonHeaders);
 }
 
+function sync_consume_ip_token_and_respond($statusCode, $lockFp, $message, array $commonHeaders) {
+    global $disableRateLimit, $rlFp, $ipBucketIdx, $bucket, $now;
+    if (empty($disableRateLimit)) {
+        if (ip_is_locked($bucket, $now)) {
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '900']));
+        }
+        if ($bucket['tokens'] < 1.0) {
+            write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+            sync_respond(429, $lockFp, 'Too Many Requests', array_merge($commonHeaders, ['Retry-After' => '2']));
+        }
+        $bucket['tokens'] -= 1.0;
+        write_ip_bucket($rlFp, $ipBucketIdx, $bucket);
+    }
+    sync_respond($statusCode, $lockFp, $message, $commonHeaders);
+}
+
 // Rebuild index.json atomically
 function rebuild_index($dataDir, array $channels) {
     $binFiles = glob($dataDir . DIRECTORY_SEPARATOR . '*.*.bin');
@@ -1801,7 +1817,7 @@ if ($method === 'PUT' && empty($_GET)) {
 
     $channelMembers = load_channel_members($configFile, $channel);
     if (!in_array($pubkey, $channelMembers, true)) {
-        sync_fail_ip_and_respond(403, $lockFp, 'Forbidden: Pubkey is not an authorized member', $commonHeaders);
+        sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden: Pubkey is not an authorized member', $commonHeaders);
     }
 
     $rawBody = sync_read_bounded_body($maxBytes, $lockFp, $commonHeaders);
@@ -2280,7 +2296,7 @@ if ($method === 'DELETE' && empty($_GET)) {
                 }
             }
             if (!$ownsRequested) {
-                sync_fail_ip_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
+                sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
             }
         }
 
@@ -2363,7 +2379,7 @@ if ($method === 'DELETE' && empty($_GET)) {
     }
 
     if (!$isMember && !$slotExists) {
-        sync_fail_ip_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
+        sync_consume_ip_token_and_respond(403, $lockFp, 'Forbidden', $commonHeaders);
     }
 
     sync_check_member_ratelimit($disableRateLimit, $lockFp, $stateFile, $state, $pubkey, $now, $commonHeaders);

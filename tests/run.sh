@@ -1672,6 +1672,25 @@ EOF
   ' "$rl_dir/ratelimit.bin.php"
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $s_mem_pk" "http://127.0.0.1:${rl_port}/sync.php")" "200" "SYNC-S06-01: IP lockout expires cleanly after 900s"
 
+  # 15 non-member 403s (PUT + DELETE) consume tokens but MUST NOT trigger 900s shared-IP lockout
+  local s_unauth_sk s_unauth_pk
+  read -r s_unauth_sk s_unauth_pk <<< "$("$helper_bin" sign-test keygen)"
+  for i in $(seq 1 12); do
+    ts="$(date +%s)"; nonce="$(rand_nonce)"
+    sig="$("$helper_bin" sign-test sign-member --sk "$s_unauth_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/cgnat.bin")"
+    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_unauth_pk" -H "X-Channel: card" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/cgnat.bin" "http://127.0.0.1:${rl_port}/sync.php")" "403" "SYNC-S06-01: unauth member PUT #$i returns 403"
+  done
+  for i in $(seq 1 3); do
+    ts="$(date +%s)"; nonce="$(rand_nonce)"
+    sig="$("$helper_bin" sign-test sign-member --sk "$s_unauth_sk" --method DELETE --channel card --ts "$ts" --nonce "$nonce")"
+    assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-Drop-Pubkey: $s_unauth_pk" -H "X-Channel: card" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" "http://127.0.0.1:${rl_port}/sync.php")" "403" "SYNC-S06-01: unauth member DELETE #$i returns 403"
+  done
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${rl_port}/sync.php?info")" "200" "SYNC-S06-01: GET ?info stays 200 after 15 member 403s from same IP"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -I -H "X-Drop-Pubkey: $s_mem_pk" "http://127.0.0.1:${rl_port}/sync.php")" "200" "SYNC-S06-01: HEAD stays 200 after 15 member 403s from same IP"
+  ts="$(date +%s)"; nonce="$(rand_nonce)"
+  sig="$("$helper_bin" sign-test sign-member --sk "$s_mem_sk" --method PUT --channel card --ts "$ts" --nonce "$nonce" --body-file "$s06_dir/cgnat.bin")"
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "X-Drop-Pubkey: $s_mem_pk" -H "X-Channel: card" -H "X-Drop-Timestamp: $ts" -H "X-Drop-Nonce: $nonce" -H "X-Drop-Signature: $sig" --data-binary "@$s06_dir/cgnat.bin" "http://127.0.0.1:${rl_port}/sync.php")" "200" "SYNC-S06-01: authorized member PUT still succeeds after 15 member 403s"
+
   kill "$rl_pid" 2>/dev/null || true
   wait "$rl_pid" 2>/dev/null || true
 
